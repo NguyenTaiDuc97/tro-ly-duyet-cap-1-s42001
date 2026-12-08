@@ -15,6 +15,7 @@ import { isPendingLevel1, normalizeWcRecord, normalizeWtRecord, pickFirst } from
 import { evaluateWcClaim } from './rules_wc.js';
 import { evaluateWtClaim } from './rules_wt.js';
 import { analyzeTier2Lessons } from './report.js';
+import { applyManualMediaDefects, extractMediaItems } from './media.js';
 
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
@@ -183,8 +184,24 @@ export async function scanLevel1Queue(options = {}) {
     const wcsCode = (id && wcToWcsMap.get(String(id))) || (code && wcToWcsMap.get(String(code))) || null;
 
     const normalized = normalizeWcRecord(rawDetail, { workOrder: wo, asset, technicianReport: techReport, wcsCode });
+    // Bổ sung ảnh/video quét sâu từ cả WC & DTR để WC-07/WC-08 không bỏ sót ô upload riêng
+    const deepMedia = [
+      ...extractMediaItems(techReport, 'DTR'),
+      ...extractMediaItems(rawDetail, 'WC'),
+    ];
+    if (deepMedia.length > normalized.attachments.length) {
+      normalized.attachments = deepMedia.map((m) => ({
+        name: m.name,
+        category: `${m.source} ${m.section}`,
+        mimeType: m.mimeType,
+        url: m.url,
+      }));
+    }
+
     onProgress(`WC (${idx + 1}/${targetWcs.length}): đã chấm ${normalized.code}`);
-    return evaluateWcClaim(normalized, { historicalWcs, now: options.now || new Date() }, config);
+    const evaluated = evaluateWcClaim(normalized, { historicalWcs, now: options.now || new Date() }, config);
+    const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
+    return manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
   });
 
   // 5. Tải chi tiết & chấm điểm WT
@@ -209,11 +226,21 @@ export async function scanLevel1Queue(options = {}) {
     const asset = await fetchAssetSafe(vin);
 
     const normalized = normalizeWtRecord(rawDetail, { workOrder: wo, asset });
+    const deepMedia = extractMediaItems(rawDetail, 'WT');
+    if (deepMedia.length > normalized.attachments.length) {
+      normalized.attachments = deepMedia.map((m) => ({
+        name: m.name,
+        category: m.section,
+        mimeType: m.mimeType,
+        url: m.url,
+      }));
+    }
+
     const gmapsKm = userInputs.gmapsKmByCode ? userInputs.gmapsKmByCode[normalized.code] : null;
     const checkedPhotoIds = userInputs.checkedPhotosByCode ? userInputs.checkedPhotosByCode[normalized.code] : [];
 
     onProgress(`WT (${idx + 1}/${targetWts.length}): đã chấm ${normalized.code}`);
-    return evaluateWtClaim(
+    const evaluated = evaluateWtClaim(
       normalized,
       {
         gmapsKm,
@@ -222,6 +249,8 @@ export async function scanLevel1Queue(options = {}) {
       },
       config
     );
+    const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
+    return manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
   });
 
   onProgress(`Hoàn tất! Tìm thấy ${wcResults.length} WC và ${wtResults.length} WT.`);
