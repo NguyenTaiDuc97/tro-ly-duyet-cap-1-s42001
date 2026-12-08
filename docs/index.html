@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trợ lý duyệt cấp 1 (WC &amp; WT) – XDV VinFast S42001</title>
+  <meta name="description" content="Ứng dụng hỗ trợ kiểm tra trước khi duyệt cấp 1 đề xuất bảo hành (WC) và đề xuất cứu hộ (WT) cho XDV VinFast Huy Tiến Dũng Sa Đéc (S42001) – Chỉ đọc GET." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-block">
+        <h1>Trợ lý duyệt cấp 1 – WC &amp; WT</h1>
+        <div class="brand-meta">XDV VinFast Huy Tiến Dũng Sa Đéc • Mã NPP: S42001 • 48 QL80, Sa Đéc, Đồng Tháp</div>
+      </div>
+      <div class="topbar-badges">
+        <span class="meta-tag">Chỉ đọc (GET-only)</span>
+        <span class="meta-tag">Không lưu mật khẩu</span>
+        <span class="meta-tag">Mục tiêu trả về HO ≤ 1%</span>
+      </div>
+    </div>
+  </header>
+
+  <nav class="nav-bar" aria-label="Chức năng chính">
+    <div class="nav-inner">
+      <button class="tab-btn active" id="tab-btn-step0" data-tab="step0" type="button">1. Kết nối DMS (Bước 0)</button>
+      <button class="tab-btn" id="tab-btn-wt" data-tab="wt" type="button">2. Kiểm tra nhanh WT (Cứu hộ)</button>
+      <button class="tab-btn" id="tab-btn-wc" data-tab="wc" type="button">3. Kiểm tra nhanh WC (Bảo hành)</button>
+      <button class="tab-btn" id="tab-btn-lessons" data-tab="lessons" type="button">4. Bài học cấp 2</button>
+      <button class="tab-btn" id="tab-btn-config" data-tab="config" type="button">5. Cấu hình (rules.json)</button>
+    </div>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: STEP 0 DMS CONNECTION -->
+    <section class="tab-panel active" id="panel-step0">
+      <div class="sheet">
+        <div class="sheet-header">
+          <div>
+            <h2 class="sheet-title">Bước 0 – Kết nối phiên DMS &amp; Khám phá schema thật (dumpSample)</h2>
+            <p class="sheet-sub">
+              Vì API DMS sử dụng cookie phiên trên <code>dealer-portal.vinfast.com</code>, trình duyệt chạy trực tiếp userscript trên tab DMS đã đăng nhập (không cần nhập hay lưu mật khẩu).
+            </p>
+          </div>
+          <div class="btn-row">
+            <a class="btn btn-primary" id="btn-install-userscript" href="./step0-dump-sample.user.js" target="_blank" rel="noopener">
+              Cài 1-click Userscript (Tampermonkey)
+            </a>
+            <button class="btn" id="btn-copy-snippet" type="button">Copy lệnh chạy nhanh F12</button>
+          </div>
+        </div>
+
+        <div class="split-2">
+          <div class="callout">
+            <strong>Cách 1 – Dùng Tampermonkey (khuyến nghị):</strong>
+            <ol class="step-list" style="margin-top:6px;">
+              <li>Cài tiện ích <strong>Tampermonkey</strong> trên Chrome hoặc Edge.</li>
+              <li>Bấm nút <strong>Cài 1-click Userscript</strong> ở trên → chọn <strong>Install</strong>.</li>
+              <li>Mở &amp; đăng nhập <code>https://dealer-portal.vinfast.com</code>.</li>
+              <li>Bấm nút nổi <strong>Bước 0: Dump Sample</strong> góc dưới phải → bấm <strong>Chạy dumpSample()</strong> → bấm <strong>Copy JSON</strong>.</li>
+            </ol>
+          </div>
+          <div class="callout" style="background:#f8fafc;border-color:#dce4ef;color:#0f1f33;">
+            <strong>Cách 2 – Chạy ngay bằng F12 Console (không cần cài gì):</strong>
+            <ol class="step-list" style="margin-top:6px;">
+              <li>Bấm nút <strong>Copy lệnh chạy nhanh F12</strong> ở trên.</li>
+              <li>Mở tab <code>https://dealer-portal.vinfast.com</code> đã đăng nhập → nhấn <strong>F12</strong> → chọn tab <strong>Console</strong>.</li>
+              <li>Dán đoạn mã vừa copy và nhấn <strong>Enter</strong>.</li>
+              <li>Gõ tiếp: <code>const r = await window.dumpSample(); copy(JSON.stringify(r, null, 2));</code></li>
+            </ol>
+          </div>
+        </div>
+      </div>
+
+      <div class="sheet">
+        <div class="sheet-header">
+          <div>
+            <h2 class="sheet-title">Trình đọc &amp; đối chiếu kết quả Bước 0</h2>
+            <p class="sheet-sub">Dán JSON xuất ra từ <code>dumpSample()</code> (hoặc chọn file JSON đã lưu) để xem ngay cây trường WC / WT / WO / Asset / WCS và các enum trạng thái thực tế.</p>
+          </div>
+          <div class="btn-row">
+            <label class="btn btn-sm" for="step0-file-input" style="cursor:pointer;">Mở file JSON</label>
+            <input id="step0-file-input" type="file" accept=".json,application/json" style="display:none;" />
+            <button class="btn btn-primary btn-sm" id="btn-parse-step0" type="button">Phân tích JSON</button>
+            <button class="btn btn-sm" id="btn-copy-mapping-md" type="button" disabled>Copy bảng Mapping (.md)</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <textarea id="step0-json-input" class="mono" rows="7" placeholder='Dán JSON từ window.dumpSample() vào đây...'></textarea>
+        </div>
+
+        <div id="step0-analysis-output" style="margin-top:16px;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: WT CHECKER -->
+    <section class="tab-panel" id="panel-wt">
+      <div class="split-2">
+        <div class="sheet">
+          <div class="sheet-header">
+            <div>
+              <h2 class="sheet-title">Nhập thông tin Đề xuất cứu hộ (WT)</h2>
+              <p class="sheet-sub">Áp dụng quy trình VF_HM57 &amp; bộ rule WT-01 đến WT-12 của S42001.</p>
+            </div>
+          </div>
+
+          <div class="grid-form">
+            <div class="field">
+              <label for="wt-code">Mã đề xuất WT</label>
+              <input id="wt-code" type="text" placeholder="VD: S42001-WT-26-12-0001" />
+            </div>
+            <div class="field">
+              <label for="wt-wo">Mã WO</label>
+              <input id="wt-wo" type="text" placeholder="VD: WO-S42001-..." />
+            </div>
+            <div class="field">
+              <label for="wt-plate">Biển số xe</label>
+              <input id="wt-plate" type="text" placeholder="VD: 66A-123.45" />
+            </div>
+            <div class="field">
+              <label for="wt-cvdv">Họ tên đầy đủ CVDV <span class="hint">(không viết tắt)</span></label>
+              <input id="wt-cvdv" type="text" placeholder="VD: Lê Hồ Hồng Phúc" />
+            </div>
+            <div class="field">
+              <label for="wt-rsa">Mã RSA (12 ký tự)</label>
+              <input id="wt-rsa" type="text" placeholder="VD: 260330YARN7B" />
+            </div>
+            <div class="field">
+              <label for="wt-vehicle-type">Loại xe (WT-04)</label>
+              <select id="wt-vehicle-type">
+                <option value="personal">Xe cá nhân / biển trắng</option>
+                <option value="gsm_yellow">Xe GSM / biển vàng doanh nghiệp</option>
+              </select>
+            </div>
+
+            <div class="field full">
+              <label for="wt-origin">Vị trí cứu hộ trên RSA <span class="hint">(địa chỉ hoặc tọa độ lat,lng)</span></label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <input id="wt-origin" type="text" placeholder="VD: Tân Long, Thanh Bình, Đồng Tháp hoặc 10.4512,105.6234" style="flex:1;min-width:220px;" />
+                <a class="btn btn-primary btn-sm" id="btn-open-gmaps" href="#" target="_blank" rel="noopener">Mở Google Maps đo km</a>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="wt-km-gmaps">Km Google Maps ngắn nhất (1 chiều)</label>
+              <input id="wt-km-gmaps" type="number" step="0.1" min="0" placeholder="VD: 18" />
+            </div>
+            <div class="field">
+              <label for="wt-km-dms">Km khai tính phí trên DMS</label>
+              <input id="wt-km-dms" type="number" step="0.1" min="0" placeholder="VD: 58" />
+            </div>
+
+            <div class="field">
+              <label for="wt-arrival-min">Thời gian CHV tiếp cận (phút)</label>
+              <input id="wt-arrival-min" type="number" step="1" min="0" placeholder="VD: 95" />
+            </div>
+            <div class="field">
+              <label for="wt-a1">Đơn giá A1 từ km 11 (đ/km, trước VAT)</label>
+              <input id="wt-a1" type="number" step="1000" min="0" placeholder="Chưa cố định – nhập để tính (VD: 25000)" />
+            </div>
+
+            <div class="field">
+              <label for="wt-time-slot">Khung giờ chứng minh (D)</label>
+              <select id="wt-time-slot">
+                <option value="1">Bình thường (D = 1)</option>
+                <option value="1.5">Cao điểm 07h–09h / 16h–19h (D = 1,5)</option>
+                <option value="2_night">Ban đêm 21h–07h (D = 2)</option>
+                <option value="2_holiday">Ngày lễ (D = 2)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wt-dispatch">Phụ phí điều phối (E)</label>
+              <select id="wt-dispatch">
+                <option value="1.15">Có phụ phí điều phối (E = 1,15)</option>
+                <option value="1">Không áp dụng (E = 1)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="wt-pull">Phí kéo xe / kéo hầm (≤ 1.000.000đ)</label>
+              <input id="wt-pull" type="number" step="10000" min="0" value="0" />
+            </div>
+            <div class="field">
+              <label for="wt-crane">Phí cẩu xe (≤ 3.000.000đ)</label>
+              <input id="wt-crane" type="number" step="10000" min="0" value="0" />
+            </div>
+            <div class="field">
+              <label for="wt-rollers">Số lượng con lăn (100.000đ/cái)</label>
+              <input id="wt-rollers" type="number" step="1" min="0" value="0" />
+            </div>
+            <div class="field">
+              <label for="wt-toll">Vé cầu đường / phà (trước VAT)</label>
+              <input id="wt-toll" type="number" step="1000" min="0" value="0" />
+            </div>
+            <div class="field">
+              <label for="wt-proposed">Số tiền XDV đề xuất trên DMS (trước VAT)</label>
+              <input id="wt-proposed" type="number" step="1000" min="0" placeholder="VD: 2356000" />
+            </div>
+            <div class="field">
+              <label for="wt-cause">Nguyên nhân cứu hộ</label>
+              <select id="wt-cause">
+                <option value="warranty_fault">Lỗi chất lượng / hư hỏng bảo hành</option>
+                <option value="out_of_battery">Hết pin kéo về trạm sạc / nhà KH</option>
+                <option value="jumpstart_12v">Kích bình 12V</option>
+              </select>
+            </div>
+
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wt-customer-delay-proof" type="checkbox" />
+                <span>Khách hẹn lùi giờ <strong>và có bằng chứng khách đồng ý</strong> (ảnh tin nhắn hoặc ghi âm – WT-06)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wt-has-battery-fee" type="checkbox" />
+                <span>Đề xuất có tính khoản <strong>chi phí câu bình</strong> (dễ bị cấp 2 từ chối – WT-09)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wt-not-nearest-missing-note" type="checkbox" />
+                <span>Có ĐL khác gần hơn nhưng ô "Nguyên nhân cứu hộ" thiếu ghi chú <code>+ĐL gần nhất x km</code> (WT-03)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wt-odo-invalid" type="checkbox" />
+                <span>Ảnh ODO không đạt (bị mờ / chụp Trip A-B / nhỏ hơn lần vào xưởng trước – WT-05)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wt-missing-signatures" type="checkbox" />
+                <span>Biên bản giao nhận thiếu chữ ký (cần đủ 3 chữ ký: KH – XDV – ĐV cứu hộ – WT-11)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="sheet" id="wt-result-sheet">
+            <h2 class="sheet-title" style="margin-bottom:12px;">Kết quả kiểm tra WT cấp 1</h2>
+            <div id="wt-verdict-banner" class="status-banner status-warn">Nhập thông số bên trái để kiểm tra</div>
+
+            <div class="kpi-strip">
+              <div class="kpi-item">
+                <div class="kpi-label">Thời gian cho phép</div>
+                <div class="kpi-value" id="wt-kpi-allowed-min">--</div>
+              </div>
+              <div class="kpi-item">
+                <div class="kpi-label">Độ lệch km (DMS vs GMaps)</div>
+                <div class="kpi-value" id="wt-kpi-km-diff">--</div>
+              </div>
+              <div class="kpi-item">
+                <div class="kpi-label">CPCH đúng (trước VAT)</div>
+                <div class="kpi-value" id="wt-kpi-cpch">--</div>
+              </div>
+            </div>
+
+            <ul class="issue-list" id="wt-issues-list"></ul>
+
+            <div style="margin-bottom:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="font-size:12.5px;">Ghi chú CPCH chuẩn mẫu (WT-08):</strong>
+                <button class="btn btn-sm" id="btn-copy-wt-cpch-note" type="button">Copy ghi chú</button>
+              </div>
+              <div class="output-box" id="wt-cpch-note">--</div>
+            </div>
+
+            <div style="margin-bottom:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="font-size:12.5px;">Comment trả về DMS soạn sẵn:</strong>
+                <button class="btn btn-sm" id="btn-copy-wt-comment" type="button">Copy Comment</button>
+              </div>
+              <div class="output-box" id="wt-comment-out">--</div>
+            </div>
+
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="font-size:12.5px;">Bản nhắn Zalo cho CVDV:</strong>
+                <button class="btn btn-sm" id="btn-copy-wt-zalo" type="button">Copy tin Zalo</button>
+              </div>
+              <div class="output-box" id="wt-zalo-out">--</div>
+            </div>
+          </div>
+
+          <div class="sheet">
+            <h3 class="sheet-title" style="margin-bottom:8px;">Checklist 9 mục ảnh / video bắt buộc (WT-10)</h3>
+            <p class="sheet-sub" style="margin-bottom:12px;">Chất lượng ảnh/video luôn do người duyệt xác nhận. Tick đủ 9 mục để loại trạng thái <strong>CẦN XEM ẢNH</strong>.</p>
+            <div class="checklist-grid" id="wt-photo-checklist"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: WC CHECKER -->
+    <section class="tab-panel" id="panel-wc">
+      <div class="split-2">
+        <div class="sheet">
+          <div class="sheet-header">
+            <div>
+              <h2 class="sheet-title">Nhập thông tin Đề xuất bảo hành (WC)</h2>
+              <p class="sheet-sub">Áp dụng VF_HM13.1, Thông báo điều chỉnh 07/05/2026 &amp; Danh mục hậu kiểm 260415.</p>
+            </div>
+          </div>
+
+          <div class="grid-form">
+            <div class="field">
+              <label for="wc-code">Mã đề xuất WC</label>
+              <input id="wc-code" type="text" placeholder="VD: WC-S42001-26-11-30-14-0001" />
+            </div>
+            <div class="field">
+              <label for="wc-wo">Mã WO</label>
+              <input id="wc-wo" type="text" placeholder="VD: WO-S42001-..." />
+            </div>
+            <div class="field">
+              <label for="wc-cvdv">Họ tên đầy đủ CVDV <span class="hint">(không viết tắt)</span></label>
+              <input id="wc-cvdv" type="text" placeholder="VD: Nguyễn Hoàng Phúc" />
+            </div>
+            <div class="field">
+              <label for="wc-amount">Tổng tiền đề xuất (VNĐ)</label>
+              <input id="wc-amount" type="number" step="10000" min="0" placeholder="VD: 4990000 hoặc 5000000" />
+            </div>
+            <div class="field">
+              <label for="wc-type">Loại hình bảo hành chọn trên WC</label>
+              <select id="wc-type">
+                <option value="other">Bảo hành khác</option>
+                <option value="campaign">Bảo hành chiến dịch / cải tiến liên tục</option>
+                <option value="support_50">Hỗ trợ 50%</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wc-submit-mode">Loại nộp hồ sơ (WC-02)</label>
+              <select id="wc-submit-mode">
+                <option value="first">Nộp lần đầu (hạn ≤ 7 ngày từ ngày hoàn thành LSC)</option>
+                <option value="resubmit">Nộp lại sau trả về (hạn ≤ 3 ngày, tối đa 3 lần/cấp)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wc-base-date">Ngày hoàn thành LSC / Ngày bị trả về</label>
+              <input id="wc-base-date" type="date" />
+            </div>
+            <div class="field">
+              <label for="wc-check-date">Ngày kiểm tra / dự kiến nộp</label>
+              <input id="wc-check-date" type="date" />
+            </div>
+
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wc-has-fam" type="checkbox" />
+                <span>VIN có <strong>FAM No / chiến dịch đang mở</strong> liên quan phụ tùng / hiện tượng (WC-03 – bài học càng chữ I)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wc-has-dtc" type="checkbox" />
+                <span>Hư hỏng hệ thống điện / pin / có mã lỗi <strong>DTC</strong></span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wc-dtc-attached" type="checkbox" />
+                <span>Đã đính kèm <strong>Báo cáo DTC đọc tại thời điểm lỗi</strong> (trước khi xóa lỗi, có VIN &amp; ngày giờ – WC-07)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wc-bckt-attached" type="checkbox" checked />
+                <span>Đã đính kèm <strong>Báo cáo kỹ thuật (BCKT)</strong> &amp; quyết toán có chữ ký KH + ĐL (WC-07/08)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wc-in-wcs" type="checkbox" />
+                <span>WC đang nằm trong một <strong>bảng kê WCS</strong> (WC-15 – cảnh báo kẹt bảng kê)</span>
+              </label>
+            </div>
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="wc-recall-part" type="checkbox" />
+                <span>Có phụ tùng thuộc diện <strong>thu hồi</strong> (pin lithium, túi khí, động cơ, PDU, bộ sạc – WC-13)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="sheet">
+          <h2 class="sheet-title" style="margin-bottom:12px;">Kết quả kiểm tra WC cấp 1</h2>
+          <div id="wc-verdict-banner" class="status-banner status-ok">Sẵn sàng kiểm tra</div>
+
+          <div class="kpi-strip">
+            <div class="kpi-item">
+              <div class="kpi-label">Phân quyền (WC-01)</div>
+              <div class="kpi-value" id="wc-kpi-auth" style="font-size:13.5px;">--</div>
+            </div>
+            <div class="kpi-item">
+              <div class="kpi-label">Hạn còn lại (WC-02)</div>
+              <div class="kpi-value" id="wc-kpi-deadline">--</div>
+            </div>
+            <div class="kpi-item">
+              <div class="kpi-label">Lưu kho phụ tùng</div>
+              <div class="kpi-value" id="wc-kpi-retention" style="font-size:13px;">60 ngày</div>
+            </div>
+          </div>
+
+          <ul class="issue-list" id="wc-issues-list"></ul>
+
+          <div style="margin-bottom:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong style="font-size:12.5px;">Comment trả về DMS soạn sẵn:</strong>
+              <button class="btn btn-sm" id="btn-copy-wc-comment" type="button">Copy Comment</button>
+            </div>
+            <div class="output-box" id="wc-comment-out">--</div>
+          </div>
+
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong style="font-size:12.5px;">Bản nhắn Zalo cho CVDV:</strong>
+              <button class="btn btn-sm" id="btn-copy-wc-zalo" type="button">Copy tin Zalo</button>
+            </div>
+            <div class="output-box" id="wc-zalo-out">--</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: TIER 2 LESSONS -->
+    <section class="tab-panel" id="panel-lessons">
+      <div class="sheet">
+        <div class="sheet-header">
+          <div>
+            <h2 class="sheet-title">Bài học cấp 2 – Lịch sử trả về / khóa thực tế tại S42001</h2>
+            <p class="sheet-sub">Seed sẵn từ các ca WC &amp; WT bị cấp 2 (VinFast / BHTC / hậu kiểm) trả về. Ở Bước 3, userscript sẽ tự quét thêm toàn bộ lịch sử 6 tháng gần nhất trực tiếp từ DMS.</p>
+          </div>
+          <div class="btn-row">
+            <select id="lessons-filter-type" style="width:auto;">
+              <option value="ALL">Tất cả (WC + WT)</option>
+              <option value="WC">Chỉ WC (Bảo hành)</option>
+              <option value="WT">Chỉ WT (Cứu hộ)</option>
+            </select>
+            <input id="lessons-search" type="text" placeholder="Tìm mã WC/WT, từ khóa lỗi..." style="width:240px;" />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Loại</th>
+                <th>Rule chặn</th>
+                <th>Lỗi cấp 2 ghi nhận / Bài học</th>
+                <th>Ví dụ mã WC / WT thực tế</th>
+              </tr>
+            </thead>
+            <tbody id="lessons-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="sheet">
+        <h3 class="sheet-title" style="margin-bottom:10px;">Bộ từ khóa tự gom comment trả về cấp 2</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Nhóm lỗi</th>
+                <th>Từ khóa nhận diện</th>
+                <th>Rule tương ứng</th>
+              </tr>
+            </thead>
+            <tbody id="keywords-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: CONFIG -->
+    <section class="tab-panel" id="panel-config">
+      <div class="sheet">
+        <div class="sheet-header">
+          <div>
+            <h2 class="sheet-title">Cấu hình chính sách (config/rules.json)</h2>
+            <p class="sheet-sub">Các mục đang để trống là <strong>chờ QLV xác nhận</strong>. Bạn có thể điền trực tiếp ở đây để lưu tạm vào <code>localStorage</code> hoặc xuất file <code>rules.json</code> cập nhật vào repo.</p>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" id="btn-save-local-config" type="button">Lưu vào trình duyệt</button>
+            <button class="btn btn-sm" id="btn-download-rules" type="button">Xuất file rules.json</button>
+          </div>
+        </div>
+
+        <div class="grid-form" style="margin-bottom:16px;">
+          <div class="field">
+            <label for="cfg-a1">Đơn giá A1 từ km thứ 11 (đ/km, trước VAT) <span class="pill pill-yellow">Chờ xác nhận</span></label>
+            <input id="cfg-a1" type="number" step="1000" min="0" placeholder="Chưa thiết lập (VD: 25000)" />
+          </div>
+          <div class="field">
+            <label for="cfg-threshold">Ngưỡng phân quyền WC (VNĐ, từ 07/05/2026)</label>
+            <input id="cfg-threshold" type="number" step="100000" min="0" value="5000000" />
+          </div>
+          <div class="field full">
+            <label for="cfg-extra-costs">Danh mục chi phí phát sinh được phép tính <span class="pill pill-yellow">Chờ xác nhận</span></label>
+            <input id="cfg-extra-costs" type="text" placeholder="VD: Kéo xe ≤ 1tr, Cẩu ≤ 3tr, Con lăn 100k/cái, Vé cầu đường/phà chưa VAT..." />
+          </div>
+          <div class="field full">
+            <label for="cfg-holidays">Danh sách ngày lễ áp dụng hệ số D = 2 (cách nhau dấu phẩy) <span class="pill pill-yellow">Chờ xác nhận</span></label>
+            <input id="cfg-holidays" type="text" placeholder="VD: 2026-01-01, 2026-04-30, 2026-05-01, 2026-09-02" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="cfg-raw-json">Nội dung <code>rules.json</code> hiện tại</label>
+          <textarea id="cfg-raw-json" class="mono" rows="16" readonly></textarea>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Trợ lý duyệt cấp 1 – XDV VinFast Huy Tiến Dũng Sa Đéc (S42001) • Chỉ đọc (GET-only)</span>
+    <a href="https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001" target="_blank" rel="noopener">Mã nguồn trên GitHub</a>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -260,11 +260,25 @@ ${core}
 }
 
 const distDir = path.join(ROOT, 'dist');
+const docsDir = path.join(ROOT, 'docs');
 fs.mkdirSync(distDir, { recursive: true });
+fs.mkdirSync(docsDir, { recursive: true });
 
-fs.writeFileSync(path.join(distDir, 'step0-dump-sample.user.js'), buildStep0Userscript(), 'utf8');
-fs.writeFileSync(path.join(distDir, 'step0-console-snippet.js'), buildConsoleSnippet(), 'utf8');
+const userscriptContent = buildStep0Userscript();
+const snippetContent = buildConsoleSnippet();
+const rulesContent = readText('config/rules.json');
+
+fs.writeFileSync(path.join(distDir, 'step0-dump-sample.user.js'), userscriptContent, 'utf8');
+fs.writeFileSync(path.join(distDir, 'step0-console-snippet.js'), snippetContent, 'utf8');
+
+// Đồng bộ sang docs/ để GitHub Pages hỗ trợ cài 1-click Tampermonkey & copy Console snippet
+fs.writeFileSync(path.join(docsDir, 'step0-dump-sample.user.js'), userscriptContent, 'utf8');
+fs.writeFileSync(path.join(docsDir, 'step0-console-snippet.js'), snippetContent, 'utf8');
+fs.writeFileSync(path.join(docsDir, 'rules.json'), rulesContent, 'utf8');
 
 console.log('Built successfully:');
 console.log(' - dist/step0-dump-sample.user.js');
 console.log(' - dist/step0-console-snippet.js');
+console.log(' - docs/step0-dump-sample.user.js');
+console.log(' - docs/step0-console-snippet.js');
+console.log(' - docs/rules.json');

@@ -1,6 +1,8 @@
 # Trợ lý duyệt cấp 1 – WC & WT (XDV VinFast S42001)
 
-Ứng dụng Tampermonkey (CHỈ ĐỌC `GET`) hỗ trợ kiểm tra trước khi duyệt cấp 1 đối với:
+🌐 **Link mở Web App (GitHub Pages):** https://nguyentaiduc97.github.io/tro-ly-duyet-cap-1-s42001/
+
+Ứng dụng hỗ trợ kiểm tra trước khi duyệt cấp 1 (CHỈ ĐỌC `GET`) đối với:
 - **WC** – Đề xuất bảo hành ô tô
 - **WT** – Đề xuất chi phí cứu hộ
 
