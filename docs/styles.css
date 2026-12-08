@@ -569,6 +569,73 @@ tr:last-child td {
   color: var(--ink-muted);
 }
 
+.live-subnav {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.sub-pill {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 7px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.sub-pill.active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #ffffff;
+}
+
+.mobile-zalo-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.mobile-zalo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.mobile-zalo-name {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.mobile-claim-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 13px 14px;
+  margin-bottom: 10px;
+}
+
+.btn-block-mobile {
+  padding: 11px 16px;
+  font-size: 14px;
+}
+
+.mobile-bottom-nav {
+  display: none;
+}
+
 .footer {
   max-width: 1200px;
   margin: 0 auto;
@@ -590,11 +657,73 @@ tr:last-child td {
   }
 }
 
+@media (max-width: 720px) {
+  .nav-bar {
+    display: none;
+  }
+  .container {
+    padding: 14px 12px 92px;
+  }
+  .topbar-inner {
+    padding: 11px 14px;
+  }
+  .brand-block h1 {
+    font-size: 16px;
+  }
+  .topbar-badges {
+    display: none;
+  }
+  .btn-block-mobile {
+    width: 100%;
+  }
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    background: var(--surface);
+    border-top: 1px solid var(--border-strong);
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -4px 16px rgba(15, 31, 51, 0.08);
+  }
+  .mobile-bnav-btn {
+    appearance: none;
+    background: transparent;
+    border: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 5px 2px;
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    cursor: pointer;
+  }
+  .mobile-bnav-btn.active {
+    color: var(--brand);
+  }
+  .mobile-bnav-ico {
+    font-size: 17px;
+    line-height: 1.1;
+  }
+  .toast {
+    bottom: 80px;
+    left: 14px;
+    right: 14px;
+    text-align: center;
+  }
+}
+
 @media (max-width: 600px) {
   .grid-form {
     grid-template-columns: 1fr;
   }
   .sheet {
-    padding: 16px;
+    padding: 14px;
   }
 }

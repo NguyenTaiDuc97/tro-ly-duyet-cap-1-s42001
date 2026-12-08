@@ -1,0 +1,19 @@
+{
+  "name": "Trợ lý duyệt cấp 1 – S42001",
+  "short_name": "Duyệt Cấp 1",
+  "description": "Kiểm tra nhanh WC & WT chờ duyệt cấp 1 và copy tin nhắn Zalo nhắc CVDV – XDV VinFast S42001.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f3f6fa",
+  "theme_color": "#0d1f36",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

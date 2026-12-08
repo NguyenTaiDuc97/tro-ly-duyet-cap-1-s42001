@@ -29,6 +29,7 @@ import {
   collectClaimMedia,
   runGeminiImageInspection,
 } from './media.js';
+import { buildMobileSyncPayload, pushSnapshotToGist } from './sync.js';
 
 const STORAGE_STATE_KEY = 's42001_l1_assistant_state_v1';
 const SHEETJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
@@ -109,6 +110,10 @@ export function mountLevel1Assistant(CONFIG) {
     mediaDefectsByCode: saved.mediaDefectsByCode || {},
     geminiApiKey: String(saved.geminiApiKey || ''),
     geminiModel: String(saved.geminiModel || 'gemini-2.5-flash'),
+    syncEnabled: Boolean(saved.syncEnabled),
+    githubGistToken: String(saved.githubGistToken || ''),
+    githubGistId: String(saved.githubGistId || ''),
+    lastSyncedAt: saved.lastSyncedAt || null,
     aiReportsByCode: {},
     lastScan: null,
     tier2Live: null,
@@ -141,6 +146,10 @@ export function mountLevel1Assistant(CONFIG) {
       mediaDefectsByCode: state.mediaDefectsByCode,
       geminiApiKey: state.geminiApiKey,
       geminiModel: state.geminiModel,
+      syncEnabled: state.syncEnabled,
+      githubGistToken: state.githubGistToken,
+      githubGistId: state.githubGistId,
+      lastSyncedAt: state.lastSyncedAt,
     });
   }
 
@@ -1122,6 +1131,32 @@ export function mountLevel1Assistant(CONFIG) {
       </div>
 
       <div class="s42-card">
+        <strong style="font-size:14px;">📱 Đồng bộ tự động sang App Điện thoại (Secret GitHub Gist – riêng tư, không PII)</strong>
+        <p style="font-size:12px;color:#64748b;margin:4px 0 10px;">
+          Máy tính ở xưởng mở DMS sẽ tự đẩy kết quả check cấp 1 &amp; tin nhắn Zalo soạn sẵn lên Secret Gist mỗi khi quét xong. Mở App trên điện thoại (<code>nguyentaiduc97.github.io/tro-ly-duyet-cap-1-s42001/</code>) để xem &amp; copy gửi Zalo mọi lúc mọi nơi.
+        </p>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">GitHub Token (chỉ cần quyền <code>gist</code>)</label>
+            <input id="s42-cfg-gist-token" type="password" value="${esc(state.githubGistToken)}" placeholder="ghp_... hoặc github_pat_..." style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Gist ID (để trống lần đầu sẽ tự tạo Secret Gist mới)</label>
+            <input id="s42-cfg-gist-id" type="text" value="${esc(state.githubGistId)}" placeholder="Tự động điền sau lần đồng bộ đầu tiên" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:12.5px;cursor:pointer;">
+          <input id="s42-cfg-sync-enabled" type="checkbox" ${state.syncEnabled ? 'checked' : ''} />
+          <span>Tự động đẩy dữ liệu sang App Điện thoại sau mỗi lần quét DMS</span>
+        </label>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <button class="s42-btn ok" id="s42-btn-sync-now" type="button">☁️ Đồng bộ lên Điện thoại ngay</button>
+          <button class="s42-btn" id="s42-btn-copy-mobile-json" type="button">📋 Copy gói dữ liệu (dán tay lên điện thoại)</button>
+          <span style="font-size:11.5px;color:#64748b;">${state.lastSyncedAt ? `Đồng bộ gần nhất: ${new Date(state.lastSyncedAt).toLocaleString('vi-VN')}` : 'Chưa đồng bộ lần nào'}</span>
+        </div>
+      </div>
+
+      <div class="s42-card">
         <strong style="font-size:14px;">🔎 Công cụ Bước 0 – Dump Sample Schema (ẩn PII)</strong>
         <p style="font-size:12.5px;color:#64748b;margin:4px 0 10px;">
           Nếu có trường nào báo "KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay" hoặc DTR chưa hiện ảnh, bấm chạy công cụ này để xuất cây key/kiểu dữ liệu JSON (đã ẩn toàn bộ SĐT/CCCD/tên KH) gửi lại để tinh chỉnh mapping chính xác 100%.
@@ -1152,6 +1187,29 @@ export function mountLevel1Assistant(CONFIG) {
     else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
 
     bindDynamicEvents();
+  }
+
+  async function syncScanToMobile(silent = false) {
+    if (!state.lastScan || !state.githubGistToken) return;
+    try {
+      const payload = buildMobileSyncPayload(state.lastScan, {
+        includeNeedPhoto: state.includeNeedPhotoInZalo,
+      });
+      const res = await pushSnapshotToGist({
+        token: state.githubGistToken,
+        gistId: state.githubGistId,
+        payload,
+      });
+      state.githubGistId = res.gistId;
+      state.lastSyncedAt = res.updatedAt;
+      persistState();
+      if (!silent) {
+        toast(`Đã đồng bộ lên Điện thoại! (Gist ID: ${res.gistId})`);
+        if (state.activeTab === 'config') renderActiveTab();
+      }
+    } catch (err) {
+      if (!silent) toast('Lỗi đồng bộ điện thoại: ' + err.message);
+    }
   }
 
   function bindDynamicEvents() {
@@ -1266,12 +1324,18 @@ export function mountLevel1Assistant(CONFIG) {
           .filter(Boolean);
         const keyRaw = bodyEl.querySelector('#s42-cfg-gemini-key').value.trim();
         const modelRaw = bodyEl.querySelector('#s42-cfg-gemini-model').value;
+        const gistTokRaw = bodyEl.querySelector('#s42-cfg-gist-token')?.value.trim() || '';
+        const gistIdRaw = bodyEl.querySelector('#s42-cfg-gist-id')?.value.trim() || '';
+        const syncChk = Boolean(bodyEl.querySelector('#s42-cfg-sync-enabled')?.checked);
 
         state.a1 = a1Raw !== '' ? Number(a1Raw) : null;
         state.autoPollMinutes = Math.max(1, Math.min(60, pollRaw));
         state.holidays = holRaw;
         state.geminiApiKey = keyRaw;
         state.geminiModel = modelRaw || 'gemini-2.5-flash';
+        state.githubGistToken = gistTokRaw;
+        state.githubGistId = gistIdRaw;
+        state.syncEnabled = syncChk;
         persistState();
         setupAutoPoll();
 
@@ -1280,7 +1344,35 @@ export function mountLevel1Assistant(CONFIG) {
             recalculateWtByCode(wt.code);
           }
         }
-        toast('Đã lưu cấu hình & Gemini API key cục bộ trên trình duyệt!');
+        toast('Đã lưu cấu hình cục bộ trên trình duyệt!');
+      });
+    }
+
+    const syncNowBtn = bodyEl.querySelector('#s42-btn-sync-now');
+    if (syncNowBtn) {
+      syncNowBtn.addEventListener('click', async () => {
+        const gistTokRaw = bodyEl.querySelector('#s42-cfg-gist-token')?.value.trim() || '';
+        const gistIdRaw = bodyEl.querySelector('#s42-cfg-gist-id')?.value.trim() || '';
+        const syncChk = Boolean(bodyEl.querySelector('#s42-cfg-sync-enabled')?.checked);
+        state.githubGistToken = gistTokRaw;
+        state.githubGistId = gistIdRaw;
+        state.syncEnabled = syncChk;
+        persistState();
+        if (!state.lastScan) return toast('Hãy bấm "Quét chờ cấp 1" trước khi đồng bộ.');
+        if (!state.githubGistToken) return toast('Hãy nhập GitHub Token (quyền gist) trước.');
+        syncNowBtn.disabled = true;
+        await syncScanToMobile(false);
+        syncNowBtn.disabled = false;
+      });
+    }
+
+    const copyMobileJsonBtn = bodyEl.querySelector('#s42-btn-copy-mobile-json');
+    if (copyMobileJsonBtn) {
+      copyMobileJsonBtn.addEventListener('click', async () => {
+        if (!state.lastScan) return toast('Chưa có dữ liệu quét để copy.');
+        const payload = buildMobileSyncPayload(state.lastScan, { includeNeedPhoto: state.includeNeedPhotoInZalo });
+        await copyClipboard(JSON.stringify(payload));
+        toast('Đã copy gói dữ liệu! Gửi qua Zalo Cloud của tôi rồi dán vào App Điện thoại.');
       });
     }
 
@@ -1349,6 +1441,9 @@ export function mountLevel1Assistant(CONFIG) {
         },
       });
       state.lastScan = res;
+      if (state.syncEnabled && state.githubGistToken) {
+        await syncScanToMobile(true);
+      }
       const errNote = res.errors.length > 0 ? ` • ${res.errors.length} cảnh báo API` : '';
       statusEl.textContent = `Cập nhật lúc ${new Date().toLocaleTimeString('vi-VN')}: ${res.wcResults.length} WC + ${res.wtResults.length} WT${errNote}`;
       if (!silent) toast(`Đã kiểm tra xong: ${res.wcResults.length} WC & ${res.wtResults.length} WT`);
