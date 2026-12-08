@@ -2,9 +2,16 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Trợ lý duyệt cấp 1 (WC &amp; WT) – XDV VinFast S42001</title>
-  <meta name="description" content="Ứng dụng hỗ trợ kiểm tra trước khi duyệt cấp 1 đề xuất bảo hành (WC) và đề xuất cứu hộ (WT) cho XDV VinFast Huy Tiến Dũng Sa Đéc (S42001) – Chỉ đọc GET." />
+  <meta name="description" content="Ứng dụng PWA trên điện thoại &amp; máy tính hỗ trợ kiểm tra trước khi duyệt cấp 1 đề xuất bảo hành (WC) và cứu hộ (WT) cho XDV VinFast S42001." />
+  <meta name="theme-color" content="#0d1f36" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Duyệt Cấp 1" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -18,26 +25,94 @@
         <div class="brand-meta">XDV VinFast Huy Tiến Dũng Sa Đéc • Mã NPP: S42001 • 48 QL80, Sa Đéc, Đồng Tháp</div>
       </div>
       <div class="topbar-badges">
+        <span class="meta-tag">App Điện thoại (PWA)</span>
         <span class="meta-tag">Chỉ đọc (GET-only)</span>
         <span class="meta-tag">Không lưu mật khẩu</span>
-        <span class="meta-tag">Mục tiêu trả về HO ≤ 1%</span>
       </div>
     </div>
   </header>
 
   <nav class="nav-bar" aria-label="Chức năng chính">
     <div class="nav-inner">
-      <button class="tab-btn active" id="tab-btn-step0" data-tab="step0" type="button">1. Cài đặt tự động trên DMS</button>
-      <button class="tab-btn" id="tab-btn-wt" data-tab="wt" type="button">2. Kiểm tra nhanh WT (Cứu hộ)</button>
-      <button class="tab-btn" id="tab-btn-wc" data-tab="wc" type="button">3. Kiểm tra nhanh WC (Bảo hành)</button>
+      <button class="tab-btn active" id="tab-btn-live" data-tab="live" type="button">1. 📱 Duyệt cấp 1 &amp; Nhắn Zalo</button>
+      <button class="tab-btn" id="tab-btn-wt" data-tab="wt" type="button">2. Tính nhanh WT</button>
+      <button class="tab-btn" id="tab-btn-wc" data-tab="wc" type="button">3. Tính nhanh WC</button>
       <button class="tab-btn" id="tab-btn-lessons" data-tab="lessons" type="button">4. Bài học cấp 2</button>
-      <button class="tab-btn" id="tab-btn-config" data-tab="config" type="button">5. Cấu hình (rules.json)</button>
+      <button class="tab-btn" id="tab-btn-step0" data-tab="step0" type="button">5. Cài PC &amp; Đồng bộ</button>
+      <button class="tab-btn" id="tab-btn-config" data-tab="config" type="button">6. Cấu hình</button>
     </div>
   </nav>
 
   <main class="container">
-    <!-- TAB 1: FULL AUTO DMS INSTALL & STEP 0 -->
-    <section class="tab-panel active" id="panel-step0">
+    <!-- TAB 1 (MẶC ĐỊNH): LIVE MOBILE VIEW & 1-TAP COPY ZALO -->
+    <section class="tab-panel active" id="panel-live">
+      <div class="sheet">
+        <div class="sheet-header">
+          <div>
+            <h2 class="sheet-title">📱 Duyệt cấp 1 trên Điện thoại – Copy 1 chạm gửi Zalo</h2>
+            <p class="sheet-sub" id="live-sync-status">Chưa kết nối đồng bộ từ máy tính ở xưởng. Bấm "Kết nối đồng bộ" bên dưới hoặc nạp gói dữ liệu.</p>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-block-mobile" id="btn-live-refresh" type="button">🔄 Cập nhật lệnh mới nhất</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="live-kpi-strip">
+          <div class="kpi-item"><div class="kpi-label">WC chờ cấp 1</div><div class="kpi-value" id="live-kpi-wc">--</div></div>
+          <div class="kpi-item"><div class="kpi-label">WT chờ cấp 1</div><div class="kpi-value" id="live-kpi-wt">--</div></div>
+          <div class="kpi-item"><div class="kpi-label">Cần nhắc CVDV / Sắp quá hạn</div><div class="kpi-value" id="live-kpi-urgent">--</div></div>
+        </div>
+
+        <div class="live-subnav">
+          <button class="sub-pill active" data-live-view="zalo" type="button">💬 Nhắn CVDV (<span id="live-cnt-zalo">0</span>)</button>
+          <button class="sub-pill" data-live-view="wc" type="button">🛠️ Danh sách WC (<span id="live-cnt-wc">0</span>)</button>
+          <button class="sub-pill" data-live-view="wt" type="button">🚛 Danh sách WT (<span id="live-cnt-wt">0</span>)</button>
+        </div>
+
+        <div id="live-content-area"></div>
+      </div>
+
+      <details class="sheet" id="live-connect-details">
+        <summary style="cursor:pointer;font-weight:700;font-size:14.5px;list-style:none;">
+          ⚙️ Kết nối đồng bộ tự động từ PC xưởng &amp; Cài icon lên màn hình chính điện thoại (bấm mở)
+        </summary>
+        <div style="margin-top:14px;">
+          <div class="callout" style="margin-bottom:14px;">
+            <strong>Cách đưa App ra màn hình chính điện thoại (dùng như App thật):</strong>
+            <ul style="margin:6px 0 0;padding-left:18px;">
+              <li><strong>iPhone (Safari):</strong> Bấm nút <strong>Chia sẻ (↑)</strong> ở dưới màn hình → chọn <strong>Thêm vào MH chính (Add to Home Screen)</strong>.</li>
+              <li><strong>Android (Chrome):</strong> Bấm dấu <strong>⋮</strong> góc trên phải → chọn <strong>Thêm vào màn hình chính / Cài đặt ứng dụng</strong>.</li>
+            </ul>
+          </div>
+
+          <div class="grid-form" style="margin-bottom:12px;">
+            <div class="field">
+              <label for="live-gist-id">Secret Gist ID (lấy ở máy tính xưởng sau lần đồng bộ đầu tiên)</label>
+              <input id="live-gist-id" type="text" placeholder="VD: a1b2c3d4e5f6..." />
+            </div>
+            <div class="field">
+              <label for="live-gist-token">GitHub Token (chỉ cần quyền <code>gist</code>, lưu riêng trên điện thoại)</label>
+              <input id="live-gist-token" type="password" placeholder="ghp_... hoặc github_pat_..." />
+            </div>
+          </div>
+          <div class="btn-row" style="margin-bottom:16px;">
+            <button class="btn btn-primary btn-sm" id="btn-live-save-connect" type="button">💾 Lưu kết nối &amp; Tải dữ liệu ngay</button>
+            <button class="btn btn-sm" id="btn-live-clear-connect" type="button">Ngắt kết nối</button>
+          </div>
+
+          <div class="field">
+            <label for="live-paste-json">Hoặc nạp nhanh không cần Token (dán gói JSON copy từ PC qua Zalo Cloud của tôi):</label>
+            <textarea id="live-paste-json" class="mono" rows="3" placeholder='Dán gói JSON đồng bộ từ nút "Copy gói dữ liệu" trên PC...'></textarea>
+          </div>
+          <div class="btn-row" style="margin-top:8px;">
+            <button class="btn btn-sm" id="btn-live-import-json" type="button">📥 Nạp dữ liệu vào Điện thoại</button>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- TAB 5: FULL AUTO DMS INSTALL & STEP 0 -->
+    <section class="tab-panel" id="panel-step0">
       <div class="sheet">
         <div class="sheet-header">
           <div>
@@ -524,6 +599,14 @@
     <span>Trợ lý duyệt cấp 1 – XDV VinFast Huy Tiến Dũng Sa Đéc (S42001) • Chỉ đọc (GET-only)</span>
     <a href="https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001" target="_blank" rel="noopener">Mã nguồn trên GitHub</a>
   </footer>
+
+  <nav class="mobile-bottom-nav" aria-label="Điều hướng điện thoại">
+    <button class="mobile-bnav-btn active" data-tab="live" type="button"><span class="mobile-bnav-ico">📱</span><span>Duyệt C1</span></button>
+    <button class="mobile-bnav-btn" data-tab="wt" type="button"><span class="mobile-bnav-ico">🚛</span><span>Tính WT</span></button>
+    <button class="mobile-bnav-btn" data-tab="wc" type="button"><span class="mobile-bnav-ico">🛠️</span><span>Tính WC</span></button>
+    <button class="mobile-bnav-btn" data-tab="lessons" type="button"><span class="mobile-bnav-ico">📚</span><span>Bài học</span></button>
+    <button class="mobile-bnav-btn" data-tab="step0" type="button"><span class="mobile-bnav-ico">⚙️</span><span>Cài PC</span></button>
+  </nav>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="./app.js"></script>

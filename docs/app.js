@@ -70,15 +70,19 @@
     }
   }
 
-  // ===== TABS =====
+  // ===== TABS (Desktop + Mobile Bottom Nav) =====
+  function switchTab(target) {
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === target));
+    document.querySelectorAll('.mobile-bnav-btn').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === target));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${target}`));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
   function initTabs() {
-    const buttons = document.querySelectorAll('.tab-btn');
-    const panels = document.querySelectorAll('.tab-panel');
-    buttons.forEach((btn) => {
+    document.querySelectorAll('.tab-btn, .mobile-bnav-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const target = btn.getAttribute('data-tab');
-        buttons.forEach((b) => b.classList.toggle('active', b === btn));
-        panels.forEach((p) => p.classList.toggle('active', p.id === `panel-${target}`));
+        if (target) switchTab(target);
       });
     });
   }
@@ -790,9 +794,288 @@
     });
   }
 
+  // ===== LIVE MOBILE SYNC TAB (Secret GitHub Gist + Quick Paste JSON) =====
+  const LIVE_AUTH_KEY = 's42001_mobile_sync_auth_v1';
+  const LIVE_CACHE_KEY = 's42001_mobile_sync_cache_v1';
+  const SYNC_FILENAME = 's42001-duyet-cap-1-live.json';
+
+  let livePayload = null;
+  let liveViewMode = 'zalo';
+
+  function loadJsonStorage(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveJsonStorage(key, val) {
+    try {
+      if (val === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, JSON.stringify(val));
+    } catch (_) {
+      // ignore storage quota errors
+    }
+  }
+
+  function renderVerdictBadge(v) {
+    if (v === 'CHƯA ĐỦ') return '<span class="pill pill-red">🔴 CHƯA ĐỦ</span>';
+    if (v === 'CẦN XEM ẢNH') return '<span class="pill pill-yellow">🟡 CẦN XEM ẢNH</span>';
+    return '<span class="pill pill-green">🟢 ĐỦ</span>';
+  }
+
+  function renderLiveDashboard() {
+    const area = $('live-content-area');
+    const statusEl = $('live-sync-status');
+
+    if (!livePayload) {
+      $('live-kpi-wc').textContent = '--';
+      $('live-kpi-wt').textContent = '--';
+      $('live-kpi-urgent').textContent = '--';
+      $('live-cnt-zalo').textContent = '0';
+      $('live-cnt-wc').textContent = '0';
+      $('live-cnt-wt').textContent = '0';
+      area.innerHTML = `
+        <div class="callout">
+          <strong>Chưa có dữ liệu đồng bộ trên điện thoại.</strong>
+          <ol class="step-list" style="margin-top:6px;">
+            <li>Trên máy tính ở xưởng (đang đăng nhập DMS), cài Userscript ở mục <strong>Cài PC &amp; Đồng bộ</strong> → bật <strong>Đồng bộ sang App Điện thoại</strong> (dùng Secret Gist riêng tư).</li>
+            <li>Mở mục <strong>⚙️ Kết nối đồng bộ</strong> ngay bên dưới → dán <strong>Secret Gist ID + Token</strong> 1 lần duy nhất.</li>
+            <li>Từ đó về sau, mở App trên điện thoại là thấy ngay danh sách WC/WT chờ duyệt cấp 1 và bấm 1 chạm <strong>📋 Copy tin nhắn Zalo</strong>!</li>
+          </ol>
+        </div>
+      `;
+      return;
+    }
+
+    const wcItems = livePayload.wcItems || [];
+    const wtItems = livePayload.wtItems || [];
+    const zaloGroups = livePayload.zaloGroups || [];
+    const urgent = livePayload.stats?.urgentCount ?? 0;
+
+    $('live-kpi-wc').textContent = `${wcItems.length} (${livePayload.stats?.wc?.notOk ?? 0} đỏ)`;
+    $('live-kpi-wt').textContent = `${wtItems.length} (${livePayload.stats?.wt?.notOk ?? 0} đỏ)`;
+    $('live-kpi-urgent').textContent = `${zaloGroups.length} CVDV / ${urgent} gấp`;
+    $('live-cnt-zalo').textContent = String(zaloGroups.length);
+    $('live-cnt-wc').textContent = String(wcItems.length);
+    $('live-cnt-wt').textContent = String(wtItems.length);
+
+    const ts = livePayload.syncedAt || livePayload.scannedAt;
+    statusEl.textContent = ts
+      ? `Dữ liệu S42001 cập nhật lúc ${new Date(ts).toLocaleString('vi-VN')} • ${wcItems.length} WC, ${wtItems.length} WT.`
+      : 'Đã nạp dữ liệu đồng bộ S42001.';
+
+    document.querySelectorAll('.sub-pill').forEach((p) => {
+      p.classList.toggle('active', p.getAttribute('data-live-view') === liveViewMode);
+    });
+
+    if (liveViewMode === 'zalo') {
+      if (zaloGroups.length === 0) {
+        area.innerHTML = '<div class="status-banner status-ok">Không có đề xuất lỗi đỏ nào cần gửi nhắc CVDV!</div>';
+        return;
+      }
+      area.innerHTML =
+        `<div style="margin-bottom:10px;"><button class="btn btn-sm" id="btn-live-copy-all-zalo" type="button">📋 Copy tất cả (${zaloGroups.length} CVDV)</button></div>` +
+        zaloGroups
+          .map(
+            (g, idx) => `
+            <div class="mobile-zalo-card">
+              <div class="mobile-zalo-head">
+                <div>
+                  <div class="mobile-zalo-name">${escapeHtml(g.cvdvFullName)}</div>
+                  <div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;">
+                    ${g.redCount > 0 ? `<span class="pill pill-red">${g.redCount} CHƯA ĐỦ</span>` : ''}
+                    ${g.yellowCount > 0 ? `<span class="pill pill-yellow">${g.yellowCount} CẦN XEM ẢNH</span>` : ''}
+                  </div>
+                </div>
+                <button class="btn btn-primary btn-block-mobile btn-live-copy-zalo" data-idx="${idx}" type="button">📋 Copy tin nhắn Zalo</button>
+              </div>
+              <div class="output-box" id="live-zalo-msg-${idx}">${escapeHtml(g.zaloMessage)}</div>
+            </div>`
+          )
+          .join('');
+
+      area.querySelectorAll('.btn-live-copy-zalo').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = btn.getAttribute('data-idx');
+          const txt = $('live-zalo-msg-' + idx)?.textContent || '';
+          copyText(txt, 'Đã copy tin nhắn! Chuyển sang Zalo dán gửi ngay.');
+        });
+      });
+      const copyAll = $('btn-live-copy-all-zalo');
+      if (copyAll) {
+        copyAll.addEventListener('click', () => {
+          const allText = zaloGroups.map((g) => g.zaloMessage).join('\n\n---\n\n');
+          copyText(allText, `Đã copy toàn bộ ${zaloGroups.length} tin nhắn Zalo!`);
+        });
+      }
+      return;
+    }
+
+    const list = liveViewMode === 'wc' ? wcItems : wtItems;
+    if (list.length === 0) {
+      area.innerHTML = `<div class="muted">Không có đề xuất ${liveViewMode.toUpperCase()} nào trong lần đồng bộ này.</div>`;
+      return;
+    }
+
+    area.innerHTML = list
+      .map(
+        (item, idx) => `
+        <div class="mobile-claim-card">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+            <div>
+              <code style="font-weight:700;font-size:13px;">${escapeHtml(item.code)}</code>
+              <div style="font-size:12.5px;margin-top:2px;">
+                <strong>${escapeHtml(item.licensePlate)}</strong> • CVDV: <strong>${escapeHtml(item.cvdvFullName)}</strong>
+              </div>
+              <div class="muted" style="font-size:12px;">
+                WO: ${escapeHtml(item.workOrderNumber)} • Tiền ĐX: <strong>${formatVnd(item.proposedAmount)}</strong>
+                ${item.expectedAmount !== null && item.expectedAmount !== undefined ? ` • Đúng: <strong style="color:#0d8a55;">${formatVnd(item.expectedAmount)}</strong>` : ''}
+                ${item.authorityLabel ? ` • ${escapeHtml(item.authorityLabel)}` : ''}
+                ${item.remainingDays !== null && item.remainingDays !== undefined ? ` • Hạn còn: <strong>${item.remainingDays} ngày</strong>` : ''}
+              </div>
+            </div>
+            <div>${renderVerdictBadge(item.verdict)}</div>
+          </div>
+          ${
+            (item.issues || []).length > 0
+              ? `<ul class="issue-list" style="margin-top:8px;margin-bottom:8px;">
+                  ${item.issues
+                    .map(
+                      (f) =>
+                        `<li class="issue-item ${f.severity === 'RED' ? 'sev-red' : 'sev-yellow'}">
+                          <strong>[${escapeHtml(f.ruleId)}]</strong> ${escapeHtml(f.message)}
+                          ${f.action ? `<div>→ ${escapeHtml(f.action)}</div>` : ''}
+                        </li>`
+                    )
+                    .join('')}
+                </ul>`
+              : ''
+          }
+          <div class="btn-row">
+            ${item.returnComment ? `<button class="btn btn-sm btn-live-copy-comment" data-idx="${idx}" type="button">📋 Copy Comment DMS</button>` : ''}
+            ${item.gmapsUrl ? `<a class="btn btn-sm" href="${escapeHtml(item.gmapsUrl)}" target="_blank" rel="noopener">🗺️ Mở Google Maps</a>` : ''}
+          </div>
+        </div>`
+      )
+      .join('');
+
+    area.querySelectorAll('.btn-live-copy-comment').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const it = list[Number(btn.getAttribute('data-idx'))];
+        if (it && it.returnComment) copyText(it.returnComment, 'Đã copy Comment trả về DMS!');
+      });
+    });
+  }
+
+  async function pullLiveFromGist(silent = false) {
+    const auth = loadJsonStorage(LIVE_AUTH_KEY);
+    if (!auth || !auth.gistId || !auth.token) {
+      if (!silent) {
+        const det = $('live-connect-details');
+        if (det) det.open = true;
+        showToast('Hãy nhập Secret Gist ID & Token (hoặc dán JSON) để xem dữ liệu mới nhất.');
+      }
+      return;
+    }
+
+    const btn = $('btn-live-refresh');
+    if (btn) btn.disabled = true;
+    $('live-sync-status').textContent = 'Đang tải dữ liệu mới nhất từ Secret Gist...';
+
+    try {
+      const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(auth.gistId)}`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${auth.token}`,
+        },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const file = data?.files?.[SYNC_FILENAME] || Object.values(data?.files || {})[0];
+      if (!file || !file.content) throw new Error('Gist chưa có dữ liệu đồng bộ');
+      livePayload = JSON.parse(file.content);
+      saveJsonStorage(LIVE_CACHE_KEY, livePayload);
+      renderLiveDashboard();
+      if (!silent) showToast('Đã cập nhật danh sách chờ duyệt cấp 1 mới nhất!');
+    } catch (err) {
+      $('live-sync-status').textContent = 'Không tải được dữ liệu đồng bộ: ' + err.message;
+      if (!silent) showToast('Lỗi tải dữ liệu: ' + err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function initLiveMobileTab() {
+    const auth = loadJsonStorage(LIVE_AUTH_KEY);
+    if (auth) {
+      if (auth.gistId) $('live-gist-id').value = auth.gistId;
+      if (auth.token) $('live-gist-token').value = auth.token;
+    }
+
+    const cached = loadJsonStorage(LIVE_CACHE_KEY);
+    if (cached) livePayload = cached;
+    renderLiveDashboard();
+
+    if (auth && auth.gistId && auth.token) {
+      pullLiveFromGist(true);
+    }
+
+    document.querySelectorAll('.sub-pill').forEach((p) => {
+      p.addEventListener('click', () => {
+        liveViewMode = p.getAttribute('data-live-view') || 'zalo';
+        renderLiveDashboard();
+      });
+    });
+
+    $('btn-live-refresh').addEventListener('click', () => pullLiveFromGist(false));
+
+    $('btn-live-save-connect').addEventListener('click', () => {
+      const gistId = $('live-gist-id').value.trim();
+      const token = $('live-gist-token').value.trim();
+      if (!gistId || !token) {
+        showToast('Hãy nhập đủ Secret Gist ID và GitHub Token (quyền gist).');
+        return;
+      }
+      saveJsonStorage(LIVE_AUTH_KEY, { gistId, token });
+      pullLiveFromGist(false);
+    });
+
+    $('btn-live-clear-connect').addEventListener('click', () => {
+      saveJsonStorage(LIVE_AUTH_KEY, null);
+      $('live-gist-id').value = '';
+      $('live-gist-token').value = '';
+      showToast('Đã ngắt kết nối đồng bộ trên điện thoại.');
+    });
+
+    $('btn-live-import-json').addEventListener('click', () => {
+      const raw = $('live-paste-json').value.trim();
+      if (!raw) return showToast('Hãy dán gói JSON trước.');
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed.wcItems && !parsed.wtItems && !parsed.zaloGroups) {
+          throw new Error('Không đúng định dạng gói đồng bộ S42001');
+        }
+        livePayload = parsed;
+        saveJsonStorage(LIVE_CACHE_KEY, livePayload);
+        $('live-paste-json').value = '';
+        renderLiveDashboard();
+        showToast('Đã nạp dữ liệu chờ duyệt cấp 1 lên điện thoại!');
+      } catch (err) {
+        showToast('JSON không hợp lệ: ' + err.message);
+      }
+    });
+  }
+
   // ===== BOOTSTRAP =====
   async function boot() {
     initTabs();
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
     try {
       const res = await fetch('./rules.json');
       if (res.ok) baseRules = await res.json();
@@ -800,6 +1083,7 @@
       baseRules = {};
     }
 
+    initLiveMobileTab();
     initStep0();
     initConfigTab();
     initWtChecker();
