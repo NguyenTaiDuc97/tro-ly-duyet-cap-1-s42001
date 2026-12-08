@@ -1,10 +1,7 @@
 /**
  * [Bước 0] Console Snippet – S42001 Trợ lý duyệt cấp 1
- *
- * Cách dùng nhanh (không cần cài Tampermonkey):
- * 1. Đăng nhập https://dealer-portal.vinfast.com bằng tài khoản của bạn.
- * 2. Nhấn F12 -> tab Console -> dán toàn bộ file này và nhấn Enter.
- * 3. Sau đó chạy: const res = await window.dumpSample(); copy(JSON.stringify(res, null, 2));
+ * Dán vào F12 Console trên https://dealer-portal.vinfast.com rồi chạy:
+ * const res = await window.dumpSample(); copy(JSON.stringify(res, null, 2));
  */
 (function () {
   'use strict';
@@ -227,11 +224,21 @@ const CONFIG = {
 
 // === src/config.js ===
 /**
- * Configuration helper.
- * Trong môi trường Node, load trực tiếp từ config/rules.json.
- * Khi đóng gói userscript, scripts/build.js sẽ nhúng trực tiếp object CONFIG vào đầu file.
+ * Configuration constants & helpers.
+ * Trong Node, đọc từ config/rules.json; khi build userscript, scripts/build.js nhúng CONFIG trực tiếp.
  */
 const MISSING_DATA_LABEL = 'KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay';
+const VERDICT = Object.freeze({
+  OK: 'ĐỦ',
+  NOT_OK: 'CHƯA ĐỦ',
+  NEED_PHOTO: 'CẦN XEM ẢNH',
+});
+const SEVERITY = Object.freeze({
+  RED: 'RED',
+  YELLOW: 'YELLOW',
+  GREEN: 'GREEN',
+  INFO: 'INFO',
+});
 const DEFAULT_API_CONFIG = Object.freeze({
   baseUrl: 'https://dealer-portal-api.vinfast.com/api/',
   pageLimit: 50,
@@ -1331,7 +1338,7 @@ async function dumpSample(options = {}) {
   };
 
   console.log(
-    '%c[S42001 Bước 0] Đã nạp window.dumpSample() (CHỈ ĐỌC GET, ẩn PII). Chạy lệnh sau để lấy schema:\n' +
+    '%c[S42001 Bước 0] Đã nạp window.dumpSample() (CHỈ ĐỌC GET, ẩn PII). Chạy:\n' +
       'const res = await window.dumpSample(); copy(JSON.stringify(res, null, 2));',
     'color:#10b981;font-weight:bold;'
   );

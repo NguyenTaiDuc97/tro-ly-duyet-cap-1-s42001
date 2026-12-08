@@ -1,0 +1,4416 @@
+// ==UserScript==
+// @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
+// @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
+// @version      1.0.0
+// @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), kiểm tra rule & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
+// @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
+// @match        https://dealer-portal.vinfast.com/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+const CONFIG = {
+  "_meta": {
+    "version": "0.1.0-step0",
+    "note": "Mọi ngưỡng, đơn giá và hệ số nằm tại đây để tự cập nhật khi VinFast đổi chính sách. Các mục null là CHỜ XÁC NHẬN từ QLV/XDV, tuyệt đối không tự đặt số."
+  },
+  "dealer": {
+    "code": "S42001",
+    "name": "XDV VinFast Huy Tiến Dũng Sa Đéc",
+    "address": "48 QL80, Sa Đéc, Đồng Tháp",
+    "googleMapsDestination": "VinFast Huy Tiến Dũng - Sa Đéc, 48 QL80, Sa Đéc",
+    "qlv": "Trần Quốc Toản"
+  },
+  "api": {
+    "baseUrl": "https://dealer-portal-api.vinfast.com/api/",
+    "pageLimit": 50,
+    "maxConcurrency": 5,
+    "readOnlyStrict": true
+  },
+  "wc": {
+    "policyReferences": [
+      "VF_HM13.1 Quy trình hoạt động bảo hành TTVN",
+      "Thông báo điều chỉnh VF_HM13.01 (06/05/2026, hiệu lực 07/05/2026)",
+      "260415 Danh mục hậu kiểm bảo hành tại đại lý"
+    ],
+    "approvalThresholdVnd": 5000000,
+    "approvalThresholdEffectiveFrom": "2026-05-07",
+    "deadlines": {
+      "firstSubmitDays": 7,
+      "resubmitDays": 3,
+      "maxRejectPerLevel": 3,
+      "gddvApproveDays": 3,
+      "urgentRemainingDays": 1,
+      "onTimeTargetPercent": 95
+    },
+    "duplicateCheckWindowDays": 90,
+    "partRetentionDays": {
+      "default": 60,
+      "battery12V": 30
+    },
+    "recallPartKeywords": [
+      "pin lithium",
+      "pin cao áp",
+      "hv battery",
+      "túi khí",
+      "airbag",
+      "động cơ",
+      "motor",
+      "pdu",
+      "bộ sạc",
+      "obc",
+      "charger"
+    ],
+    "dtcRelatedKeywords": [
+      "dtc",
+      "mã lỗi",
+      "chẩn đoán",
+      "hệ thống điện",
+      "pin",
+      "bms",
+      "ecu",
+      "vcu",
+      "cảm biến",
+      "sensor",
+      "cảnh báo lỗi"
+    ],
+    "commercialVehicleIndicators": [
+      "gsm",
+      "xanh sm",
+      "biển vàng",
+      "kinh doanh vận tải",
+      "taxi",
+      "dịch vụ"
+    ],
+    "postAudit": {
+      "minSamplePercent": 5,
+      "monthlyDeadlineDay": 26,
+      "hoRejectRateTargetPercent": 1
+    }
+  },
+  "wt": {
+    "policyReferences": [
+      "VF_HM57 Quy trình cứu hộ ô tô (đào tạo 08/2026)",
+      "Check trước khi gửi đề xuất cứu hộ (WT) lên phê duyệt cấp 2 — S42001"
+    ],
+    "rsaCodeLength": 12,
+    "rsaBackfillKeyword": "RSA tạo bù",
+    "nearestDealerNotePattern": "+ĐL gần nhất",
+    "kmTolerancePercent": 2,
+    "costDiffToleranceVnd": 1000,
+    "vatPercent": 8,
+    "pricing": {
+      "baseFee10KmVnd": 850000,
+      "baseIncludedKm": 10,
+      "extraKmUnitPriceVnd": null,
+      "_extraKmUnitPriceNote": "A1 - CHỜ XÁC NHẬN từ QLV (không tự đặt số)",
+      "maxPullFeeVnd": 1000000,
+      "maxCraneFeeVnd": 3000000,
+      "rollerUnitPriceVnd": 100000,
+      "allowedExtraCosts": null,
+      "_allowedExtraCostsNote": "CHỜ XÁC NHẬN danh mục chi phí phát sinh được phép tính",
+      "disallowedExtraCostKeywords": [
+        "câu bình",
+        "kích bình có phí"
+      ]
+    },
+    "multipliers": {
+      "normal": 1,
+      "peak": 1.5,
+      "night": 2,
+      "holiday": 2,
+      "dispatch": 1.15
+    },
+    "timeWindows": {
+      "peak": [
+        ["07:00", "09:00"],
+        ["16:00", "19:00"]
+      ],
+      "night": [
+        ["21:00", "07:00"]
+      ]
+    },
+    "holidays": null,
+    "_holidaysNote": "CHỜ XÁC NHẬN danh sách ngày lễ áp dụng hệ số D = 2 (ví dụ YYYY-MM-DD)",
+    "arrivalTime": {
+      "effectiveFrom": "2026-03-04",
+      "realtimeRsaAppFrom": "2026-06-04",
+      "baseKm": 30,
+      "baseMinutes": 60,
+      "extraBlockKm": 10,
+      "extraBlockMinutes": 10
+    },
+    "requiredAttachmentChecklist": [
+      { "id": 1, "code": "VEHICLE_DOCS", "label": "Giấy tờ xe (xe GSM/biển vàng bắt buộc đăng ký xe)" },
+      { "id": 2, "code": "RSA_INCIDENT", "label": "Ảnh sự vụ trên RSA (giờ tạo, mã RSA, xe, vị trí)" },
+      { "id": 3, "code": "GMAPS_KM", "label": "Ảnh km Google Maps" },
+      { "id": 4, "code": "ODO_PHOTO", "label": "Ảnh ODO (đúng ODO, không phải Trip A/B, rõ nét)" },
+      { "id": 5, "code": "DEFECT_MEDIA", "label": "Ảnh/video hiện trạng lỗi (thấy đồng thời thông tin xe và lỗi)" },
+      { "id": 6, "code": "TOWING_MEDIA", "label": "Ảnh/video thực hiện cứu hộ (xe nằm trên xe cứu hộ)" },
+      { "id": 7, "code": "ARRIVAL_DEALER", "label": "Ảnh xe về tới xưởng thấy nhận diện XDV" },
+      { "id": 8, "code": "HANDOVER_RECORD", "label": "Biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ)" },
+      { "id": 9, "code": "EXTRA_COST_PROOF", "label": "Ảnh công việc phát sinh chi phí (cẩu, kéo hầm, con lăn... nếu có)" }
+    ]
+  },
+  "tier2Lessons": {
+    "defaultScanMonths": 6,
+    "keywordGroups": [
+      { "group": "Sai loại hình bảo hành / chiến dịch", "keywords": ["sai loại hình", "chiến dịch", "fam", "bhtc"], "ruleId": "WC-03" },
+      { "group": "Thiếu báo cáo DTC thời điểm lỗi", "keywords": ["dtc", "chẩn đoán", "mã lỗi", "xóa lỗi"], "ruleId": "WC-07" },
+      { "group": "Ảnh / thông số ODO không đạt", "keywords": ["odo", "trip", "số km bảo hành"], "ruleId": "WT-05 / WC-10" },
+      { "group": "Sai km / tính sai phần > 10 km", "keywords": ["km", ">10 km", "đường sửa", "đi vòng", "vị trí", "google maps"], "ruleId": "WT-02 / WT-07" },
+      { "group": "Không đạt thời gian tiếp cận nhưng tính phụ phí", "keywords": ["thời gian tiếp cận", "điều phối", "cao điểm", "đêm", "phụ phí", "lùi giờ"], "ruleId": "WT-06 / WT-12" },
+      { "group": "Chi phí con lăn nhập sai ô / sai quy cách", "keywords": ["con lăn", "nhập sai ô"], "ruleId": "WT-08" },
+      { "group": "Chi phí câu bình / phát sinh không hợp lệ", "keywords": ["câu bình", "phát sinh", "cẩu", "kéo"], "ruleId": "WT-09" },
+      { "group": "Thiếu ảnh / video / biên bản / chữ ký", "keywords": ["ảnh", "video", "biên bản", "chữ ký", "quyết toán", "bckt", "báo cáo kỹ thuật"], "ruleId": "WC-07 / WT-10 / WT-11" },
+      { "group": "Sai mã CCC / mã phụ tùng / giờ công", "keywords": ["ccc", "mã phụ tùng", "giờ công", "stp"], "ruleId": "WC-05 / WC-06 / WC-11" },
+      { "group": "Quá hạn nộp / nộp lại", "keywords": ["quá hạn", "khóa", "trễ hạn"], "ruleId": "WC-02" }
+    ],
+    "seededCases": [
+      {
+        "type": "WC",
+        "codes": ["WC-S42001-26-11-17-39-0001", "WC-S42001-26-11-14-48-0001", "WC-S42001-26-11-14-07-0001"],
+        "issue": "BHTC: sai loại hình bảo hành (càng chữ I thuộc chiến dịch, kẹt bảng kê WCS-26-11-0001)",
+        "ruleId": "WC-03 / WC-15"
+      },
+      {
+        "type": "WC",
+        "codes": ["WC-S42001-26-27-26-0001"],
+        "issue": "Bổ sung DTC thời điểm lỗi",
+        "ruleId": "WC-07"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-10-0022", "WT-26-10-0036", "WT-26-09-0040", "WT-26-09-0035", "WT-26-09-0020", "WT-26-09-0018", "WT-26-09-0017", "WT-26-09-0013", "WT-26-08-0002"],
+        "issue": "Không đạt thời gian tiếp cận nhưng vẫn tính phụ phí điều phối / cao điểm / đêm",
+        "ruleId": "WT-06"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-10-0031", "WT-26-09-0047", "WT-26-09-0039", "WT-26-09-0009", "WT-26-11-0007"],
+        "issue": "Tính sai tiền phần km thứ 11 trở đi / khai km cao hơn thực tế",
+        "ruleId": "WT-02 / WT-07"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-09-0049"],
+        "issue": "Km khai lệch lớn so với vị trí RSA, nghi sai vị trí (Tân Quới – Vĩnh Long vs Tân Long – Đồng Tháp)",
+        "ruleId": "WT-02 / WT-03"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-09-0013"],
+        "issue": "Chi phí con lăn nhập sai ô",
+        "ruleId": "WT-08"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-08-0002"],
+        "issue": "Bị từ chối chi phí câu bình",
+        "ruleId": "WT-09"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-11-0030"],
+        "issue": "Check số km bảo hành",
+        "ruleId": "WT-05"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-12-0001", "WT-26-11-0040", "WT-26-11-0037"],
+        "issue": "Ảnh ODO không đạt; lệch km > ±2%; lùi giờ không có bằng chứng khách đồng ý",
+        "ruleId": "WT-05 / WT-02 / WT-06"
+      }
+    ]
+  }
+};
+
+// === src/config.js ===
+/**
+ * Configuration constants & helpers.
+ * Trong Node, đọc từ config/rules.json; khi build userscript, scripts/build.js nhúng CONFIG trực tiếp.
+ */
+const MISSING_DATA_LABEL = 'KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay';
+const VERDICT = Object.freeze({
+  OK: 'ĐỦ',
+  NOT_OK: 'CHƯA ĐỦ',
+  NEED_PHOTO: 'CẦN XEM ẢNH',
+});
+const SEVERITY = Object.freeze({
+  RED: 'RED',
+  YELLOW: 'YELLOW',
+  GREEN: 'GREEN',
+  INFO: 'INFO',
+});
+const DEFAULT_API_CONFIG = Object.freeze({
+  baseUrl: 'https://dealer-portal-api.vinfast.com/api/',
+  pageLimit: 50,
+  maxConcurrency: 5,
+  readOnlyStrict: true,
+});
+function normalizeBaseUrl(baseUrl) {
+  const raw = String(baseUrl || DEFAULT_API_CONFIG.baseUrl).trim();
+  return raw.endsWith('/') ? raw : `${raw}/`;
+}
+
+// === src/api.js ===
+/**
+ * DMS Read-Only API Client (CHỈ ĐỌC – GET ONLY).
+ *
+ * Ràng buộc bắt buộc:
+ * 1. Chỉ cho phép phương thức GET. Mọi phương thức ghi (POST/PUT/PATCH/DELETE) đều bị chặn và ném lỗi.
+ * 2. Không lưu, không nhập mật khẩu. Sử dụng cookie phiên đăng nhập qua fetch(..., { credentials: 'include' }).
+ * 3. Đọc danh sách linh hoạt (data / data.items / items / rows / content).
+ * 4. Phân trang đến hết (không dừng sớm ở 600 dòng), có chống lặp vô hạn nếu API bỏ qua tham số page.
+ * 5. Giới hạn 5–6 request song song để tránh quá tải DMS.
+ */
+
+const FORBIDDEN_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
+/**
+ * Xây dựng URL đầy đủ kèm query string.
+ */
+function buildApiUrl(baseUrl, endpoint, query = {}) {
+  const cleanBase = normalizeBaseUrl(baseUrl);
+  const cleanPath = String(endpoint || '').replace(/^\/+/, '');
+  const url = new URL(cleanPath, cleanBase);
+
+  for (const [key, value] of Object.entries(query || {})) {
+    if (value === undefined || value === null || value === '') continue;
+    url.searchParams.set(key, String(value));
+  }
+
+  return url.toString();
+}
+
+/**
+ * Trích xuất mảng items và thông tin phân trang từ nhiều cấu trúc JSON khác nhau của DMS.
+ */
+function extractList(payload) {
+  if (!payload) {
+    return { items: [], total: null, totalPages: null, page: null, limit: null, shape: 'empty' };
+  }
+
+  if (Array.isArray(payload)) {
+    return {
+      items: payload,
+      total: payload.length,
+      totalPages: 1,
+      page: 1,
+      limit: payload.length,
+      shape: 'root_array',
+    };
+  }
+
+  const metaCandidates = [
+    payload.meta,
+    payload.pagination,
+    payload.pageInfo,
+    payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data.meta : null,
+    payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data.pagination : null,
+    payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : null,
+    payload,
+  ].filter(Boolean);
+
+  const pickNumber = (keys) => {
+    for (const src of metaCandidates) {
+      for (const k of keys) {
+        const val = src[k];
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+        if (typeof val === 'string' && /^\d+$/.test(val.trim())) return Number(val.trim());
+      }
+    }
+    return null;
+  };
+
+  let items = null;
+  let shape = 'unknown';
+
+  if (Array.isArray(payload.data)) {
+    items = payload.data;
+    shape = 'data';
+  } else if (payload.data && typeof payload.data === 'object') {
+    if (Array.isArray(payload.data.items)) {
+      items = payload.data.items;
+      shape = 'data.items';
+    } else if (Array.isArray(payload.data.rows)) {
+      items = payload.data.rows;
+      shape = 'data.rows';
+    } else if (Array.isArray(payload.data.content)) {
+      items = payload.data.content;
+      shape = 'data.content';
+    } else if (Array.isArray(payload.data.results)) {
+      items = payload.data.results;
+      shape = 'data.results';
+    } else if (Array.isArray(payload.data.data)) {
+      items = payload.data.data;
+      shape = 'data.data';
+    }
+  }
+
+  if (!items) {
+    if (Array.isArray(payload.items)) {
+      items = payload.items;
+      shape = 'items';
+    } else if (Array.isArray(payload.rows)) {
+      items = payload.rows;
+      shape = 'rows';
+    } else if (Array.isArray(payload.content)) {
+      items = payload.content;
+      shape = 'content';
+    } else if (Array.isArray(payload.results)) {
+      items = payload.results;
+      shape = 'results';
+    }
+  }
+
+  const total = pickNumber(['total', 'totalItems', 'totalElements', 'totalCount', 'count']);
+  const totalPages = pickNumber(['totalPages', 'pageCount', 'lastPage']);
+  const page = pickNumber(['page', 'currentPage', 'pageNumber']);
+  const limit = pickNumber(['limit', 'pageSize', 'perPage', 'size']);
+
+  return {
+    items: items || [],
+    total,
+    totalPages,
+    page,
+    limit,
+    shape,
+  };
+}
+
+/**
+ * Chạy các tác vụ bất đồng bộ với giới hạn song song (mặc định 5, tối đa 6).
+ */
+async function mapWithConcurrency(items, worker, concurrency = DEFAULT_API_CONFIG.maxConcurrency) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+
+  const safeLimit = Math.max(1, Math.min(6, Number(concurrency) || 5));
+  const results = new Array(list.length);
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (nextIndex < list.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(list[current], current);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(safeLimit, list.length) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
+}
+
+/**
+ * Tạo chữ ký ngắn của 1 trang để chống lặp vô hạn nếu API không hỗ trợ tham số page.
+ */
+function pageFingerprint(items) {
+  if (!Array.isArray(items) || items.length === 0) return 'empty';
+  const getId = (item) => {
+    if (!item || typeof item !== 'object') return String(item);
+    return String(
+      item.id ??
+      item._id ??
+      item.claimNumber ??
+      item.towingNumber ??
+      item.workOrderNumber ??
+      item.code ??
+      item.number ??
+      JSON.stringify(Object.keys(item).slice(0, 4))
+    );
+  };
+  return `${items.length}:${getId(items[0])}:${getId(items[items.length - 1])}`;
+}
+
+/**
+ * Tạo DMS API client chỉ đọc (GET-only).
+ */
+function createDmsClient(options = {}) {
+  const baseUrl = normalizeBaseUrl(options.baseUrl || DEFAULT_API_CONFIG.baseUrl);
+  const defaultLimit = Number(options.pageLimit) || DEFAULT_API_CONFIG.pageLimit;
+  const maxConcurrency = Math.max(1, Math.min(6, Number(options.maxConcurrency) || DEFAULT_API_CONFIG.maxConcurrency));
+  const fetchFn = options.fetchFn || (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+
+  if (!fetchFn) {
+    throw new Error('Không tìm thấy hàm fetch(). Hãy chạy trong trình duyệt hoặc truyền fetchFn khi test.');
+  }
+
+  async function get(endpoint, query = {}, reqOptions = {}) {
+    const requestedMethod = String(reqOptions.method || 'GET').toUpperCase();
+    if (requestedMethod !== 'GET' || FORBIDDEN_METHODS.has(requestedMethod)) {
+      throw new Error(`VI PHẠM RÀNG BUỘC CHỈ ĐỌC: Không được phép gọi phương thức ${requestedMethod} lên DMS.`);
+    }
+
+    const url = buildApiUrl(baseUrl, endpoint, query);
+    const response = await fetchFn(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        ...(reqOptions.headers || {}),
+      },
+      signal: reqOptions.signal,
+    });
+
+    if (!response.ok) {
+      let bodyHint = '';
+      try {
+        const text = await response.text();
+        bodyHint = text ? text.slice(0, 180).replace(/\s+/g, ' ') : '';
+      } catch (_) {
+        bodyHint = '';
+      }
+      const err = new Error(`DMS GET ${endpoint} thất bại (HTTP ${response.status})${bodyHint ? `: ${bodyHint}` : ''}`);
+      err.status = response.status;
+      err.endpoint = endpoint;
+      err.url = url;
+      throw err;
+    }
+
+    const contentType = response.headers && typeof response.headers.get === 'function'
+      ? (response.headers.get('content-type') || '')
+      : 'application/json';
+
+    if (contentType.includes('application/json') || typeof response.json === 'function') {
+      return response.json();
+    }
+    return response.text();
+  }
+
+  /**
+   * Phân trang toàn bộ danh sách cho tới khi hết dữ liệu.
+   * Có callback `shouldStop({ items, page, lastPageItems })` để Bước 0 dừng sớm khi đã gom đủ mẫu.
+   */
+  async function getAllPages(endpoint, query = {}, opts = {}) {
+    const limit = Number(opts.limit || query.limit || defaultLimit);
+    const startPage = Number(opts.startPage || 1);
+    const maxPages = opts.maxPages === undefined ? Infinity : Number(opts.maxPages);
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+    const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : null;
+
+    const allItems = [];
+    let page = startPage;
+    let prevFingerprint = null;
+    let lastMeta = null;
+    let firstRawPayload = null;
+
+    while (page - startPage < maxPages) {
+      const payload = await get(endpoint, { ...query, page, limit }, opts);
+      if (page === startPage) firstRawPayload = payload;
+
+      const parsed = extractList(payload);
+      lastMeta = parsed;
+
+      if (parsed.items.length === 0) break;
+
+      const fp = pageFingerprint(parsed.items);
+      if (prevFingerprint && fp === prevFingerprint) {
+        break;
+      }
+      prevFingerprint = fp;
+
+      allItems.push(...parsed.items);
+
+      if (onProgress) {
+        onProgress({ endpoint, page, fetchedPageCount: parsed.items.length, totalCollected: allItems.length, meta: parsed });
+      }
+
+      if (shouldStop && shouldStop({ items: allItems, page, lastPageItems: parsed.items, meta: parsed })) {
+        break;
+      }
+
+      if (parsed.totalPages !== null && page >= parsed.totalPages) break;
+      if (parsed.total !== null && allItems.length >= parsed.total) break;
+      if (parsed.items.length < limit) break;
+
+      page += 1;
+    }
+
+    return {
+      items: allItems,
+      pagesFetched: page - startPage + (allItems.length > 0 ? 1 : 0),
+      lastMeta,
+      firstRawPayload,
+    };
+  }
+
+  return {
+    baseUrl,
+    maxConcurrency,
+    get,
+    getAllPages,
+    mapWithConcurrency: (items, worker, limit = maxConcurrency) => mapWithConcurrency(items, worker, limit),
+
+    // Endpoints DMS đã xác nhận
+    getWarrantyClaimsPage: (query = {}) => get('warranty/claims', { limit: defaultLimit, ...query }),
+    getAllWarrantyClaims: (query = {}, opts = {}) => getAllPages('warranty/claims', query, opts),
+    getWarrantyClaimDetail: (id) => get(`warranty/claims/${encodeURIComponent(id)}`),
+
+    getTechnicianReportDetail: (id) => get(`detail-technician-reports/${encodeURIComponent(id)}`),
+
+    getClaimSubmissionsPage: (query = {}) => get('warranty/claim-submissions', { limit: defaultLimit, ...query }),
+    getAllClaimSubmissions: (query = {}, opts = {}) => getAllPages('warranty/claim-submissions', query, opts),
+    getClaimSubmissionDetail: (id) => get(`warranty/claim-submissions/${encodeURIComponent(id)}`),
+
+    getTowingsPage: (query = {}) => get('warranty/towings', { limit: defaultLimit, ...query }),
+    getAllTowings: (query = {}, opts = {}) => getAllPages('warranty/towings', query, opts),
+    getTowingDetail: (id) => get(`warranty/towings/${encodeURIComponent(id)}`),
+
+    getWorkOrders: (query = {}) => get('work-orders', { limit: defaultLimit, ...query }),
+    getWorkOrderDetail: (id) => get(`work-orders/${encodeURIComponent(id)}`),
+
+    getAssetsByVin: (vin) => get('assets', { search: vin }),
+  };
+}
+
+// === src/dump-sample.js ===
+/**
+ * BƯỚC 0 – KHÁM PHÁ DỮ LIỆU DMS (dumpSample)
+ *
+ * Chức năng:
+ * 1. Lấy 3 WC và 3 WT (mỗi loại cố gắng chọn đủ: 1 đã duyệt, 1 chờ cấp 1, 1 bị trả về).
+ * 2. Lấy thêm 1 mẫu dữ liệu liên kết: WO, Báo cáo kỹ thuật, Asset (theo VIN), Bảng kê WCS.
+ * 3. Sinh cây key / kiểu dữ liệu (schema tree) đã ẩn toàn bộ thông tin cá nhân (SĐT, CCCD, email, tên KH, địa chỉ, URL có token).
+ * 4. Thống kê các giá trị enum trạng thái / loại hình / cấp duyệt thực tế để lập bảng mapping chính xác.
+ *
+ * Tuyệt đối CHỈ ĐỌC (GET), không tải file/ảnh.
+ */
+
+const PII_KEY_PATTERNS = [
+  /phone/i,
+  /mobile/i,
+  /\btel\b/i,
+  /telephone/i,
+  /\bsdt\b/i,
+  /hotline/i,
+  /fax/i,
+  /cccd/i,
+  /cmnd/i,
+  /idcard/i,
+  /id_card/i,
+  /identity/i,
+  /citizen/i,
+  /passport/i,
+  /email/i,
+  /address/i,
+  /diachi/i,
+  /dia_chi/i,
+  /street/i,
+  /bank/i,
+  /accountnumber/i,
+  /account_number/i,
+  /taxcode/i,
+  /tax_code/i,
+  /\bmst\b/i,
+  /customername/i,
+  /customer_name/i,
+  /ownername/i,
+  /owner_name/i,
+  /drivername/i,
+  /driver_name/i,
+  /contactname/i,
+  /contact_name/i,
+  /callername/i,
+  /caller_name/i,
+  /receivername/i,
+  /receiver_name/i,
+  /buyername/i,
+  /buyer_name/i,
+  /fullname/i,
+  /full_name/i,
+  /token/i,
+  /secret/i,
+  /password/i,
+  /signature/i,
+];
+
+const PERSON_OR_NOTE_KEY_PATTERNS = [
+  /advisorname/i,
+  /advisor_name/i,
+  /approvername/i,
+  /approver_name/i,
+  /createdby/i,
+  /created_by/i,
+  /updatedby/i,
+  /updated_by/i,
+  /username/i,
+  /user_name/i,
+  /technicianname/i,
+  /technician_name/i,
+  /comment/i,
+  /note/i,
+  /remark/i,
+  /reason/i,
+  /description/i,
+  /customerrequest/i,
+  /customer_request/i,
+  /location/i,
+  /pickup/i,
+  /dropoff/i,
+];
+
+const SAFE_ENUM_KEY_PATTERNS = [
+  /status$/i,
+  /^status/i,
+  /state$/i,
+  /^state/i,
+  /type$/i,
+  /^type/i,
+  /level$/i,
+  /step$/i,
+  /stage$/i,
+  /action$/i,
+  /role$/i,
+  /category$/i,
+  /currency$/i,
+  /unit$/i,
+  /method$/i,
+  /source$/i,
+  /mimetype/i,
+  /contenttype/i,
+  /filetype/i,
+  /documenttype/i,
+  /approval/i,
+];
+
+const VIN_KEY_PATTERN = /(^|_)vin$/i;
+const PLATE_KEY_PATTERN = /(license_?plate|plate_?number|plateNo|bien_?so)/i;
+const URL_KEY_PATTERN = /(url|link|href|path|src|fileUrl|attachmentUrl|downloadUrl)/i;
+
+const VN_PHONE_REGEX = /(?:\+?84|0)(?:3|5|7|8|9)\d{7,8}\b/;
+const EMAIL_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+const ID_NUMBER_REGEX = /\b\d{9}\b|\b\d{12}\b/;
+const ISO_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/;
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const DMY_DATE_REGEX = /^\d{1,2}\/\d{1,2}\/\d{4}/;
+const URL_VALUE_REGEX = /^https?:\/\//i;
+const VIN_VALUE_REGEX = /^[A-HJ-NPR-Z0-9]{17}$/i;
+function isPiiKey(key) {
+  if (!key) return false;
+  return PII_KEY_PATTERNS.some((re) => re.test(String(key)));
+}
+function isSafeEnumKey(key) {
+  if (!key) return false;
+  if (isPiiKey(key)) return false;
+  if (/name$|comment|note|reason|description|date|time|at$|id$|url|path/i.test(String(key))) {
+    return false;
+  }
+  return SAFE_ENUM_KEY_PATTERNS.some((re) => re.test(String(key)));
+}
+function containsSensitivePattern(text) {
+  const s = String(text || '');
+  return VN_PHONE_REGEX.test(s) || EMAIL_REGEX.test(s) || ID_NUMBER_REGEX.test(s);
+}
+
+/**
+ * Ẩn dữ liệu cá nhân, chỉ giữ kiểu / khuôn dạng để lập mapping.
+ */
+function describeSafeValue(key, value) {
+  if (value === null) return { type: 'null', sample: null };
+  if (value === undefined) return { type: 'undefined', sample: undefined };
+
+  const jsType = typeof value;
+  if (jsType === 'boolean') return { type: 'boolean', sample: value };
+
+  if (jsType === 'number') {
+    if (isPiiKey(key)) return { type: 'number', sample: '[REDACTED_NUMBER]' };
+    if (value > 1e12 && value < 2e13) return { type: 'number(epoch_ms)', sample: '<EPOCH_MS>' };
+    if (isSafeEnumKey(key) && Number.isInteger(value) && value >= -10 && value <= 100) {
+      return { type: 'number', sample: value, isEnum: true };
+    }
+    return { type: 'number', sample: Number.isInteger(value) ? '<int>' : '<float>' };
+  }
+
+  if (jsType !== 'string') {
+    return { type: jsType, sample: `<${jsType}>` };
+  }
+
+  const trimmed = value.trim();
+  if (trimmed === '') return { type: 'string', sample: '<empty>' };
+
+  if (isPiiKey(key)) {
+    return { type: 'string', sample: '[REDACTED_PII]' };
+  }
+
+  if (VIN_KEY_PATTERN.test(key) || VIN_VALUE_REGEX.test(trimmed)) {
+    return { type: 'string(vin)', sample: `<VIN:${trimmed.length}>` };
+  }
+
+  if (PLATE_KEY_PATTERN.test(key)) {
+    return { type: 'string(plate)', sample: `<PLATE:${trimmed.length}>` };
+  }
+
+  if (URL_KEY_PATTERN.test(key) || URL_VALUE_REGEX.test(trimmed)) {
+    const extMatch = trimmed.split('?')[0].match(/(\.[a-z0-9]{2,5})$/i);
+    return { type: 'string(url)', sample: extMatch ? `<URL ext=${extMatch[1].toLowerCase()}>` : '<URL>' };
+  }
+
+  if (ISO_DATETIME_REGEX.test(trimmed)) {
+    return { type: 'string(iso_datetime)', sample: '<ISO_DATETIME>' };
+  }
+
+  if (DATE_ONLY_REGEX.test(trimmed)) {
+    return { type: 'string(date_ymd)', sample: '<YYYY-MM-DD>' };
+  }
+
+  if (DMY_DATE_REGEX.test(trimmed)) {
+    return { type: 'string(date_dmy)', sample: '<DD/MM/YYYY>' };
+  }
+
+  if (containsSensitivePattern(trimmed)) {
+    return { type: 'string', sample: '[REDACTED_PATTERN]' };
+  }
+
+  if (PERSON_OR_NOTE_KEY_PATTERNS.some((re) => re.test(String(key)))) {
+    return { type: 'string', sample: `<TEXT len=${trimmed.length}>` };
+  }
+
+  if (isSafeEnumKey(key) && trimmed.length <= 60) {
+    return { type: 'string', sample: trimmed, isEnum: true };
+  }
+
+  // Mã nghiệp vụ (WC-, WT-, WO-, RSA, FAM, CCC, mã phụ tùng) -> chỉ giữ pattern, không giữ số cụ thể nhạy cảm
+  if (/^(WC|WT|WCS|WO|S42001)/i.test(trimmed)) {
+    const prefix = trimmed.split('-').slice(0, 2).join('-');
+    return { type: 'string(code)', sample: `${prefix}-*** (len=${trimmed.length})` };
+  }
+
+  return { type: 'string', sample: `<STRING len=${trimmed.length}>` };
+}
+
+/**
+ * Hợp nhất schema từ nhiều mẫu JSON thành 1 cây key/kiểu dữ liệu duy nhất.
+ */
+function buildSchemaTree(samples, options = {}) {
+  const maxDepth = Number(options.maxDepth || 8);
+  const maxArrayScan = Number(options.maxArrayScan || 10);
+
+  function mergeNode(target, key, value, depth) {
+    if (!target) {
+      target = { types: new Set(), count: 0 };
+    }
+    target.count += 1;
+
+    if (value === null) {
+      target.types.add('null');
+      return target;
+    }
+
+    if (Array.isArray(value)) {
+      target.types.add('array');
+      target.minLen = target.minLen === undefined ? value.length : Math.min(target.minLen, value.length);
+      target.maxLen = target.maxLen === undefined ? value.length : Math.max(target.maxLen, value.length);
+
+      if (depth < maxDepth && value.length > 0) {
+        const slice = value.slice(0, maxArrayScan);
+        for (const item of slice) {
+          target.items = mergeNode(target.items, `${key}[]`, item, depth + 1);
+        }
+      }
+      return target;
+    }
+
+    if (typeof value === 'object') {
+      target.types.add('object');
+      if (depth < maxDepth) {
+        if (!target.properties) target.properties = {};
+        for (const [childKey, childVal] of Object.entries(value)) {
+          target.properties[childKey] = mergeNode(target.properties[childKey], childKey, childVal, depth + 1);
+        }
+      }
+      return target;
+    }
+
+    const desc = describeSafeValue(key, value);
+    target.types.add(desc.type);
+    if (desc.isEnum) {
+      if (!target.enumSamples) target.enumSamples = new Set();
+      if (target.enumSamples.size < 25) target.enumSamples.add(desc.sample);
+    } else if (desc.sample !== undefined && desc.sample !== null) {
+      if (!target.formats) target.formats = new Set();
+      if (target.formats.size < 4) target.formats.add(String(desc.sample));
+    }
+    return target;
+  }
+
+  function finalizeNode(node, parentCount) {
+    if (!node) return null;
+    const types = Array.from(node.types).sort();
+    const out = {
+      type: types.length === 1 ? types[0] : types,
+    };
+
+    if (parentCount && node.count < parentCount) {
+      out.presentIn = `${node.count}/${parentCount}`;
+    }
+
+    if (node.enumSamples && node.enumSamples.size > 0) {
+      out.enumSamples = Array.from(node.enumSamples);
+    } else if (node.formats && node.formats.size > 0) {
+      const arr = Array.from(node.formats);
+      out.format = arr.length === 1 ? arr[0] : arr;
+    }
+
+    if (node.types.has('array')) {
+      out.arrayLength = { min: node.minLen ?? 0, max: node.maxLen ?? 0 };
+      if (node.items) {
+        out.items = finalizeNode(node.items, null);
+      }
+    }
+
+    if (node.properties) {
+      out.properties = {};
+      const sortedKeys = Object.keys(node.properties).sort();
+      for (const k of sortedKeys) {
+        out.properties[k] = finalizeNode(node.properties[k], node.count);
+      }
+    }
+
+    return out;
+  }
+
+  const validSamples = (samples || []).filter((s) => s !== undefined && s !== null);
+  if (validSamples.length === 0) return null;
+
+  let root = null;
+  for (const sample of validSamples) {
+    root = mergeNode(root, 'root', sample, 0);
+  }
+  return finalizeNode(root, validSamples.length);
+}
+
+/**
+ * Gỡ wrapper { data: ... } của API detail nếu có, đồng thời ghi lại top-level keys.
+ */
+function unwrapDetail(payload) {
+  if (!payload || typeof payload !== 'object') {
+    return { topLevelKeys: [], record: payload };
+  }
+  const topLevelKeys = Object.keys(payload);
+  if (payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)) {
+    return { topLevelKeys, record: payload.data };
+  }
+  if (payload.item && typeof payload.item === 'object' && !Array.isArray(payload.item)) {
+    return { topLevelKeys, record: payload.item };
+  }
+  return { topLevelKeys, record: payload };
+}
+
+/**
+ * Trích xuất các chuỗi trạng thái / cấp duyệt trên 1 bản ghi để phân loại bucket.
+ */
+function collectStatusText(record) {
+  if (!record || typeof record !== 'object') return '';
+  const parts = [];
+  for (const [k, v] of Object.entries(record)) {
+    if (v === null || v === undefined) continue;
+    if (/status|state|level|step|stage|approval/i.test(k)) {
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        parts.push(`${k}:${v}`);
+      } else if (typeof v === 'object' && !Array.isArray(v)) {
+        for (const [ck, cv] of Object.entries(v)) {
+          if (typeof cv === 'string' || typeof cv === 'number') parts.push(`${k}.${ck}:${cv}`);
+        }
+      }
+    }
+  }
+  if (Array.isArray(record.approvalHistory)) {
+    for (const h of record.approvalHistory) {
+      if (h && typeof h === 'object') {
+        for (const [hk, hv] of Object.entries(h)) {
+          if (/status|action|decision|level|step/i.test(hk) && (typeof hv === 'string' || typeof hv === 'number')) {
+            parts.push(`hist.${hk}:${hv}`);
+          }
+        }
+      }
+    }
+  }
+  return parts.join(' | ').toLowerCase();
+}
+
+/**
+ * Phân loại 1 bản ghi vào 1 trong 3 nhóm Bước 0:
+ * - approved (đã duyệt)
+ * - pendingLevel1 (chờ duyệt cấp 1)
+ * - rejected (bị trả về / từ chối / khóa)
+ */
+function classifyRecordBucket(record) {
+  const text = collectStatusText(record);
+  if (!text) return 'other';
+
+  const isRejected =
+    /(reject|return|declin|rework|revision|locked|cancel|trả về|tra_ve|từ chối|tu_choi|khóa|khoa)/i.test(text);
+  if (isRejected) return 'rejected';
+
+  const isPendingL1 =
+    /(pending.*(1|l1|tier1|level_?1|dealer|cap_?1)|waiting.*(1|l1|dealer|approval)|level_?1|tier_?1|cap_?1|cấp 1|chờ duyệt cấp 1|dealer_review|dealer_pending|submitted|in_review|pending_approval|waiting_approval)/i.test(
+      text
+    );
+  if (isPendingL1) return 'pendingLevel1';
+
+  const isApproved =
+    /(approved|completed|settled|paid|closed|accepted|đã duyệt|da_duyet|hoàn thành|hoan_thanh)/i.test(text);
+  if (isApproved) return 'approved';
+
+  if (/pending|waiting|open|new|draft|chờ/i.test(text)) {
+    return 'pendingLevel1';
+  }
+
+  return 'other';
+}
+
+/**
+ * Chọn 3 mẫu tiêu biểu: 1 approved, 1 pendingLevel1, 1 rejected.
+ * Nếu thiếu bucket nào, bù bằng các bản ghi có status khác biệt để luôn lấy đủ tối đa 3 mẫu đa dạng.
+ */
+function selectThreeSamples(items) {
+  const buckets = {
+    approved: null,
+    pendingLevel1: null,
+    rejected: null,
+  };
+
+  for (const item of items || []) {
+    const bucket = classifyRecordBucket(item);
+    if (bucket in buckets && !buckets[bucket]) {
+      buckets[bucket] = item;
+    }
+    if (buckets.approved && buckets.pendingLevel1 && buckets.rejected) break;
+  }
+
+  const selected = [];
+  const usedIds = new Set();
+  const seenStatusTexts = new Set();
+
+  const getKeyId = (item) => item?.id ?? item?._id ?? item?.claimNumber ?? item?.towingNumber ?? item?.code ?? JSON.stringify(item).slice(0, 80);
+
+  for (const bucketName of ['approved', 'pendingLevel1', 'rejected']) {
+    const rec = buckets[bucketName];
+    if (rec) {
+      const id = getKeyId(rec);
+      if (!usedIds.has(id)) {
+        usedIds.add(id);
+        seenStatusTexts.add(collectStatusText(rec));
+        selected.push({ bucket: bucketName, exactMatch: true, record: rec });
+      }
+    }
+  }
+
+  // Fallback: nếu thiếu bucket, lấy thêm mẫu có status khác nhau
+  for (const item of items || []) {
+    if (selected.length >= 3) break;
+    const id = getKeyId(item);
+    if (usedIds.has(id)) continue;
+    const st = collectStatusText(item);
+    if (!seenStatusTexts.has(st) || selected.length < 3) {
+      usedIds.add(id);
+      seenStatusTexts.add(st);
+      selected.push({ bucket: 'fallback_diverse', exactMatch: false, record: item });
+    }
+  }
+
+  return {
+    selected,
+    bucketCoverage: {
+      approved: Boolean(buckets.approved),
+      pendingLevel1: Boolean(buckets.pendingLevel1),
+      rejected: Boolean(buckets.rejected),
+    },
+  };
+}
+
+/**
+ * Thống kê toàn bộ giá trị enum của các trường status / type / level trên danh sách đã quét.
+ */
+function collectDistinctEnums(items) {
+  const map = {};
+  for (const item of items || []) {
+    if (!item || typeof item !== 'object') continue;
+    for (const [key, value] of Object.entries(item)) {
+      if (!isSafeEnumKey(key)) continue;
+      if (value === null || value === undefined) continue;
+      if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') continue;
+      if (typeof value === 'string' && (value.length > 60 || containsSensitivePattern(value))) continue;
+      if (!map[key]) map[key] = new Set();
+      if (map[key].size < 40) map[key].add(value);
+    }
+  }
+
+  const out = {};
+  for (const key of Object.keys(map).sort()) {
+    out[key] = Array.from(map[key]);
+  }
+  return out;
+}
+
+/**
+ * Tìm ID thực tế của một bản ghi WC/WT/WCS/WO để gọi endpoint detail.
+ */
+function pickRecordId(record) {
+  if (!record || typeof record !== 'object') return null;
+  for (const key of ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId', 'uuid']) {
+    if (record[key] !== undefined && record[key] !== null && String(record[key]).trim() !== '') {
+      return record[key];
+    }
+  }
+  return null;
+}
+
+/**
+ * Tìm sâu 1 giá trị khớp danh sách tên key ưu tiên (dùng để lấy liên kết WO / BCKT / VIN).
+ */
+function findFirstField(obj, candidateKeys, maxDepth = 4) {
+  const keySet = new Set(candidateKeys.map((k) => k.toLowerCase()));
+  const queue = [{ node: obj, depth: 0 }];
+  while (queue.length > 0) {
+    const { node, depth } = queue.shift();
+    if (!node || typeof node !== 'object' || depth > maxDepth) continue;
+    if (Array.isArray(node)) {
+      for (const el of node.slice(0, 5)) queue.push({ node: el, depth: depth + 1 });
+      continue;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (keySet.has(k.toLowerCase()) && v !== null && v !== undefined && String(v).trim() !== '') {
+        if (typeof v === 'string' || typeof v === 'number') return v;
+      }
+      if (v && typeof v === 'object') {
+        queue.push({ node: v, depth: depth + 1 });
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Chạy Bước 0: dumpSample()
+ *
+ * @param {object} options
+ * @param {object} [options.client] - DMS client tạo từ createDmsClient()
+ * @param {string} [options.baseUrl] - Base URL API DMS
+ * @param {Function} [options.fetchFn] - Fetch function (dùng cho unit test)
+ * @param {number} [options.maxScanPages=5] - Số trang tối đa quét khi tìm đủ 3 bucket
+ * @param {Function} [options.onLog] - Callback log tiến độ
+ */
+async function dumpSample(options = {}) {
+  const client = options.client || createDmsClient({
+    baseUrl: options.baseUrl,
+    fetchFn: options.fetchFn,
+    maxConcurrency: options.maxConcurrency || 5,
+  });
+  const maxScanPages = Number(options.maxScanPages || 5);
+  const log = typeof options.onLog === 'function' ? options.onLog : (msg) => console.log(`[Step0] ${msg}`);
+  const errors = [];
+
+  async function inspectEntity(label, listFetcher, detailFetcher) {
+    log(`Đang quét danh sách ${label} (tối đa ${maxScanPages} trang để tìm đủ 3 nhóm trạng thái)...`);
+    let listRes;
+    try {
+      listRes = await listFetcher({
+        maxPages: maxScanPages,
+        shouldStop: ({ items }) => {
+          const { bucketCoverage } = selectThreeSamples(items);
+          return bucketCoverage.approved && bucketCoverage.pendingLevel1 && bucketCoverage.rejected;
+        },
+        onProgress: ({ page, totalCollected }) => {
+          log(`${label}: đã đọc trang ${page} (${totalCollected} bản ghi)`);
+        },
+      });
+    } catch (err) {
+      errors.push({ step: `${label}_list`, message: err.message, status: err.status || null });
+      return { error: err.message, status: err.status || null };
+    }
+
+    const items = listRes.items || [];
+    const { selected, bucketCoverage } = selectThreeSamples(items);
+    const distinctEnums = collectDistinctEnums(items);
+
+    log(
+      `${label}: chọn ${selected.length} mẫu (approved=${bucketCoverage.approved}, pendingLevel1=${bucketCoverage.pendingLevel1}, rejected=${bucketCoverage.rejected}). Đang tải chi tiết...`
+    );
+
+    const detailResults = await client.mapWithConcurrency(selected, async (entry) => {
+      const id = pickRecordId(entry.record);
+      if (!id) {
+        errors.push({ step: `${label}_detail`, message: 'Không tìm thấy trường id trên bản ghi danh sách.' });
+        return { bucket: entry.bucket, exactMatch: entry.exactMatch, detail: null, topLevelKeys: [] };
+      }
+      try {
+        const raw = await detailFetcher(id);
+        const unwrapped = unwrapDetail(raw);
+        return {
+          bucket: entry.bucket,
+          exactMatch: entry.exactMatch,
+          topLevelKeys: unwrapped.topLevelKeys,
+          detail: unwrapped.record,
+        };
+      } catch (err) {
+        errors.push({ step: `${label}_detail`, message: err.message, status: err.status || null });
+        return { bucket: entry.bucket, exactMatch: entry.exactMatch, detail: null, error: err.message };
+      }
+    });
+
+    const detailRecords = detailResults.map((r) => r.detail).filter(Boolean);
+
+    return {
+      listMeta: {
+        scannedCount: items.length,
+        pagesFetched: listRes.pagesFetched,
+        listPayloadShape: listRes.lastMeta?.shape || 'unknown',
+        rawTopLevelKeys: listRes.firstRawPayload && typeof listRes.firstRawPayload === 'object'
+          ? Object.keys(listRes.firstRawPayload)
+          : [],
+        paginationInfo: {
+          total: listRes.lastMeta?.total ?? null,
+          totalPages: listRes.lastMeta?.totalPages ?? null,
+          limit: listRes.lastMeta?.limit ?? null,
+        },
+        distinctEnums,
+      },
+      selectedBuckets: bucketCoverage,
+      sampleBucketsDetail: detailResults.map((r) => ({
+        bucket: r.bucket,
+        exactMatch: r.exactMatch,
+        detailLoaded: Boolean(r.detail),
+        detailWrapperKeys: r.topLevelKeys || [],
+        error: r.error || null,
+      })),
+      listItemSchema: buildSchemaTree(selected.map((s) => s.record)),
+      detailSchema: buildSchemaTree(detailRecords),
+      _rawDetailsForLinking: detailRecords,
+    };
+  }
+
+  const wc = await inspectEntity(
+    'WC (warranty/claims)',
+    (opts) => client.getAllWarrantyClaims({}, opts),
+    (id) => client.getWarrantyClaimDetail(id)
+  );
+
+  const wt = await inspectEntity(
+    'WT (warranty/towings)',
+    (opts) => client.getAllTowings({}, opts),
+    (id) => client.getTowingDetail(id)
+  );
+
+  // Khám phá 1 mẫu cho các endpoint liên kết (WO, BCKT, Asset, WCS)
+  const linked = {
+    workOrder: null,
+    technicianReport: null,
+    asset: null,
+    claimSubmission: null,
+  };
+
+  const allDetails = [
+    ...(wc._rawDetailsForLinking || []),
+    ...(wt._rawDetailsForLinking || []),
+  ];
+
+  // 1. Work Order liên kết
+  const sampleWoId = findFirstField(allDetails, ['workOrderId', 'woId', 'work_order_id']);
+  const sampleWoNumber = findFirstField(allDetails, ['workOrderNumber', 'woNumber', 'work_order_number']);
+  if (sampleWoId || sampleWoNumber) {
+    try {
+      log('Đang kiểm tra 1 mẫu Work Order liên kết...');
+      if (sampleWoId) {
+        const raw = await client.getWorkOrderDetail(sampleWoId);
+        const unwrapped = unwrapDetail(raw);
+        linked.workOrder = {
+          source: 'work-orders/{id}',
+          topLevelKeys: unwrapped.topLevelKeys,
+          schema: buildSchemaTree([unwrapped.record]),
+        };
+      } else {
+        const raw = await client.getWorkOrders({ search: sampleWoNumber, limit: 5 });
+        const parsed = extractList(raw);
+        linked.workOrder = {
+          source: 'work-orders?search=',
+          listShape: parsed.shape,
+          schema: buildSchemaTree(parsed.items.slice(0, 1)),
+        };
+      }
+    } catch (err) {
+      errors.push({ step: 'linked_workOrder', message: err.message, status: err.status || null });
+    }
+  }
+
+  // 2. Báo cáo kỹ thuật liên kết
+  const sampleTechReportId = findFirstField(wc._rawDetailsForLinking || [], [
+    'detailTechnicianReportId',
+    'technicianReportId',
+    'techReportId',
+    'technicalReportId',
+    'bcktId',
+  ]);
+  if (sampleTechReportId) {
+    try {
+      log('Đang kiểm tra 1 mẫu Báo cáo kỹ thuật liên kết...');
+      const raw = await client.getTechnicianReportDetail(sampleTechReportId);
+      const unwrapped = unwrapDetail(raw);
+      linked.technicianReport = {
+        source: 'detail-technician-reports/{id}',
+        topLevelKeys: unwrapped.topLevelKeys,
+        schema: buildSchemaTree([unwrapped.record]),
+      };
+    } catch (err) {
+      errors.push({ step: 'linked_technicianReport', message: err.message, status: err.status || null });
+    }
+  } else {
+    linked.technicianReport = { note: 'Chưa thấy key technicianReportId rõ ràng trong 3 WC mẫu – sẽ đối chiếu lại trên detailSchema của WC.' };
+  }
+
+  // 3. Asset theo VIN
+  const sampleVin = findFirstField(allDetails, ['vin', 'vehicleVin', 'chassisNumber']);
+  if (sampleVin && typeof sampleVin === 'string') {
+    try {
+      log('Đang kiểm tra 1 mẫu Asset theo VIN...');
+      const raw = await client.getAssetsByVin(sampleVin);
+      const parsed = extractList(raw);
+      const unwrapped = parsed.items.length > 0 ? parsed.items.slice(0, 1) : [unwrapDetail(raw).record];
+      linked.asset = {
+        source: 'assets?search=VIN',
+        listShape: parsed.shape,
+        schema: buildSchemaTree(unwrapped),
+      };
+    } catch (err) {
+      errors.push({ step: 'linked_asset', message: err.message, status: err.status || null });
+    }
+  }
+
+  // 4. Bảng kê WCS
+  try {
+    log('Đang kiểm tra 1 mẫu Bảng kê WCS (warranty/claim-submissions)...');
+    const rawList = await client.getClaimSubmissionsPage({ page: 1, limit: 5 });
+    const parsed = extractList(rawList);
+    const firstWcs = parsed.items[0] || null;
+    let detailSchema = null;
+    let detailTopKeys = [];
+    if (firstWcs) {
+      const wcsId = pickRecordId(firstWcs);
+      if (wcsId) {
+        const rawDetail = await client.getClaimSubmissionDetail(wcsId);
+        const unwrapped = unwrapDetail(rawDetail);
+        detailTopKeys = unwrapped.topLevelKeys;
+        detailSchema = buildSchemaTree([unwrapped.record]);
+      }
+    }
+    linked.claimSubmission = {
+      source: 'warranty/claim-submissions',
+      listShape: parsed.shape,
+      scannedCount: parsed.items.length,
+      distinctEnums: collectDistinctEnums(parsed.items),
+      listItemSchema: buildSchemaTree(parsed.items.slice(0, 2)),
+      detailTopLevelKeys: detailTopKeys,
+      detailSchema,
+    };
+  } catch (err) {
+    errors.push({ step: 'linked_claimSubmission', message: err.message, status: err.status || null });
+  }
+
+  // Xóa dữ liệu thô tạm trước khi trả ra báo cáo
+  delete wc._rawDetailsForLinking;
+  delete wt._rawDetailsForLinking;
+
+  const report = {
+    meta: {
+      project: 'tro-ly-duyet-cap-1-s42001',
+      dealerCode: 'S42001',
+      step: 'Step 0 - Data Discovery (dumpSample)',
+      generatedAt: new Date().toISOString(),
+      apiBase: client.baseUrl,
+      readOnlyGetOnly: true,
+      piiRedacted: true,
+    },
+    wc,
+    wt,
+    linked,
+    errors,
+  };
+
+  log('Hoàn tất dumpSample() Bước 0! Toàn bộ dữ liệu nhạy cảm đã được ẩn.');
+  return report;
+}
+
+// === src/normalize.js ===
+/**
+ * Bộ chuẩn hóa dữ liệu DMS linh hoạt (WC, WT, WO, Asset, BCKT, WCS).
+ *
+ * Nguyên tắc:
+ * - Đọc nhiều biến thể tên key của DMS (camelCase / snake_case / nested).
+ * - Không bao giờ viết tắt họ tên CVDV.
+ * - Trường không đọc được trả về null để Rule Engine ghi rõ "KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay".
+ */
+function pickFirst(obj, paths) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const path of paths) {
+    const parts = path.split('.');
+    let cur = obj;
+    let found = true;
+    for (const part of parts) {
+      if (cur && typeof cur === 'object' && part in cur && cur[part] !== undefined && cur[part] !== null && cur[part] !== '') {
+        cur = cur[part];
+      } else {
+        found = false;
+        break;
+      }
+    }
+    if (found) return cur;
+  }
+  return null;
+}
+function toNumberOrNull(val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const cleaned = String(val).replace(/[^\d.,-]/g, '').replace(/,/g, '');
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+function toDateOrNull(val) {
+  if (!val) return null;
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val;
+  if (typeof val === 'number') {
+    const d = new Date(val > 1e12 ? val : val * 1000);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const s = String(val).trim();
+  // Hỗ trợ DD/MM/YYYY [HH:mm]
+  const dmy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
+  if (dmy) {
+    const [, dd, mm, yyyy, hh = '00', mi = '00'] = dmy;
+    const d = new Date(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(mi));
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Chuẩn hóa lịch sử duyệt (approvalHistory).
+ */
+function normalizeApprovalHistory(rawRecord) {
+  const arr =
+    pickFirst(rawRecord, [
+      'approvalHistory',
+      'approvalHistories',
+      'approval_history',
+      'histories',
+      'history',
+      'logs',
+    ]) || [];
+  if (!Array.isArray(arr)) return [];
+
+  return arr.map((h) => ({
+    actor: pickFirst(h, ['approverName', 'actorName', 'userName', 'createdByName', 'user.fullName', 'approver', 'createdBy']) || null,
+    level: pickFirst(h, ['approvalLevel', 'level', 'step', 'stage', 'tier', 'role']) ?? null,
+    action: String(pickFirst(h, ['action', 'decision', 'status', 'type', 'event']) || '').trim(),
+    comment: String(pickFirst(h, ['comment', 'note', 'reason', 'remark', 'rejectReason', 'returnReason']) || '').trim(),
+    timestamp: toDateOrNull(pickFirst(h, ['createdAt', 'actionDate', 'timestamp', 'updatedAt', 'approvedAt', 'date'])),
+    raw: h,
+  }));
+}
+
+/**
+ * Kiểm tra xem 1 bản ghi WC/WT có đang ở trạng thái CHỜ DUYỆT CẤP 1 hay không.
+ */
+function isPendingLevel1(rawRecord) {
+  if (!rawRecord || typeof rawRecord !== 'object') return false;
+
+  const statusParts = [
+    pickFirst(rawRecord, ['status', 'claimStatus', 'towingStatus', 'approvalStatus', 'state']),
+    pickFirst(rawRecord, ['subStatus', 'currentStep', 'currentStage', 'approvalStep']),
+  ]
+    .filter((v) => v !== null && v !== undefined)
+    .map((v) => String(v).trim());
+
+  const levelVal = pickFirst(rawRecord, ['currentApprovalLevel', 'approvalLevel', 'currentLevel', 'level', 'tier']);
+  const joined = statusParts.join(' ').toLowerCase();
+
+  // Loại trừ rõ ràng các trạng thái đã duyệt / bị hủy / bị khóa / chờ cấp 2
+  if (/(approved|completed|paid|settled|closed|cancelled|canceled|locked|draft|nháp|đã duyệt|hoàn thành|đã hủy|khóa)/i.test(joined)) {
+    return false;
+  }
+  if (/(level_?2|tier_?2|cap_?2|cấp 2|vinfast_review|vf_pending|ho_review|pending_vf|waiting_vf|pending_level_?2)/i.test(joined)) {
+    return false;
+  }
+  if (levelVal !== null && /^(2|l2|tier_?2|level_?2|vf|ho)$/i.test(String(levelVal).trim())) {
+    return false;
+  }
+
+  // Khớp rõ chờ duyệt cấp 1 / dealer approval
+  if (
+    /(pending.*(1|l1|tier_?1|level_?1|dealer|cap_?1)|waiting.*(1|l1|dealer|approval)|dealer_review|dealer_pending|cap_?1|cấp 1|chờ duyệt cấp 1|chờ gđdv|chờ qldv|submitted|in_review|pending_approval|waiting_approval)/i.test(
+      joined
+    )
+  ) {
+    return true;
+  }
+
+  // Nếu status là pending/waiting và level là 1 hoặc chưa gắn cấp 2
+  if (/(pending|waiting|chờ duyệt|chờ)/i.test(joined)) {
+    if (levelVal === null || /^(1|l1|tier_?1|level_?1|dealer)$/i.test(String(levelVal).trim())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Chuẩn hóa danh sách file đính kèm trên WC / WT / BCKT.
+ */
+function normalizeAttachments(rawRecord, techReport = null) {
+  const buckets = [
+    pickFirst(rawRecord, ['attachments']),
+    pickFirst(rawRecord, ['files']),
+    pickFirst(rawRecord, ['documents']),
+    pickFirst(rawRecord, ['images']),
+    pickFirst(rawRecord, ['media']),
+    pickFirst(rawRecord, ['evidences']),
+    techReport ? pickFirst(techReport, ['attachments', 'files', 'images', 'documents']) : null,
+  ];
+
+  const list = [];
+  for (const b of buckets) {
+    if (Array.isArray(b)) {
+      for (const item of b) {
+        if (!item) continue;
+        if (typeof item === 'string') {
+          list.push({ name: item.split('/').pop().split('?')[0], category: '', mimeType: '', url: item });
+        } else if (typeof item === 'object') {
+          list.push({
+            name: String(pickFirst(item, ['fileName', 'name', 'originalName', 'title', 'label']) || ''),
+            category: String(pickFirst(item, ['category', 'documentType', 'type', 'group', 'attachmentType', 'tag', 'fieldName']) || ''),
+            mimeType: String(pickFirst(item, ['mimeType', 'contentType', 'fileType']) || ''),
+            url: String(pickFirst(item, ['url', 'fileUrl', 'downloadUrl', 'path', 'link']) || ''),
+          });
+        }
+      }
+    }
+  }
+  return list;
+}
+
+/**
+ * Chuẩn hóa 1 Đề xuất bảo hành (WC) kết hợp dữ liệu WO, BCKT, Asset, WCS.
+ */
+function normalizeWcRecord(rawWc, context = {}) {
+  const wo = context.workOrder || rawWc.workOrder || null;
+  const asset = context.asset || rawWc.asset || rawWc.vehicle || null;
+  const techReport = context.technicianReport || rawWc.technicianReport || rawWc.detailTechnicianReport || null;
+
+  const id = pickFirst(rawWc, ['id', '_id', 'claimId']);
+  const code = pickFirst(rawWc, ['claimNumber', 'warrantyClaimNumber', 'code', 'number']) || (id ? String(id) : MISSING_DATA_LABEL);
+  const workOrderId = pickFirst(rawWc, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
+  const workOrderNumber =
+    pickFirst(wo, ['workOrderNumber', 'number', 'code']) ||
+    pickFirst(rawWc, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']) ||
+    MISSING_DATA_LABEL;
+
+  const cvdvFullName =
+    pickFirst(wo, ['assignedServiceAdvisorName', 'serviceAdvisorName', 'advisorName']) ||
+    pickFirst(rawWc, [
+      'assignedServiceAdvisorName',
+      'serviceAdvisorName',
+      'advisorName',
+      'createdByName',
+      'serviceAdvisor.fullName',
+      'createdBy.fullName',
+    ]) ||
+    MISSING_DATA_LABEL;
+
+  const vin =
+    pickFirst(rawWc, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']) ||
+    pickFirst(wo, ['vin']) ||
+    pickFirst(asset, ['vin']) ||
+    MISSING_DATA_LABEL;
+
+  const licensePlate =
+    pickFirst(rawWc, ['licensePlate', 'plateNumber', 'vehicle.licensePlate', 'asset.licensePlate']) ||
+    pickFirst(wo, ['licensePlate']) ||
+    pickFirst(asset, ['licensePlate']) ||
+    MISSING_DATA_LABEL;
+
+  const totalAmount = toNumberOrNull(
+    pickFirst(rawWc, [
+      'totalAmount',
+      'totalClaimAmount',
+      'claimAmount',
+      'grandTotal',
+      'totalPrice',
+      'amount',
+      'totalBeforeTax',
+      'totalAfterTax',
+    ])
+  );
+
+  const claimType = String(
+    pickFirst(rawWc, ['warrantyType', 'claimType', 'claimTypeName', 'type', 'repairType', 'warrantyCategory']) || ''
+  ).trim();
+
+  const famNo = pickFirst(rawWc, ['famNo', 'famNumber', 'campaignCode', 'campaignNo', 'recallCode']) ||
+    pickFirst(asset, ['famNo', 'famNumber', 'activeCampaignCode']) || null;
+
+  const openCampaigns =
+    pickFirst(asset, ['openCampaigns', 'campaigns', 'activeCampaigns', 'recalls']) ||
+    pickFirst(rawWc, ['openCampaigns', 'campaigns']) ||
+    [];
+
+  const approvalHistory = normalizeApprovalHistory(rawWc);
+  const partLineItems =
+    pickFirst(rawWc, ['partLineItems', 'parts', 'claimParts', 'partItems']) || [];
+  const workOrderLineItems =
+    pickFirst(rawWc, ['workOrderLineItems', 'laborLineItems', 'labors', 'jobs', 'lineItems']) || [];
+
+  const mainPartCode = pickFirst(rawWc, ['mainPartCode', 'causalPartCode', 'primaryPartCode', 'mainPart.code', 'causalPart.partCode']);
+  const mainLaborCode = pickFirst(rawWc, ['mainLaborCode', 'primaryLaborCode', 'mainJobCode', 'mainOperationCode']);
+  const cccCode = pickFirst(rawWc, ['cccCode', 'ccc', 'causalCode', 'conditionCode', 'complaintCode', 'symptomCode']);
+
+  const odoWc = toNumberOrNull(pickFirst(rawWc, ['odo', 'currentOdo', 'mileage', 'odometer']));
+  const odoWo = toNumberOrNull(pickFirst(wo, ['currentOdo', 'odo', 'mileage']));
+  const previousOdo = toNumberOrNull(
+    pickFirst(asset, ['previousOdo', 'lastOdo', 'lastServiceOdo']) ?? context.previousOdo
+  );
+
+  const serviceEndTime = toDateOrNull(
+    pickFirst(wo, ['serviceEndTime', 'completedAt', 'invoicedDate']) ||
+    pickFirst(rawWc, ['serviceEndTime', 'repairCompletedDate', 'workOrderCompletedAt', 'completedDate'])
+  );
+
+  const submittedAt = toDateOrNull(
+    pickFirst(rawWc, ['submittedAt', 'submittedDate', 'createdAt', 'claimDate'])
+  );
+
+  const warrantyStartDate = toDateOrNull(
+    pickFirst(wo, ['warrantyStartDate']) || pickFirst(asset, ['warrantyStartDate']) || pickFirst(rawWc, ['warrantyStartDate'])
+  );
+  const warrantyEndDate = toDateOrNull(
+    pickFirst(wo, ['warrantyEndDate']) || pickFirst(asset, ['warrantyEndDate']) || pickFirst(rawWc, ['warrantyEndDate'])
+  );
+
+  const attachments = normalizeAttachments(rawWc, techReport);
+  const technicianReportId = pickFirst(rawWc, [
+    'detailTechnicianReportId',
+    'technicianReportId',
+    'techReportId',
+    'technicalReportId',
+    'bcktId',
+  ]);
+
+  const wcsCode =
+    pickFirst(rawWc, ['claimSubmissionNumber', 'submissionNumber', 'wcsNumber', 'wcsCode', 'claimSubmission.submissionNumber']) ||
+    context.wcsCode ||
+    null;
+
+  const customerRequest = String(
+    pickFirst(wo, ['customerRequest', 'symptom', 'description']) ||
+    pickFirst(rawWc, ['customerRequest', 'symptom', 'failureDescription', 'description']) ||
+    ''
+  ).trim();
+
+  const dtcCodes =
+    pickFirst(techReport, ['dtcCodes', 'dtcs', 'faultCodes']) ||
+    pickFirst(rawWc, ['dtcCodes', 'dtcs', 'faultCodes']) ||
+    [];
+
+  const vehicleUsageText = [
+    pickFirst(asset, ['usageType', 'vehicleUsage', 'customerType', 'fleetType', 'plateColor', 'ownerType']),
+    pickFirst(rawWc, ['usageType', 'plateColor', 'customerType']),
+    licensePlate,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return {
+    entityType: 'WC',
+    id,
+    code,
+    status: String(pickFirst(rawWc, ['status', 'claimStatus', 'approvalStatus', 'state']) || ''),
+    workOrderId,
+    workOrderNumber,
+    cvdvFullName,
+    vin,
+    licensePlate,
+    totalAmount,
+    claimType,
+    famNo,
+    openCampaigns: Array.isArray(openCampaigns) ? openCampaigns : [],
+    mainPartCode,
+    mainLaborCode,
+    cccCode,
+    partLineItems: Array.isArray(partLineItems) ? partLineItems : [],
+    workOrderLineItems: Array.isArray(workOrderLineItems) ? workOrderLineItems : [],
+    woLineItems: Array.isArray(wo?.lineItems) ? wo.lineItems : [],
+    odoWc,
+    odoWo,
+    previousOdo,
+    serviceEndTime,
+    submittedAt,
+    warrantyStartDate,
+    warrantyEndDate,
+    technicianReportId,
+    hasTechnicianReport: Boolean(techReport || technicianReportId),
+    techReport,
+    attachments,
+    approvalHistory,
+    wcsCode,
+    customerRequest,
+    dtcCodes: Array.isArray(dtcCodes) ? dtcCodes : dtcCodes ? [String(dtcCodes)] : [],
+    vehicleUsageText,
+    raw: rawWc,
+  };
+}
+
+/**
+ * Chuẩn hóa 1 Đề xuất cứu hộ (WT) kết hợp dữ liệu WO & Asset.
+ */
+function normalizeWtRecord(rawWt, context = {}) {
+  const wo = context.workOrder || rawWt.workOrder || null;
+  const asset = context.asset || rawWt.asset || rawWt.vehicle || null;
+
+  const id = pickFirst(rawWt, ['id', '_id', 'towingId']);
+  const code = pickFirst(rawWt, ['towingNumber', 'claimNumber', 'code', 'number']) || (id ? String(id) : MISSING_DATA_LABEL);
+  const workOrderId = pickFirst(rawWt, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
+  const workOrderNumber =
+    pickFirst(wo, ['workOrderNumber', 'number', 'code']) ||
+    pickFirst(rawWt, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']) ||
+    MISSING_DATA_LABEL;
+
+  const cvdvFullName =
+    pickFirst(wo, ['assignedServiceAdvisorName', 'serviceAdvisorName', 'advisorName']) ||
+    pickFirst(rawWt, [
+      'assignedServiceAdvisorName',
+      'serviceAdvisorName',
+      'advisorName',
+      'createdByName',
+      'serviceAdvisor.fullName',
+      'createdBy.fullName',
+    ]) ||
+    MISSING_DATA_LABEL;
+
+  const vin =
+    pickFirst(rawWt, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']) ||
+    pickFirst(wo, ['vin']) ||
+    pickFirst(asset, ['vin']) ||
+    MISSING_DATA_LABEL;
+
+  const licensePlate =
+    pickFirst(rawWt, ['licensePlate', 'plateNumber', 'vehicle.licensePlate', 'asset.licensePlate']) ||
+    pickFirst(wo, ['licensePlate']) ||
+    pickFirst(asset, ['licensePlate']) ||
+    MISSING_DATA_LABEL;
+
+  const rsaCode = String(pickFirst(rawWt, ['rsaCode', 'rsaNumber', 'rsaCaseNumber', 'rsaId', 'caseCode']) || '').trim() || null;
+  const rsaCreatedAt = toDateOrNull(
+    pickFirst(rawWt, ['rsaCreatedAt', 'rsaCreatedTime', 'rsaStartTime', 'requestTime', 'incidentTime', 'createdRsaAt'])
+  );
+  const chvArrivedAt = toDateOrNull(
+    pickFirst(rawWt, ['arrivedAt', 'arrivalTime', 'chvArrivedAt', 'rescuerArrivedAt', 'reachedAt', 'approachTime'])
+  );
+
+  const kmApp = toNumberOrNull(pickFirst(rawWt, ['kmApp', 'appKm', 'rsaKm', 'rsaDistance', 'appDistance']));
+  const kmDms = toNumberOrNull(
+    pickFirst(rawWt, ['kmDms', 'dmsKm', 'distance', 'towingDistance', 'billableKm', 'chargedKm', 'totalKm', 'km'])
+  );
+
+  const locationLat = pickFirst(rawWt, ['latitude', 'lat', 'pickupLat', 'location.lat', 'incidentLat']);
+  const locationLng = pickFirst(rawWt, ['longitude', 'lng', 'lon', 'pickupLng', 'location.lng', 'incidentLng']);
+  const locationAddress = String(
+    pickFirst(rawWt, ['location', 'pickupLocation', 'pickupAddress', 'incidentAddress', 'rsaLocation', 'address']) || ''
+  ).trim();
+  const locationForMaps =
+    locationLat !== null && locationLng !== null
+      ? `${locationLat},${locationLng}`
+      : locationAddress || null;
+
+  const totalAmount = toNumberOrNull(
+    pickFirst(rawWt, ['totalAmountBeforeTax', 'subTotal', 'totalAmount', 'totalCost', 'towingAmount', 'amount', 'grandTotal'])
+  );
+
+  const pullFee = toNumberOrNull(pickFirst(rawWt, ['pullFee', 'winchFee', 'pullingCost', 'basementPullFee', 'keoXeFee'])) || 0;
+  const craneFee = toNumberOrNull(pickFirst(rawWt, ['craneFee', 'craneCost', 'cauXeFee'])) || 0;
+  const rollerFee = toNumberOrNull(pickFirst(rawWt, ['rollerFee', 'rollerCost', 'dollyFee', 'conLanFee'])) || 0;
+  const rollerCount =
+    toNumberOrNull(pickFirst(rawWt, ['rollerCount', 'rollerQty', 'dollyCount', 'conLanQty'])) ??
+    (rollerFee > 0 ? Math.round(rollerFee / 100000) : 0);
+  const tollFee = toNumberOrNull(pickFirst(rawWt, ['tollFee', 'ferryFee', 'tollAndFerryFee', 'bridgeFee', 'veCauDuongFee'])) || 0;
+  const batteryJumpFee = toNumberOrNull(pickFirst(rawWt, ['jumpStartFee', 'batteryJumpFee', 'cauBinhFee'])) || 0;
+
+  const costNote = String(
+    pickFirst(rawWt, ['costNote', 'cpchNote', 'feeNote', 'priceNote', 'towingNote', 'note', 'remark']) || ''
+  ).trim();
+  const towingReason = String(
+    pickFirst(rawWt, ['towingReason', 'rescueReason', 'reason', 'cause', 'incidentReason']) || ''
+  ).trim();
+  const customerNote = String(
+    pickFirst(rawWt, ['customerNote', 'customerRemark', 'khachHangGhiChu', 'noteFromCustomer']) || ''
+  ).trim();
+
+  const odoWt = toNumberOrNull(pickFirst(rawWt, ['odo', 'currentOdo', 'mileage', 'odometer']));
+  const odoWo = toNumberOrNull(pickFirst(wo, ['currentOdo', 'odo', 'mileage']));
+  const previousOdo = toNumberOrNull(
+    pickFirst(asset, ['previousOdo', 'lastOdo', 'lastServiceOdo']) ?? context.previousOdo
+  );
+
+  const submittedAt = toDateOrNull(pickFirst(rawWt, ['submittedAt', 'createdAt', 'claimDate']));
+  const attachments = normalizeAttachments(rawWt);
+  const approvalHistory = normalizeApprovalHistory(rawWt);
+
+  const vehicleUsageText = [
+    pickFirst(asset, ['usageType', 'vehicleUsage', 'customerType', 'fleetType', 'plateColor', 'ownerType']),
+    pickFirst(rawWt, ['usageType', 'plateColor', 'customerType']),
+    licensePlate,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return {
+    entityType: 'WT',
+    id,
+    code,
+    status: String(pickFirst(rawWt, ['status', 'towingStatus', 'approvalStatus', 'state']) || ''),
+    workOrderId,
+    workOrderNumber,
+    cvdvFullName,
+    vin,
+    licensePlate,
+    rsaCode,
+    rsaCreatedAt,
+    chvArrivedAt,
+    kmApp,
+    kmDms,
+    locationAddress,
+    locationForMaps,
+    totalAmount,
+    pullFee,
+    craneFee,
+    rollerFee,
+    rollerCount,
+    tollFee,
+    batteryJumpFee,
+    costNote,
+    towingReason,
+    customerNote,
+    odoWt,
+    odoWo,
+    previousOdo,
+    submittedAt,
+    attachments,
+    approvalHistory,
+    vehicleUsageText,
+    raw: rawWt,
+  };
+}
+
+// === src/rules_wc.js ===
+/**
+ * Rule Engine – Đề xuất bảo hành ô tô (WC: WC-01 .. WC-15)
+ *
+ * Căn cứ:
+ * - VF_HM13.1 Quy trình hoạt động bảo hành TTVN
+ * - Thông báo điều chỉnh VF_HM13.01 (06/05/2026, hiệu lực 07/05/2026)
+ * - 260415 Danh mục hậu kiểm bảo hành tại đại lý
+ */
+
+const MS_PER_DAY = 86400000;
+
+/**
+ * WC-01: Phân quyền phê duyệt theo ngưỡng 5.000.000đ (hiệu lực 07/05/2026).
+ */
+function getWcApprovalAuthority(totalAmount, config = {}) {
+  const threshold = Number(config?.wc?.approvalThresholdVnd ?? 5000000);
+  if (totalAmount === null || totalAmount === undefined || !Number.isFinite(Number(totalAmount))) {
+    return {
+      label: MISSING_DATA_LABEL,
+      requiresVfApproval: null,
+      threshold,
+    };
+  }
+  const amount = Number(totalAmount);
+  if (amount >= threshold) {
+    return {
+      label: 'Thẩm định – VF duyệt',
+      requiresVfApproval: true,
+      threshold,
+    };
+  }
+  return {
+    label: 'GĐDV phê duyệt',
+    requiresVfApproval: false,
+    threshold,
+  };
+}
+
+/**
+ * WC-02: Tính thời hạn nộp lần đầu (≤ 7 ngày từ ngày hoàn thành LSC)
+ * hoặc nộp lại (≤ 3 ngày từ ngày bị trả về), đếm số lần trả về mỗi cấp (tối đa 3).
+ */
+function calcWcDeadline(
+  { serviceEndTime, lastReturnedAt, referenceDate = new Date(), rejectCountAtCurrentLevel = 0 },
+  config = {}
+) {
+  const firstDays = Number(config?.wc?.deadlines?.firstSubmitDays ?? 7);
+  const resubmitDays = Number(config?.wc?.deadlines?.resubmitDays ?? 3);
+  const maxReject = Number(config?.wc?.deadlines?.maxRejectPerLevel ?? 3);
+  const urgentThreshold = Number(config?.wc?.deadlines?.urgentRemainingDays ?? 1);
+
+  const isResubmit = Boolean(lastReturnedAt);
+  const baseDate = isResubmit ? new Date(lastReturnedAt) : serviceEndTime ? new Date(serviceEndTime) : null;
+
+  if (!baseDate || Number.isNaN(baseDate.getTime())) {
+    return {
+      mode: isResubmit ? 'resubmit' : 'first',
+      limitDays: isResubmit ? resubmitDays : firstDays,
+      elapsedDays: null,
+      remainingDays: null,
+      isExpired: false,
+      isUrgent: false,
+      rejectCount: rejectCountAtCurrentLevel,
+      exceededMaxReject: rejectCountAtCurrentLevel >= maxReject,
+      deadlineDate: null,
+    };
+  }
+
+  const ref = new Date(referenceDate);
+  const limitDays = isResubmit ? resubmitDays : firstDays;
+  const elapsedDays = Math.floor((ref.getTime() - baseDate.getTime()) / MS_PER_DAY);
+  const remainingDays = limitDays - elapsedDays;
+  const deadlineDate = new Date(baseDate.getTime() + limitDays * MS_PER_DAY);
+
+  return {
+    mode: isResubmit ? 'resubmit' : 'first',
+    limitDays,
+    elapsedDays,
+    remainingDays,
+    isExpired: remainingDays < 0,
+    isUrgent: remainingDays >= 0 && remainingDays <= urgentThreshold,
+    rejectCount: rejectCountAtCurrentLevel,
+    exceededMaxReject: rejectCountAtCurrentLevel >= maxReject,
+    deadlineDate,
+  };
+}
+
+function isCampaignType(claimType) {
+  return /(chiến dịch|chien_?dich|campaign|recall|cải tiến|cai_?tien|service_?campaign|fam)/i.test(String(claimType || ''));
+}
+
+function isOtherWarrantyType(claimType) {
+  if (!claimType) return false;
+  if (isCampaignType(claimType)) return false;
+  return /(bảo hành khác|bao_?hanh_?khac|other|normal|standard|regular|warranty)/i.test(String(claimType));
+}
+
+function isSupport50Type(claimType) {
+  return /(50%|hỗ trợ 50|ho_?tro_?50|goodwill|support_?50)/i.test(String(claimType || ''));
+}
+
+function hasAttachmentMatching(attachments, regex) {
+  return (attachments || []).some((a) => regex.test(`${a.name || ''} ${a.category || ''} ${a.url || ''}`));
+}
+
+/**
+ * Đánh giá toàn bộ 15 rule WC-01 .. WC-15 cho 1 đề xuất bảo hành đã chuẩn hóa.
+ */
+function evaluateWcClaim(wc, context = {}, config = {}) {
+  const findings = [];
+  const add = (ruleId, severity, message, action = '', commentItem = '') => {
+    findings.push({ ruleId, severity, message, action, commentItem: commentItem || action });
+  };
+
+  // WC-01: Phân quyền 5 triệu
+  const authority = getWcApprovalAuthority(wc.totalAmount, config);
+  if (authority.requiresVfApproval === null) {
+    add('WC-01', SEVERITY.YELLOW, `Số tiền đề xuất: ${MISSING_DATA_LABEL}.`, 'Kiểm tra lại tổng tiền WC để xác định phân quyền duyệt.');
+  } else if (authority.requiresVfApproval) {
+    add('WC-01', SEVERITY.INFO, `${authority.label} (≥ ${authority.threshold.toLocaleString('vi-VN')}đ).`, 'Xuất bảng đối chiếu riêng (LSC/WC – CVDV – vấn đề cần đối chiếu).');
+  } else {
+    add('WC-01', SEVERITY.INFO, `${authority.label} (< ${authority.threshold.toLocaleString('vi-VN')}đ).`);
+  }
+
+  // WC-02: Thời hạn 7 ngày / 3 ngày & số lần trả về
+  const returnEvents = (wc.approvalHistory || []).filter((h) =>
+    /(return|reject|trả về|từ chối|rework)/i.test(`${h.action} ${h.comment}`)
+  );
+  const lastReturnedAt = returnEvents.length > 0 ? returnEvents[returnEvents.length - 1].timestamp : null;
+  const deadline = calcWcDeadline(
+    {
+      serviceEndTime: wc.serviceEndTime,
+      lastReturnedAt,
+      referenceDate: context.now || new Date(),
+      rejectCountAtCurrentLevel: returnEvents.length,
+    },
+    config
+  );
+
+  if (deadline.remainingDays === null) {
+    add('WC-02', SEVERITY.YELLOW, `Ngày hoàn thành LSC / ngày trả về: ${MISSING_DATA_LABEL}.`, 'Kiểm tra hạn nộp 7 ngày (lần đầu) hoặc 3 ngày (nộp lại) trên DMS.');
+  } else if (deadline.isExpired) {
+    add(
+      'WC-02',
+      SEVERITY.RED,
+      `Quá hạn ${Math.abs(deadline.remainingDays)} ngày (${deadline.mode === 'resubmit' ? 'nộp lại ≤ 3 ngày, nguy cơ bị khóa' : 'nộp lần đầu ≤ 7 ngày'}).`,
+      'Kiểm tra tình trạng khóa trên DMS và xử lý giải trình/nộp gấp.',
+      `Đề xuất quá hạn ${Math.abs(deadline.remainingDays)} ngày (giới hạn ${deadline.limitDays} ngày).`
+    );
+  } else if (deadline.isUrgent) {
+    add(
+      'WC-02',
+      SEVERITY.YELLOW,
+      `Sắp quá hạn: còn ${deadline.remainingDays} ngày (${deadline.mode === 'resubmit' ? 'nộp lại' : 'nộp lần đầu'}).`,
+      'Ưu tiên rà soát và xử lý trong ngày.'
+    );
+  }
+
+  if (deadline.exceededMaxReject) {
+    add(
+      'WC-02',
+      SEVERITY.RED,
+      `Đã bị trả về ${deadline.rejectCount} lần (mỗi cấp tối đa 3 lần trả về).`,
+      'Kiểm tra kỹ toàn bộ hồ sơ trước khi gửi lại để tránh bị khóa vĩnh viễn.',
+      `Đã chạm ngưỡng trả về (${deadline.rejectCount} lần) – kiểm tra kỹ toàn bộ lỗi trước khi nộp lại.`
+    );
+  }
+
+  // WC-03: Đúng loại hình bảo hành (bài học càng chữ I)
+  const hasCampaignContext = Boolean(wc.famNo) || (Array.isArray(wc.openCampaigns) && wc.openCampaigns.length > 0);
+  if (hasCampaignContext && !isCampaignType(wc.claimType)) {
+    const campaignLabel = wc.famNo || (wc.openCampaigns[0]?.code || wc.openCampaigns[0]?.name || 'chiến dịch mở');
+    add(
+      'WC-03',
+      SEVERITY.RED,
+      `Xe có chiến dịch / FAM No (${campaignLabel}) nhưng chọn loại hình "${wc.claimType || MISSING_DATA_LABEL}" thay vì loại hình chiến dịch.`,
+      'Đổi loại hình bảo hành sang Bảo hành chiến dịch và làm BCKT theo đúng bản tin chiến dịch.',
+      `Xe thuộc chiến dịch (${campaignLabel}) nhưng chọn sai loại hình bảo hành → đổi sang loại hình Chiến dịch và bổ sung BCKT theo bản tin.`
+    );
+  } else if (!wc.claimType) {
+    add('WC-03', SEVERITY.YELLOW, `Loại hình bảo hành: ${MISSING_DATA_LABEL}.`, 'Kiểm tra loại hình bảo hành và đối chiếu FAM No / chiến dịch của VIN.');
+  }
+
+  // WC-04: Một đề xuất = một hư hỏng
+  const distinctRepairTypes = new Set(
+    (wc.workOrderLineItems || [])
+      .map((l) => l.warrantyType || l.claimType || l.repairType)
+      .filter(Boolean)
+      .map((s) => String(s).trim().toLowerCase())
+  );
+  if (distinctRepairTypes.size > 1) {
+    add(
+      'WC-04',
+      SEVERITY.RED,
+      `Phát hiện ${distinctRepairTypes.size} loại hình/nhóm công việc trộn trong cùng 1 WC.`,
+      'Tách mỗi hư hỏng độc lập hoặc mỗi loại hình bảo hành thành 1 đề xuất WC riêng.',
+      'Tách riêng đề xuất: mỗi hư hỏng độc lập / mỗi loại hình bảo hành lập 1 WC riêng.'
+    );
+  }
+
+  // WC-05: Mã phụ tùng chính & mã công việc chính
+  if (!wc.mainPartCode && (wc.partLineItems || []).length > 0) {
+    add(
+      'WC-05',
+      SEVERITY.RED,
+      'Thiếu mã phụ tùng chính (causal/main part code) dù đề xuất có phụ tùng.',
+      'Chọn đúng mã phụ tùng hư hỏng chính trên WC.',
+      'Bổ sung/chọn đúng mã phụ tùng chính.'
+    );
+  }
+  if (!wc.mainLaborCode && (wc.workOrderLineItems || []).length > 0) {
+    add(
+      'WC-05',
+      SEVERITY.RED,
+      'Thiếu mã công việc chính (main labor code).',
+      'Chọn đúng mã công việc chính tương ứng phụ tùng thay/sửa.',
+      'Bổ sung/chọn đúng mã công việc chính.'
+    );
+  }
+
+  // WC-06: Mã CCC
+  if (!wc.cccCode) {
+    add(
+      'WC-06',
+      SEVERITY.YELLOW,
+      `Mã CCC: ${MISSING_DATA_LABEL} hoặc chưa điền.`,
+      'Đối chiếu mã CCC khớp hiện tượng/nguyên nhân trên WO và BCKT.'
+    );
+  }
+
+  // WC-07 & WC-08: Hồ sơ đính kèm (Bảo hành khác vs Chiến dịch)
+  const attachments = wc.attachments || [];
+  const hasDtcKeywordText = `${wc.customerRequest || ''} ${wc.claimType || ''} ${JSON.stringify(wc.partLineItems || [])} ${JSON.stringify(wc.workOrderLineItems || [])}`.toLowerCase();
+  const dtcKeywords = config?.wc?.dtcRelatedKeywords || ['dtc', 'mã lỗi', 'điện', 'pin', 'bms', 'ecu', 'vcu', 'cảm biến'];
+  const isDtcRelated =
+    (wc.dtcCodes && wc.dtcCodes.length > 0) ||
+    Boolean(wc.techReport?.hasDtc) ||
+    dtcKeywords.some((kw) => hasDtcKeywordText.includes(String(kw).toLowerCase()));
+
+  const hasDtcAttachment =
+    Boolean(wc.hasDtcReportAttached) ||
+    hasAttachmentMatching(attachments, /(dtc|chẩn đoán|chan_?doan|diagnos|scan|fault_?report)/i);
+  const hasBcktAttachment =
+    wc.hasTechnicianReport ||
+    hasAttachmentMatching(attachments, /(bckt|kỹ thuật|ky_?thuat|tech_?report|technical)/i);
+
+  if (isCampaignType(wc.claimType)) {
+    // WC-08: Bảo hành chiến dịch
+    if (attachments.length === 0) {
+      add(
+        'WC-08',
+        SEVERITY.RED,
+        'Bảo hành chiến dịch chưa có file đính kèm (quyết toán có chữ ký, ảnh sau điều chỉnh/cập nhật phần mềm).',
+        'Đính kèm quyết toán có chữ ký, ảnh hạng mục sau điều chỉnh và ảnh phụ tùng mới (nếu có).',
+        'Bổ sung hồ sơ chiến dịch: quyết toán có chữ ký, ảnh hạng mục sau điều chỉnh và ảnh phụ tùng mới (nếu có).'
+      );
+    } else {
+      add(
+        'WC-08',
+        SEVERITY.YELLOW,
+        `Chiến dịch có ${attachments.length} file đính kèm – cần xem ảnh kiểm tra quyết toán có chữ ký & ảnh sau điều chỉnh.`,
+        'Mở xem ảnh xác nhận đủ chữ ký và ảnh phiên bản phần mềm / sau thay thế.'
+      );
+    }
+  } else {
+    // WC-07: Bảo hành khác
+    if (!hasBcktAttachment) {
+      add(
+        'WC-07',
+        SEVERITY.RED,
+        'Thiếu Báo cáo kỹ thuật (BCKT) đính kèm.',
+        'Lập và đính kèm đầy đủ Báo cáo kỹ thuật (BCKT) trước khi duyệt.',
+        'Bổ sung Báo cáo kỹ thuật (BCKT).'
+      );
+    }
+    if (isDtcRelated && !hasDtcAttachment) {
+      add(
+        'WC-07',
+        SEVERITY.RED,
+        'Lỗi liên quan hệ thống điện / pin / có mã DTC nhưng thiếu Báo cáo DTC đọc tại thời điểm lỗi.',
+        'Đính kèm báo cáo/ảnh chẩn đoán DTC đọc tại thời điểm lỗi (trước khi xóa lỗi), thấy rõ VIN và ngày giờ.',
+        'Bổ sung báo cáo DTC đọc tại thời điểm lỗi (trước khi xóa lỗi), có đầy đủ VIN và ngày giờ.'
+      );
+    }
+    if (attachments.length === 0) {
+      add(
+        'WC-07',
+        SEVERITY.RED,
+        'Không tìm thấy ảnh/video hiện tượng hoặc quyết toán đính kèm.',
+        'Bổ sung quyết toán có chữ ký KH + ĐL và ảnh/video hiện tượng thấy thông tin xe.',
+        'Bổ sung quyết toán có chữ ký KH/ĐL và ảnh/video hiện tượng thể hiện thông tin xe.'
+      );
+    } else {
+      add(
+        'WC-07',
+        SEVERITY.YELLOW,
+        `Có ${attachments.length} file đính kèm – cần người duyệt xem chất lượng ảnh/video và chữ ký quyết toán.`,
+        'Kiểm tra tay: quyết toán đủ chữ ký KH + ĐL, ảnh/video rõ nét thấy thông tin xe.'
+      );
+    }
+  }
+
+  // WC-09: Xe còn hạn bảo hành & xe dịch vụ
+  if (wc.serviceEndTime && wc.warrantyStartDate && wc.warrantyEndDate) {
+    if (wc.serviceEndTime < wc.warrantyStartDate || wc.serviceEndTime > wc.warrantyEndDate) {
+      add(
+        'WC-09',
+        SEVERITY.RED,
+        `Ngày hoàn thành sửa chữa (${wc.serviceEndTime.toISOString().slice(0, 10)}) nằm ngoài hạn bảo hành (${wc.warrantyStartDate.toISOString().slice(0, 10)} – ${wc.warrantyEndDate.toISOString().slice(0, 10)}).`,
+        'Kiểm tra lại hạn bảo hành của xe/phụ tùng hoặc chuyển sang hình thức phù hợp.',
+        'Xe hết hạn bảo hành tại ngày hoàn thành sửa chữa – kiểm tra lại chính sách/thời hạn bảo hành.'
+      );
+    }
+  } else {
+    add('WC-09', SEVERITY.YELLOW, `Thời hạn bảo hành (warrantyStartDate/EndDate): ${MISSING_DATA_LABEL}.`, 'Kiểm tra tay hạn bảo hành & giới hạn km trên hồ sơ xe.');
+  }
+
+  const commercialKeywords = config?.wc?.commercialVehicleIndicators || ['gsm', 'xanh sm', 'biển vàng', 'taxi', 'dịch vụ'];
+  const usageLower = String(wc.vehicleUsageText || '').toLowerCase();
+  if (commercialKeywords.some((kw) => usageLower.includes(kw))) {
+    add(
+      'WC-09',
+      SEVERITY.YELLOW,
+      'Phát hiện dấu hiệu xe dịch vụ (GSM / biển vàng / kinh doanh).',
+      'Đối chiếu điều kiện bảo hành riêng dành cho xe dịch vụ trước khi duyệt.'
+    );
+  }
+
+  // WC-10: Trùng khớp ODO / WO / không tụt ODO
+  if (wc.odoWc !== null && wc.odoWo !== null && wc.odoWc !== wc.odoWo) {
+    add(
+      'WC-10',
+      SEVERITY.RED,
+      `ODO trên WC (${wc.odoWc} km) không khớp ODO trên WO (${wc.odoWo} km).`,
+      `Đồng bộ lại số ODO giữa WC, WO và quyết toán (${wc.odoWo} km).`,
+      `Sửa số ODO trên WC (${wc.odoWc}) khớp với WO/quyết toán (${wc.odoWo}).`
+    );
+  }
+  const activeOdo = wc.odoWc ?? wc.odoWo;
+  if (activeOdo !== null && wc.previousOdo !== null && activeOdo < wc.previousOdo) {
+    add(
+      'WC-10',
+      SEVERITY.RED,
+      `ODO hiện tại (${activeOdo} km) nhỏ hơn ODO lần vào xưởng trước (${wc.previousOdo} km).`,
+      'Kiểm tra lại ảnh ODO thực tế và sửa đúng số ODO.',
+      `ODO (${activeOdo} km) nhỏ hơn lần vào xưởng trước (${wc.previousOdo} km) → kiểm tra và sửa lại.`
+    );
+  }
+
+  // WC-11: Giờ công vs STP
+  add(
+    'WC-11',
+    SEVERITY.YELLOW,
+    'Chưa có bảng định mức STP tự động.',
+    'Đối chiếu giờ công trên WC với định mức STP của VinFast.'
+  );
+
+  // WC-12: Trùng lặp cùng VIN + mã phụ tùng chính trong 90 ngày
+  const dupWindowDays = Number(config?.wc?.duplicateCheckWindowDays ?? 90);
+  if (Array.isArray(context.historicalWcs) && wc.vin && wc.vin !== MISSING_DATA_LABEL && wc.mainPartCode) {
+    const refTime = (wc.serviceEndTime || wc.submittedAt || new Date()).getTime();
+    const dup = context.historicalWcs.find((other) => {
+      if (!other || other.code === wc.code) return false;
+      if (String(other.vin || '').toUpperCase() !== String(wc.vin).toUpperCase()) return false;
+      if (String(other.mainPartCode || '').toUpperCase() !== String(wc.mainPartCode).toUpperCase()) return false;
+      const otherTime = (other.serviceEndTime || other.submittedAt)?.getTime();
+      if (!otherTime) return false;
+      const diffDays = Math.abs(refTime - otherTime) / MS_PER_DAY;
+      return diffDays <= dupWindowDays;
+    });
+    if (dup) {
+      add(
+        'WC-12',
+        SEVERITY.YELLOW,
+        `Nghi sửa lặp / trùng đề xuất với ${dup.code} (cùng VIN & mã phụ tùng chính ${wc.mainPartCode} trong ${dupWindowDays} ngày).`,
+        'Kiểm tra lịch sử sửa chữa, đảm bảo không nộp trùng hoặc cần giải trình sửa lặp.'
+      );
+    }
+  }
+
+  // WC-13: Phụ tùng thu hồi & thời gian lưu kho
+  const recallKeywords = config?.wc?.recallPartKeywords || ['pin lithium', 'túi khí', 'động cơ', 'pdu', 'bộ sạc'];
+  const partsBlob = JSON.stringify(wc.partLineItems || []).toLowerCase() + ' ' + String(wc.mainPartCode || '').toLowerCase();
+  if (recallKeywords.some((kw) => partsBlob.includes(kw))) {
+    add(
+      'WC-13',
+      SEVERITY.INFO,
+      'Phụ tùng diện thu hồi (pin lithium / túi khí / động cơ / PDU / bộ sạc).',
+      'Lưu kho nguyên trạng, KHÔNG HỦY, chờ VinFast thu hồi.'
+    );
+  } else if (/(ắc quy|ac quy|12v|battery 12v)/i.test(partsBlob)) {
+    add('WC-13', SEVERITY.INFO, 'Ắc quy 12V: lưu kho tối thiểu 30 ngày kể từ ngày đề xuất được duyệt.');
+  } else {
+    add('WC-13', SEVERITY.INFO, 'Phụ tùng thường: lưu kho tối thiểu 60 ngày kể từ ngày đề xuất được duyệt.');
+  }
+
+  // WC-14: Hỗ trợ 50%
+  if (isSupport50Type(wc.claimType)) {
+    const badParts = (wc.partLineItems || []).filter((p) => p.billingType && String(p.billingType).toUpperCase() !== 'C');
+    const badLabors = (wc.workOrderLineItems || []).filter(
+      (l) => (l.billingType && String(l.billingType).toUpperCase() !== 'W') || (l.laborName && !/all labors/i.test(l.laborName))
+    );
+    if (badParts.length > 0 || badLabors.length > 0) {
+      add(
+        'WC-14',
+        SEVERITY.RED,
+        'Đề xuất Hỗ trợ 50% sai hình thức hạch toán phụ tùng/giờ công.',
+        'Phụ tùng mở LSC hình thức C; giờ công chọn "All Labors" hình thức W và điền đúng chi phí.',
+        'Hỗ trợ 50%: sửa phụ tùng sang hình thức C và giờ công sang "All Labors" hình thức W.'
+      );
+    }
+  }
+
+  // WC-15: Đang nằm trong bảng kê WCS
+  if (wc.wcsCode) {
+    add(
+      'WC-15',
+      SEVERITY.YELLOW,
+      `WC đang nằm trong bảng kê ${wc.wcsCode} – bị trả về lúc này sẽ gây kẹt xuất bảng kê.`,
+      'Kiểm tra thật kỹ trước khi duyệt/trả về.'
+    );
+  }
+
+  const hasRed = findings.some((f) => f.severity === SEVERITY.RED);
+  const hasYellow = findings.some((f) => f.severity === SEVERITY.YELLOW);
+  const verdict = hasRed ? VERDICT.NOT_OK : hasYellow ? VERDICT.NEED_PHOTO : VERDICT.OK;
+
+  return {
+    entityType: 'WC',
+    code: wc.code,
+    workOrderNumber: wc.workOrderNumber,
+    licensePlate: wc.licensePlate,
+    vin: wc.vin,
+    cvdvFullName: wc.cvdvFullName,
+    proposedAmount: wc.totalAmount,
+    expectedAmount: null,
+    authority,
+    deadline,
+    verdict,
+    findings,
+    record: wc,
+  };
+}
+
+// === src/rules_wt.js ===
+/**
+ * Rule Engine – Đề xuất chi phí cứu hộ (WT: WT-01 .. WT-12)
+ *
+ * Căn cứ:
+ * - VF_HM57 Quy trình cứu hộ ô tô (đào tạo 08/2026)
+ * - Check trước khi gửi đề xuất cứu hộ (WT) lên phê duyệt cấp 2 — S42001
+ */
+
+/**
+ * WT-06: Tính thời gian tiếp cận cho phép (phút).
+ * Chính sách từ 04/03/2026:
+ * - 60 phút cho 30 km đầu
+ * - Cộng 10 phút cho mỗi 10 km tiếp theo (làm tròn lên theo từng block 10 km).
+ * Ví dụ: 30 km -> 60p; 35 km -> 70p; 42 km -> 80p; 105 km -> 140p.
+ */
+function calcAllowedArrivalMinutes(km, config = {}) {
+  const baseKm = Number(config?.wt?.arrivalTime?.baseKm ?? 30);
+  const baseMinutes = Number(config?.wt?.arrivalTime?.baseMinutes ?? 60);
+  const extraBlockKm = Number(config?.wt?.arrivalTime?.extraBlockKm ?? 10);
+  const extraBlockMinutes = Number(config?.wt?.arrivalTime?.extraBlockMinutes ?? 10);
+
+  const dist = Number(km);
+  if (!Number.isFinite(dist) || dist <= baseKm) return baseMinutes;
+  const blocks = Math.ceil((dist - baseKm) / extraBlockKm);
+  return baseMinutes + blocks * extraBlockMinutes;
+}
+
+/**
+ * WT-02: So sánh km DMS khai so với km Google Maps (1 chiều, tuyến ngắn nhất).
+ * - Lệch dương > +2% -> RED (phải sửa về B = Math.round(gmapsKm))
+ * - Lệch âm < -2% -> YELLOW (cảnh báo nhẹ, không chặn vì cấp 2 duyệt theo km thực tế)
+ * - Trong khoảng ±2% -> GREEN
+ */
+function compareKm(gmapsKm, dmsKm, tolerancePercent = 2) {
+  const ref = Number(gmapsKm);
+  const claimed = Number(dmsKm);
+  if (!Number.isFinite(ref) || ref <= 0 || !Number.isFinite(claimed)) {
+    return {
+      status: 'MISSING',
+      severity: SEVERITY.YELLOW,
+      diffPercent: null,
+      recommendedB: Number.isFinite(ref) && ref > 0 ? Math.round(ref) : null,
+    };
+  }
+
+  const diffPercent = ((claimed - ref) / ref) * 100;
+  const recommendedB = Math.round(ref);
+
+  if (diffPercent > tolerancePercent) {
+    return {
+      status: 'OVER_CLAIMED',
+      severity: SEVERITY.RED,
+      diffPercent,
+      recommendedB,
+    };
+  }
+  if (diffPercent < -tolerancePercent) {
+    return {
+      status: 'UNDER_CLAIMED',
+      severity: SEVERITY.YELLOW,
+      diffPercent,
+      recommendedB,
+    };
+  }
+  return {
+    status: 'OK',
+    severity: SEVERITY.GREEN,
+    diffPercent,
+    recommendedB,
+  };
+}
+
+/**
+ * WT-12: Xác định hệ số khung giờ D theo mốc thời gian chứng minh:
+ * - Ngày lễ: D = 2
+ * - Ban đêm (21:00 – 07:00): D = 2
+ * - Cao điểm (07:00 – 09:00, 16:00 – 19:00): D = 1.5
+ * - Bình thường: D = 1
+ */
+function determineTimeMultiplier(dateInput, config = {}) {
+  if (!dateInput) return { D: 1, label: 'Bình thường' };
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return { D: 1, label: 'Bình thường' };
+
+  const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const holidays = Array.isArray(config?.wt?.holidays) ? config.wt.holidays : [];
+  if (holidays.includes(ymd)) {
+    return { D: Number(config?.wt?.multipliers?.holiday ?? 2), label: 'Ngày lễ' };
+  }
+
+  const minutes = d.getHours() * 60 + d.getMinutes();
+  // Đêm: 21:00 (1260) -> 07:00 (420)
+  if (minutes >= 21 * 60 || minutes < 7 * 60) {
+    return { D: Number(config?.wt?.multipliers?.night ?? 2), label: 'Ban đêm (21h–07h)' };
+  }
+  // Cao điểm: 07:00–09:00 (420..540) hoặc 16:00–19:00 (960..1140)
+  if ((minutes >= 7 * 60 && minutes < 9 * 60) || (minutes >= 16 * 60 && minutes < 19 * 60)) {
+    return { D: Number(config?.wt?.multipliers?.peak ?? 1.5), label: 'Cao điểm' };
+  }
+  return { D: Number(config?.wt?.multipliers?.normal ?? 1), label: 'Bình thường' };
+}
+
+/**
+ * WT-07: Tính công thức CPCH trước VAT 8%:
+ * CPCH = (A + A1 × max(0, B - 10) + C) × D × E
+ * Trong đó:
+ * - A = 850.000đ cho 10 km đầu
+ * - B = km tính phí làm tròn đến số nguyên gần nhất
+ * - C = kéo xe (≤ 1tr) + cẩu (≤ 3tr) + con lăn (100k/cái) + vé cầu đường/phà (trước VAT)
+ * - Nếu KHÔNG đạt thời gian tiếp cận (arrivalPassed === false) -> bắt buộc D = 1, E = 1 (kể cả giờ đêm/lễ).
+ */
+function calcCpch(
+  {
+    km,
+    a1,
+    pullFee = 0,
+    craneFee = 0,
+    rollerCount = 0,
+    tollFee = 0,
+    otherAllowedC = 0,
+    D = 1,
+    E = 1,
+    arrivalPassed = true,
+  },
+  config = {}
+) {
+  const A = Number(config?.wt?.pricing?.baseFee10KmVnd ?? 850000);
+  const baseKm = Number(config?.wt?.pricing?.baseIncludedKm ?? 10);
+  const rollerUnit = Number(config?.wt?.pricing?.rollerUnitPriceVnd ?? 100000);
+
+  const B = Math.round(Number(km));
+  if (!Number.isFinite(B) || B < 0) {
+    return { cpch: null, missingA1: false, effectiveD: 1, effectiveE: 1, breakdown: null };
+  }
+
+  const extraKm = Math.max(0, B - baseKm);
+  const effectiveA1 = a1 !== undefined && a1 !== null && a1 !== '' ? Number(a1) : config?.wt?.pricing?.extraKmUnitPriceVnd;
+
+  const effectiveD = arrivalPassed ? Number(D || 1) : 1;
+  const effectiveE = arrivalPassed ? Number(E || 1) : 1;
+
+  if (extraKm > 0 && (effectiveA1 === null || effectiveA1 === undefined || !Number.isFinite(Number(effectiveA1)))) {
+    return {
+      cpch: null,
+      missingA1: true,
+      B,
+      extraKm,
+      effectiveD,
+      effectiveE,
+      breakdown: null,
+    };
+  }
+
+  const extraKmCost = extraKm > 0 ? extraKm * Number(effectiveA1) : 0;
+  const rollerCost = Math.max(0, Number(rollerCount) || 0) * rollerUnit;
+  const C =
+    Math.max(0, Number(pullFee) || 0) +
+    Math.max(0, Number(craneFee) || 0) +
+    rollerCost +
+    Math.max(0, Number(tollFee) || 0) +
+    Math.max(0, Number(otherAllowedC) || 0);
+
+  const subtotal = A + extraKmCost + C;
+  const cpch = Math.round(subtotal * effectiveD * effectiveE);
+
+  // Sinh mẫu ghi chú CPCH chuẩn (WT-08)
+  const parts = [`${Math.round(A / 1000)}k (10km đầu)`];
+  if (extraKm > 0) parts.push(`${Math.round(extraKmCost / 1000)}k (${extraKm}km vượt × ${Math.round(Number(effectiveA1) / 1000)}k)`);
+  if (tollFee > 0) parts.push(`${Math.round(tollFee / 1000)}k (vé chưa VAT)`);
+  if (pullFee > 0) parts.push(`${Math.round(pullFee / 1000)}k (kéo xe)`);
+  if (craneFee > 0) parts.push(`${Math.round(craneFee / 1000)}k (cẩu xe)`);
+  if (rollerCount > 0) parts.push(`${Math.round(rollerCost / 1000)}k (${rollerCount} con lăn)`);
+
+  let noteFormula = `CPCH = ${parts.join(' + ')}`;
+  if (effectiveD > 1 || effectiveE > 1) {
+    noteFormula = `CPCH = (${parts.join(' + ')})`;
+    if (effectiveD > 1) noteFormula += ` × ${effectiveD}`;
+    if (effectiveE > 1) noteFormula += ` × ${effectiveE}`;
+  }
+
+  return {
+    cpch,
+    missingA1: false,
+    B,
+    extraKm,
+    A,
+    A1: extraKm > 0 ? Number(effectiveA1) : 0,
+    extraKmCost,
+    C,
+    subtotal,
+    effectiveD,
+    effectiveE,
+    noteFormula,
+  };
+}
+
+/**
+ * Mục 5.2: Tạo link Google Maps chỉ đường ngắn nhất từ vị trí RSA về XDV S42001.
+ */
+function buildGoogleMapsUrl(origin, config = {}) {
+  const dest = config?.dealer?.googleMapsDestination || 'VinFast Huy Tiến Dũng - Sa Đéc, 48 QL80, Sa Đéc';
+  const cleanOrigin = encodeURIComponent(String(origin || '').trim() || 'Đồng Tháp');
+  const cleanDest = encodeURIComponent(dest);
+  return `https://www.google.com/maps/dir/${cleanOrigin}/${cleanDest}/?hl=vi`;
+}
+
+/**
+ * Đánh giá toàn bộ 12 rule WT-01 .. WT-12 cho 1 đề xuất cứu hộ đã chuẩn hóa.
+ */
+function evaluateWtClaim(wt, context = {}, config = {}) {
+  const findings = [];
+  const add = (ruleId, severity, message, action = '', commentItem = '') => {
+    findings.push({ ruleId, severity, message, action, commentItem: commentItem || action });
+  };
+
+  const manualGmapsKm = context.gmapsKm !== undefined && context.gmapsKm !== null && context.gmapsKm !== ''
+    ? Number(context.gmapsKm)
+    : null;
+  const gmapsUrl = buildGoogleMapsUrl(wt.locationForMaps, config);
+
+  // WT-01: Mã RSA 12 ký tự & RSA tạo bù
+  const expectedRsaLen = Number(config?.wt?.rsaCodeLength ?? 12);
+  if (!wt.rsaCode) {
+    add('WT-01', SEVERITY.RED, `Mã RSA: ${MISSING_DATA_LABEL}.`, 'Bổ sung mã RSA (12 ký tự) khớp VIN và biển số.', 'Bổ sung mã RSA (12 ký tự) khớp VIN/biển số.');
+  } else if (wt.rsaCode.length !== expectedRsaLen) {
+    add(
+      'WT-01',
+      SEVERITY.RED,
+      `Mã RSA "${wt.rsaCode}" có ${wt.rsaCode.length} ký tự (chuẩn ${expectedRsaLen} ký tự).`,
+      'Kiểm tra và nhập đúng mã RSA 12 ký tự khớp VIN và biển số.',
+      `Kiểm tra lại mã RSA "${wt.rsaCode}" (chuẩn 12 ký tự, khớp VIN/biển số).`
+    );
+  }
+  if (/tạo bù|tao_?bu|backfill/i.test(`${wt.costNote} ${wt.towingReason} ${wt.customerNote}`)) {
+    if (!/rsa tạo bù/i.test(wt.customerNote || '')) {
+      add(
+        'WT-01',
+        SEVERITY.RED,
+        'RSA tạo bù nhưng ô "Khách hàng ghi chú" thiếu từ khóa "RSA tạo bù".',
+        'Bổ sung đúng cụm từ "RSA tạo bù" vào ô Khách hàng ghi chú và đính kèm ảnh CSKH VF xác nhận.',
+        'Bổ sung từ khóa "RSA tạo bù" vào ô Khách hàng ghi chú và ảnh CSKH VF xác nhận.'
+      );
+    }
+  }
+
+  // WT-02: So sánh km (Google Maps vs DMS)
+  const kmTolerance = Number(config?.wt?.kmTolerancePercent ?? 2);
+  const kmCheck = compareKm(manualGmapsKm, wt.kmDms, kmTolerance);
+  if (manualGmapsKm === null) {
+    add(
+      'WT-02',
+      SEVERITY.YELLOW,
+      `Chưa nhập km Google Maps (DMS đang khai ${wt.kmDms ?? MISSING_DATA_LABEL} km${wt.kmApp !== null ? `, App ${wt.kmApp} km` : ''}).`,
+      'Bấm link Google Maps để đo quãng đường ngắn nhất 1 chiều và nhập vào ô km Google Maps.'
+    );
+  } else if (kmCheck.status === 'OVER_CLAIMED') {
+    add(
+      'WT-02',
+      SEVERITY.RED,
+      `Km khai DMS (${wt.kmDms} km) cao hơn Google Maps (${manualGmapsKm} km) là +${kmCheck.diffPercent.toFixed(1)}% (vượt ±${kmTolerance}%).`,
+      `Sửa km tính phí thành B = ${kmCheck.recommendedB} km (không chấp nhận lý do đường sửa/đi vòng).`,
+      `Km Google Maps ${manualGmapsKm} km, WT khai ${wt.kmDms} km → sửa B = ${kmCheck.recommendedB}, tính lại CPCH.`
+    );
+  } else if (kmCheck.status === 'UNDER_CLAIMED') {
+    add(
+      'WT-02',
+      SEVERITY.YELLOW,
+      `Km DMS (${wt.kmDms} km) thấp hơn Google Maps (${manualGmapsKm} km) ${kmCheck.diffPercent.toFixed(1)}% (chỉ cảnh báo, không chặn).`,
+      'Đối chiếu biên bản giao nhận (cấp 2 vẫn duyệt theo km thực tế).'
+    );
+  } else if (kmCheck.status === 'OK') {
+    add('WT-02', SEVERITY.GREEN, `Km hợp lệ: DMS ${wt.kmDms} km vs Google Maps ${manualGmapsKm} km (lệch ${kmCheck.diffPercent.toFixed(1)}%).`);
+  }
+
+  // WT-03: Vị trí RSA / ĐL gần nhất
+  if (wt.kmApp !== null && manualGmapsKm !== null && Math.abs(wt.kmApp - manualGmapsKm) / Math.max(1, manualGmapsKm) > 0.35) {
+    add(
+      'WT-03',
+      SEVERITY.YELLOW,
+      `Km App (${wt.kmApp} km) lệch lớn so với Google Maps (${manualGmapsKm} km) – nghi sai vị trí/trùng tên xã.`,
+      'Xác minh lại vị trí RSA thực tế (tránh nhầm tỉnh/xã trùng tên như Tân Quới – Vĩnh Long vs Tân Long – Đồng Tháp).'
+    );
+  }
+  if (/đl khác gần hơn|đại lý gần hơn/i.test(`${wt.towingReason} ${wt.costNote}`) && !/\+đl gần nhất/i.test(wt.towingReason || '')) {
+    add(
+      'WT-03',
+      SEVERITY.RED,
+      'Có đại lý gần hơn nhưng ô "Nguyên nhân cứu hộ" thiếu ghi chú "+ĐL gần nhất x km".',
+      'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.',
+      'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.'
+    );
+  }
+
+  // WT-04: Phạm vi miễn phí (GSM / biển vàng)
+  const commercialKeywords = config?.wc?.commercialVehicleIndicators || ['gsm', 'xanh sm', 'biển vàng', 'taxi', 'doanh nghiệp'];
+  const isCommercial = commercialKeywords.some((kw) => String(wt.vehicleUsageText || '').toLowerCase().includes(kw));
+  const isBatteryOrJumpCause = /(hết pin|het_?pin|kích bình|kich_?binh|câu bình|12v)/i.test(`${wt.towingReason} ${wt.costNote}`);
+  if (isCommercial && isBatteryOrJumpCause) {
+    add(
+      'WT-04',
+      SEVERITY.RED,
+      'Xe GSM / biển vàng doanh nghiệp KHÔNG được áp dụng miễn phí kích bình 12V và kéo xe hết pin.',
+      'Kiểm tra đăng ký xe (chỉ trừ xe biển trắng cho khách thuê); không duyệt miễn phí nếu là xe dịch vụ/biển vàng.',
+      'Xe GSM / biển vàng doanh nghiệp không được miễn phí kéo hết pin / kích bình 12V (WT-04).'
+    );
+  }
+
+  // WT-05: ODO khớp WO & không nhỏ hơn lần vào xưởng trước
+  if (wt.odoWt !== null && wt.odoWo !== null && wt.odoWt !== wt.odoWo) {
+    add(
+      'WT-05',
+      SEVERITY.RED,
+      `ODO trên WT (${wt.odoWt} km) không khớp ODO trên WO (${wt.odoWo} km).`,
+      `Sửa lại ODO khớp với ảnh ODO thực tế và WO (${wt.odoWo} km).`,
+      `Sửa ODO trên WT (${wt.odoWt}) khớp WO/ảnh ODO (${wt.odoWo}).`
+    );
+  }
+  const activeOdo = wt.odoWt ?? wt.odoWo;
+  if (activeOdo !== null && wt.previousOdo !== null && activeOdo < wt.previousOdo) {
+    add(
+      'WT-05',
+      SEVERITY.RED,
+      `ODO (${activeOdo} km) nhỏ hơn ODO lần vào xưởng trước (${wt.previousOdo} km).`,
+      'Kiểm tra lại ảnh ODO (đảm bảo không chụp nhầm Trip A/B).',
+      `Kiểm tra lại ảnh ODO (số hiện tại ${activeOdo} nhỏ hơn lần trước ${wt.previousOdo}, lưu ý không chụp Trip A/B).`
+    );
+  }
+
+  // WT-06 & WT-12: Thời gian tiếp cận & phụ phí D, E
+  const kmForArrival = manualGmapsKm ?? wt.kmDms ?? wt.kmApp;
+  const allowedMinutes = kmForArrival !== null ? calcAllowedArrivalMinutes(kmForArrival, config) : null;
+  let actualMinutes = context.arrivalMinutes !== undefined && context.arrivalMinutes !== null ? Number(context.arrivalMinutes) : null;
+  if (actualMinutes === null && wt.rsaCreatedAt && wt.chvArrivedAt) {
+    actualMinutes = Math.round((wt.chvArrivedAt.getTime() - wt.rsaCreatedAt.getTime()) / 60000);
+  }
+
+  let arrivalPassed = true;
+  if (actualMinutes === null || allowedMinutes === null) {
+    add(
+      'WT-06',
+      SEVERITY.YELLOW,
+      `Thời gian tiếp cận (giờ tạo RSA / giờ CHV tới nơi): ${MISSING_DATA_LABEL}.`,
+      'Kiểm tra tay giờ tạo RSA và giờ CHV tới nơi trên ảnh sự vụ RSA App.'
+    );
+  } else if (actualMinutes > allowedMinutes) {
+    const hasDelayProof = Boolean(context.hasCustomerDelayProof);
+    if (!hasDelayProof) {
+      arrivalPassed = false;
+      add(
+        'WT-06',
+        SEVERITY.RED,
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km) và chưa có bằng chứng khách đồng ý lùi giờ.`,
+        'Bỏ toàn bộ phụ phí điều phối (E = 1) và phụ phí cao điểm/đêm/lễ (D = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.',
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép → bỏ toàn bộ phụ phí điều phối (E = 1) và cao điểm/đêm/lễ (D = 1).`
+      );
+    } else {
+      add('WT-06', SEVERITY.GREEN, `Khách hẹn lùi giờ có bằng chứng (${actualMinutes}p vs ${allowedMinutes}p).`);
+    }
+  } else {
+    add('WT-06', SEVERITY.GREEN, `Đạt thời gian tiếp cận (${actualMinutes}/${allowedMinutes} phút).`);
+  }
+
+  // WT-07: Công thức CPCH
+  const timeInfo = context.overrideD
+    ? { D: Number(context.overrideD), label: 'Tùy chỉnh' }
+    : determineTimeMultiplier(wt.rsaCreatedAt || wt.chvArrivedAt, config);
+  const requestedE = context.overrideE !== undefined ? Number(context.overrideE) : Number(config?.wt?.multipliers?.dispatch ?? 1.15);
+
+  const kmForCost = manualGmapsKm ?? wt.kmDms;
+  const cpchResult =
+    kmForCost !== null
+      ? calcCpch(
+          {
+            km: kmForCost,
+            a1: context.a1,
+            pullFee: wt.pullFee,
+            craneFee: wt.craneFee,
+            rollerCount: wt.rollerCount,
+            tollFee: wt.tollFee,
+            D: timeInfo.D,
+            E: requestedE,
+            arrivalPassed,
+          },
+          config
+        )
+      : { cpch: null, missingA1: false };
+
+  if (wt.pullFee > Number(config?.wt?.pricing?.maxPullFeeVnd ?? 1000000)) {
+    add('WT-07', SEVERITY.RED, `Phí kéo xe (${wt.pullFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 1.000.000đ.`, 'Giảm phí kéo xe ≤ 1.000.000đ.', 'Điều chỉnh phí kéo xe ≤ 1.000.000đ.');
+  }
+  if (wt.craneFee > Number(config?.wt?.pricing?.maxCraneFeeVnd ?? 3000000)) {
+    add('WT-07', SEVERITY.RED, `Phí cẩu xe (${wt.craneFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 3.000.000đ.`, 'Giảm phí cẩu xe ≤ 3.000.000đ.', 'Điều chỉnh phí cẩu xe ≤ 3.000.000đ.');
+  }
+
+  if (cpchResult.missingA1) {
+    add(
+      'WT-07',
+      SEVERITY.YELLOW,
+      `Quãng đường B = ${cpchResult.B} km (> 10 km) nhưng chưa cấu hình đơn giá A1 trong rules.json / tab Cấu hình.`,
+      'Nhập đơn giá A1 (đ/km từ km thứ 11) ở tab Cấu hình để app tự tính lại CPCH.'
+    );
+  } else if (cpchResult.cpch !== null && wt.totalAmount !== null) {
+    const costTolerance = Number(config?.wt?.costDiffToleranceVnd ?? 1000);
+    const diff = Math.abs(wt.totalAmount - cpchResult.cpch);
+    if (diff > costTolerance) {
+      add(
+        'WT-07',
+        SEVERITY.RED,
+        `Số tiền XDV đề xuất (${wt.totalAmount.toLocaleString('vi-VN')}đ) lệch ${diff.toLocaleString('vi-VN')}đ so với CPCH tính đúng (${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT).`,
+        `Sửa lại tổng CPCH trước VAT thành ${cpchResult.cpch.toLocaleString('vi-VN')}đ (${cpchResult.noteFormula}).`,
+        `Tính lại CPCH đúng = ${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT (${cpchResult.noteFormula}), hiện đề xuất ${wt.totalAmount.toLocaleString('vi-VN')}đ.`
+      );
+    }
+  }
+
+  // WT-08: Ghi chú CPCH & nhập đúng ô
+  if (!wt.costNote) {
+    add(
+      'WT-08',
+      SEVERITY.RED,
+      'Thiếu ghi chú CPCH theo mẫu chuẩn.',
+      `Điền ghi chú theo mẫu: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`,
+      `Bổ sung ghi chú CPCH theo mẫu chuẩn (${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}).`
+    );
+  }
+  if (/con lăn/i.test(wt.costNote) && wt.rollerCount === 0 && wt.rollerFee === 0) {
+    add(
+      'WT-08',
+      SEVERITY.RED,
+      'Ghi chú có nhắc con lăn nhưng ô chi phí con lăn đang bằng 0 (nghi nhập sai ô như ca WT-26-09-0013).',
+      'Kiểm tra và nhập chi phí con lăn (100.000đ/cái) vào đúng ô Con lăn.',
+      'Nhập chi phí con lăn (100k/cái) vào đúng ô Con lăn.'
+    );
+  }
+
+  // WT-09: Chi phí phát sinh không hợp lệ (câu bình)
+  const disallowedKeywords = config?.wt?.pricing?.disallowedExtraCostKeywords || ['câu bình'];
+  if (wt.batteryJumpFee > 0 || disallowedKeywords.some((kw) => `${wt.costNote} ${wt.towingReason}`.toLowerCase().includes(kw))) {
+    add(
+      'WT-09',
+      SEVERITY.RED,
+      'Có khoản chi phí câu bình (không nằm trong danh mục được phép, dễ bị cấp 2 từ chối như ca WT-26-08-0002).',
+      'Loại bỏ chi phí câu bình khỏi đề xuất WT.',
+      'Loại bỏ chi phí câu bình khỏi đề xuất (không được cấp 2 duyệt).'
+    );
+  }
+
+  // WT-10 & WT-11: 9 mục ảnh/video & Biên bản giao nhận 3 chữ ký
+  const fileCount = (wt.attachments || []).length;
+  const checkedPhotoIds = Array.isArray(context.checkedPhotoIds) ? context.checkedPhotoIds : [];
+  if (fileCount === 0) {
+    add(
+      'WT-10',
+      SEVERITY.RED,
+      'Không đọc được file ảnh/video đính kèm nào trên WT (cần đủ 9 mục bắt buộc).',
+      'Bổ sung đủ 9 mục ảnh/video và biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).',
+      'Bổ sung đầy đủ 9 mục ảnh/video cứu hộ và biên bản giao nhận đủ 3 chữ ký.'
+    );
+  } else if (checkedPhotoIds.length < 9) {
+    add(
+      'WT-10',
+      SEVERITY.YELLOW,
+      `Đọc được ${fileCount} file đính kèm (đã tick ${checkedPhotoIds.length}/9 mục ảnh/video bắt buộc & 3 chữ ký biên bản giao nhận).`,
+      'Mở xem ảnh xác nhận rõ nét, đúng ODO (không phải Trip), biên bản đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).'
+    );
+  }
+
+  const hasRed = findings.some((f) => f.severity === SEVERITY.RED);
+  const hasYellow = findings.some((f) => f.severity === SEVERITY.YELLOW);
+  const verdict = hasRed ? VERDICT.NOT_OK : hasYellow ? VERDICT.NEED_PHOTO : VERDICT.OK;
+
+  return {
+    entityType: 'WT',
+    code: wt.code,
+    workOrderNumber: wt.workOrderNumber,
+    licensePlate: wt.licensePlate,
+    vin: wt.vin,
+    cvdvFullName: wt.cvdvFullName,
+    proposedAmount: wt.totalAmount,
+    expectedAmount: cpchResult.cpch,
+    cpchResult,
+    kmCheck,
+    allowedMinutes,
+    actualMinutes,
+    arrivalPassed,
+    gmapsUrl,
+    manualGmapsKm,
+    deadline: null,
+    verdict,
+    findings,
+    record: wt,
+  };
+}
+
+// === src/report.js ===
+/**
+ * Report, DMS Return Comment, Zalo Messenger (gom theo họ tên đầy đủ CVDV),
+ * TSV / Excel rows, Tổng quan & Bài học cấp 2.
+ */
+
+function formatVndShort(n) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '';
+  return `${Math.round(Number(n)).toLocaleString('vi-VN')}đ`;
+}
+
+function formatDateVi(d) {
+  if (!d) return '';
+  const dt = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(dt.getTime())) return '';
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  const yyyy = dt.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+/**
+ * Tạo câu comment trả về soạn sẵn để dán thẳng vào ô "Trả về" trên DMS.
+ * Viết ngắn, đánh số, mỗi ý 1 việc cụ thể.
+ */
+function buildDmsReturnComment(evalResult) {
+  const redItems = (evalResult.findings || []).filter((f) => f.severity === SEVERITY.RED);
+  if (redItems.length === 0) return '';
+
+  const seen = new Set();
+  const uniqueActions = [];
+  for (const f of redItems) {
+    const text = String(f.commentItem || f.action || f.message || '').trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    uniqueActions.push(text);
+  }
+
+  return uniqueActions.map((txt, idx) => `${idx + 1}. ${txt}`).join(' ');
+}
+
+/**
+ * Gom danh sách đề xuất cần sửa theo HỌ TÊN ĐẦY ĐỦ của CVDV (tuyệt đối không viết tắt).
+ * Trả về mảng các gói tin nhắn Zalo sẵn sàng copy-paste cho từng CVDV.
+ */
+function groupMessagesByCvdv(evalResults, options = {}) {
+  const includeNeedPhoto = Boolean(options.includeNeedPhoto);
+  const grouped = new Map();
+
+  for (const res of evalResults || []) {
+    const isRed = res.verdict === VERDICT.NOT_OK;
+    const isYellow = res.verdict === VERDICT.NEED_PHOTO;
+    if (!isRed && !(includeNeedPhoto && isYellow)) continue;
+
+    // Giữ nguyên họ tên đầy đủ CVDV, không bao giờ viết tắt
+    const cvdvName = String(res.cvdvFullName || MISSING_DATA_LABEL).trim() || MISSING_DATA_LABEL;
+    if (!grouped.has(cvdvName)) {
+      grouped.set(cvdvName, []);
+    }
+    grouped.get(cvdvName).push(res);
+  }
+
+  const output = [];
+  for (const [cvdvFullName, items] of grouped.entries()) {
+    // Tìm hạn gần nhất trong các đề xuất của CVDV này
+    let earliestDeadline = null;
+    for (const it of items) {
+      const dl = it.deadline?.deadlineDate;
+      if (dl && (!earliestDeadline || dl < earliestDeadline)) {
+        earliestDeadline = dl;
+      }
+    }
+    const deadlineText = earliestDeadline ? formatDateVi(earliestDeadline) : 'hôm nay / sớm nhất';
+
+    const lines = [];
+    lines.push(`Anh/chị ${cvdvFullName} ơi, có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+
+    for (const it of items) {
+      const platePart = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? ` (${it.licensePlate})` : '';
+      const woPart = it.workOrderNumber && it.workOrderNumber !== MISSING_DATA_LABEL ? ` | WO: ${it.workOrderNumber}` : '';
+      const redFixes = (it.findings || [])
+        .filter((f) => f.severity === SEVERITY.RED)
+        .map((f) => f.commentItem || f.action || f.message)
+        .filter(Boolean);
+      const yellowFixes =
+        redFixes.length === 0
+          ? (it.findings || [])
+              .filter((f) => f.severity === SEVERITY.YELLOW)
+              .map((f) => f.action || f.message)
+              .filter(Boolean)
+          : [];
+
+      const fixList = (redFixes.length > 0 ? redFixes : yellowFixes).slice(0, 3);
+      const fixText = fixList.map((txt, idx) => `   ${idx + 1}) ${txt}`).join('\n');
+
+      lines.push(`• [${it.entityType}] ${it.code}${platePart}${woPart}:`);
+      if (fixText) lines.push(fixText);
+    }
+
+    output.push({
+      cvdvFullName,
+      count: items.length,
+      redCount: items.filter((i) => i.verdict === VERDICT.NOT_OK).length,
+      yellowCount: items.filter((i) => i.verdict === VERDICT.NEED_PHOTO).length,
+      earliestDeadline,
+      items,
+      zaloMessage: lines.join('\n'),
+    });
+  }
+
+  // Ưu tiên CVDV có nhiều lỗi đỏ nhất lên đầu
+  output.sort((a, b) => b.redCount - a.redCount || b.count - a.count || a.cvdvFullName.localeCompare(b.cvdvFullName, 'vi'));
+  return output;
+}
+
+/**
+ * Chuẩn hóa từng dòng bảng chính theo đúng 14 cột ở mục 6.1.
+ */
+function buildReportRows(evalResults) {
+  return (evalResults || []).map((res, idx) => {
+    const issueFindings = (res.findings || []).filter(
+      (f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW
+    );
+    const errorsText = issueFindings.map((f) => `[${f.ruleId}] ${f.message}`).join(' ; ');
+    const fixText = issueFindings
+      .map((f) => f.action)
+      .filter(Boolean)
+      .join(' ; ');
+    const comment = buildDmsReturnComment(res);
+    const remainingDays =
+      res.deadline && res.deadline.remainingDays !== null && res.deadline.remainingDays !== undefined
+        ? `${res.deadline.remainingDays} ngày`
+        : '';
+
+    return {
+      stt: idx + 1,
+      type: res.entityType,
+      code: res.code,
+      workOrderNumber: res.workOrderNumber,
+      licensePlate: res.licensePlate,
+      vin: res.vin,
+      cvdvFullName: res.cvdvFullName,
+      proposedAmount: res.proposedAmount !== null && res.proposedAmount !== undefined ? res.proposedAmount : '',
+      expectedAmount: res.expectedAmount !== null && res.expectedAmount !== undefined ? res.expectedAmount : '',
+      remainingDays,
+      verdict: res.verdict,
+      errorsText,
+      fixText,
+      returnComment: comment,
+    };
+  });
+}
+
+const TSV_HEADERS = [
+  'STT',
+  'Loại (WC/WT)',
+  'Mã đề xuất',
+  'Mã WO',
+  'Biển số',
+  'VIN',
+  'CVDV (họ tên đầy đủ)',
+  'Số tiền đề xuất',
+  'Số tiền đúng theo app (WT)',
+  'Hạn còn (ngày)',
+  'Kết luận',
+  'Lỗi phát hiện',
+  'Cần chỉnh sửa gì',
+  'Comment trả về soạn sẵn',
+];
+
+function sanitizeTsvCell(val) {
+  return String(val ?? '')
+    .replace(/\t/g, ' ')
+    .replace(/\r?\n/g, ' | ');
+}
+
+/**
+ * Xuất bảng dạng TSV để dán thẳng vào Excel / Zalo.
+ */
+function buildTsvTable(evalResults) {
+  const rows = buildReportRows(evalResults);
+  const lines = [TSV_HEADERS.join('\t')];
+  for (const r of rows) {
+    lines.push(
+      [
+        r.stt,
+        r.type,
+        r.code,
+        r.workOrderNumber,
+        r.licensePlate,
+        r.vin,
+        r.cvdvFullName,
+        r.proposedAmount !== '' ? formatVndShort(r.proposedAmount) : '',
+        r.expectedAmount !== '' ? formatVndShort(r.expectedAmount) : '',
+        r.remainingDays,
+        r.verdict,
+        r.errorsText,
+        r.fixText,
+        r.returnComment,
+      ]
+        .map(sanitizeTsvCell)
+        .join('\t')
+    );
+  }
+  return lines.join('\n');
+}
+
+/**
+ * WC-01: Xuất bảng riêng cho các WC ≥ 5.000.000đ ("Thẩm định – VF duyệt").
+ */
+function buildOver5mTable(wcResults) {
+  return (wcResults || [])
+    .filter((r) => r.entityType === 'WC' && r.authority?.requiresVfApproval === true)
+    .map((r) => ({
+      woAndWc: `${r.workOrderNumber} / ${r.code}`,
+      cvdvFullName: r.cvdvFullName,
+      amount: r.proposedAmount,
+      verdict: r.verdict,
+      issuesToVerify:
+        (r.findings || [])
+          .filter((f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW)
+          .map((f) => `[${f.ruleId}] ${f.action || f.message}`)
+          .join('; ') || 'Đối chiếu ảnh & STP trước khi gửi VF duyệt',
+    }));
+}
+
+/**
+ * Mục 3: Quét lịch sử trả về / từ chối cấp 2 (VF / BHTC / hậu kiểm) hoặc bị khóa,
+ * gom comment theo từ khóa và đánh dấu "Lỗi mới – cần bổ sung rule" nếu chưa khớp nhóm nào.
+ */
+function analyzeTier2Lessons(normalizedRecords, config = {}) {
+  const keywordGroups = config?.tier2Lessons?.keywordGroups || [];
+  const bucketMap = new Map();
+  const unmatchedNewErrors = [];
+
+  const isTier2Reject = (h, recStatus) => {
+    const levelStr = String(h.level ?? '').toLowerCase();
+    const actorStr = String(h.actor ?? '').toLowerCase();
+    const actionStr = String(h.action ?? '').toLowerCase();
+    const commentStr = String(h.comment ?? '').toLowerCase();
+    const statusStr = String(recStatus ?? '').toLowerCase();
+
+    const isRejectAction = /(reject|return|declin|lock|trả về|từ chối|khóa)/i.test(`${actionStr} ${statusStr}`);
+    if (!isRejectAction) return false;
+
+    const isLevel2Actor =
+      /(2|l2|tier_?2|level_?2|vf|vinfast|bhtc|hậu kiểm|hau_?kiem|ho\b|cấp 2|cap_?2)/i.test(
+        `${levelStr} ${actorStr} ${commentStr}`
+      ) || /locked|khóa/i.test(statusStr);
+
+    return isLevel2Actor;
+  };
+
+  for (const rec of normalizedRecords || []) {
+    const history = rec.approvalHistory || [];
+    const matchedEvents = history.filter((h) => isTier2Reject(h, rec.status));
+    if (matchedEvents.length === 0 && /locked|khóa/i.test(String(rec.status || ''))) {
+      matchedEvents.push({ comment: 'Đề xuất bị khóa (chưa đọc được comment gốc)', action: 'LOCKED' });
+    }
+
+    for (const ev of matchedEvents) {
+      const comment = ev.comment || '(Không có comment)';
+      const lower = comment.toLowerCase();
+      let matchedGroup = null;
+      for (const grp of keywordGroups) {
+        if ((grp.keywords || []).some((kw) => lower.includes(String(kw).toLowerCase()))) {
+          matchedGroup = grp;
+          break;
+        }
+      }
+
+      if (!matchedGroup) {
+        const key = '⚠️ Lỗi mới – cần bổ sung rule';
+        unmatchedNewErrors.push({
+          code: rec.code,
+          type: rec.entityType,
+          cvdvFullName: rec.cvdvFullName,
+          comment,
+        });
+        if (!bucketMap.has(key)) {
+          bucketMap.set(key, {
+            group: key,
+            ruleId: 'CHƯA CÓ RULE – cần bổ sung vào rules.json',
+            count: 0,
+            examples: [],
+            cvdvs: new Set(),
+            rawComments: [],
+            isNewRuleNeeded: true,
+          });
+        }
+        const entry = bucketMap.get(key);
+        entry.count += 1;
+        if (entry.examples.length < 5 && !entry.examples.includes(rec.code)) entry.examples.push(rec.code);
+        if (rec.cvdvFullName) entry.cvdvs.add(rec.cvdvFullName);
+        if (entry.rawComments.length < 5) entry.rawComments.push(comment);
+      } else {
+        const key = matchedGroup.group;
+        if (!bucketMap.has(key)) {
+          bucketMap.set(key, {
+            group: key,
+            ruleId: matchedGroup.ruleId,
+            count: 0,
+            examples: [],
+            cvdvs: new Set(),
+            rawComments: [],
+            isNewRuleNeeded: false,
+          });
+        }
+        const entry = bucketMap.get(key);
+        entry.count += 1;
+        if (entry.examples.length < 5 && !entry.examples.includes(rec.code)) entry.examples.push(rec.code);
+        if (rec.cvdvFullName) entry.cvdvs.add(rec.cvdvFullName);
+        if (entry.rawComments.length < 5) entry.rawComments.push(comment);
+      }
+    }
+  }
+
+  const rows = Array.from(bucketMap.values())
+    .map((r) => ({ ...r, cvdvs: Array.from(r.cvdvs) }))
+    .sort((a, b) => Number(b.isNewRuleNeeded) - Number(a.isNewRuleNeeded) || b.count - a.count);
+
+  return {
+    rows,
+    unmatchedNewErrors,
+    totalRejectEvents: rows.reduce((s, r) => s + r.count, 0),
+  };
+}
+
+/**
+ * Mục 6.4: Tổng hợp thống kê cho Tab Tổng quan.
+ */
+function buildOverviewStats(wcResults = [], wtResults = []) {
+  const all = [...wcResults, ...wtResults];
+  const countByVerdict = (list) => ({
+    total: list.length,
+    ok: list.filter((r) => r.verdict === VERDICT.OK).length,
+    notOk: list.filter((r) => r.verdict === VERDICT.NOT_OK).length,
+    needPhoto: list.filter((r) => r.verdict === VERDICT.NEED_PHOTO).length,
+  });
+
+  const urgentDeadlines = all.filter((r) => r.deadline && (r.deadline.isExpired || r.deadline.isUrgent));
+
+  const ruleFreq = new Map();
+  const cvdvErrorFreq = new Map();
+
+  for (const r of all) {
+    const reds = (r.findings || []).filter((f) => f.severity === SEVERITY.RED);
+    if (reds.length > 0) {
+      const name = r.cvdvFullName || MISSING_DATA_LABEL;
+      cvdvErrorFreq.set(name, (cvdvErrorFreq.get(name) || 0) + 1);
+    }
+    for (const f of reds) {
+      ruleFreq.set(f.ruleId, (ruleFreq.get(f.ruleId) || 0) + 1);
+    }
+  }
+
+  const topRules = Array.from(ruleFreq.entries())
+    .map(([ruleId, count]) => ({ ruleId, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  const topCvdvs = Array.from(cvdvErrorFreq.entries())
+    .map(([cvdvFullName, count]) => ({ cvdvFullName, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  return {
+    wc: countByVerdict(wcResults),
+    wt: countByVerdict(wtResults),
+    urgentCount: urgentDeadlines.length,
+    urgentItems: urgentDeadlines,
+    topRules,
+    topCvdvs,
+  };
+}
+
+// === src/scanner.js ===
+/**
+ * Bộ quét tự động dữ liệu DMS (CHỈ ĐỌC – GET ONLY).
+ *
+ * Chức năng:
+ * 1. Quét toàn bộ danh sách WC (warranty/claims) và WT (warranty/towings) có phân trang đầy đủ.
+ * 2. Lọc các đề xuất đang CHỜ DUYỆT CẤP 1 (hoặc chế độ thử nghiệm 5 WC + 5 WT gần nhất theo mục 7).
+ * 3. Làm giàu thông tin chi tiết: detail WC/WT, WO liên kết, Asset theo VIN, BCKT, và kiểm tra WCS (WC-15)
+ *    với giới hạn tối đa 5 request song song + cache theo phiên để tránh gọi lặp.
+ * 4. Chạy Rule Engine (WC-01..15, WT-01..12) và trả ra kết quả chuẩn để render UI / sinh tin nhắn Zalo.
+ */
+
+
+
+
+
+
+function getRecordId(raw) {
+  return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
+}
+
+/**
+ * Quét & đánh giá tự động toàn bộ WC + WT đang chờ duyệt cấp 1 trên DMS.
+ */
+async function scanLevel1Queue(options = {}) {
+  const config = options.config || {};
+  const client = options.client || createDmsClient({
+    baseUrl: config?.api?.baseUrl,
+    pageLimit: config?.api?.pageLimit || 50,
+    maxConcurrency: config?.api?.maxConcurrency || 5,
+    fetchFn: options.fetchFn,
+  });
+
+  const mode = options.mode || 'pending_l1'; // 'pending_l1' | 'recent_5'
+  const userInputs = options.userInputs || {}; // { gmapsKmByCode: {}, checkedPhotosByCode: {}, a1: number|null }
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const errors = [];
+  const woCache = new Map();
+  const assetCache = new Map();
+  const techReportCache = new Map();
+
+  // 1. Lấy toàn bộ danh sách WC & WT (phân trang đến hết)
+  onProgress('Đang tải danh sách Đề xuất bảo hành (WC)...');
+  let rawWcList = [];
+  try {
+    const wcPages = await client.getAllWarrantyClaims({}, {
+      maxPages: mode === 'recent_5' ? 2 : Infinity,
+      onProgress: ({ page, totalCollected }) => onProgress(`WC: đã đọc trang ${page} (${totalCollected} bản ghi)...`),
+    });
+    rawWcList = wcPages.items || [];
+  } catch (err) {
+    errors.push({ scope: 'WC_LIST', message: err.message, status: err.status || null });
+  }
+
+  onProgress('Đang tải danh sách Đề xuất cứu hộ (WT)...');
+  let rawWtList = [];
+  try {
+    const wtPages = await client.getAllTowings({}, {
+      maxPages: mode === 'recent_5' ? 2 : Infinity,
+      onProgress: ({ page, totalCollected }) => onProgress(`WT: đã đọc trang ${page} (${totalCollected} bản ghi)...`),
+    });
+    rawWtList = wtPages.items || [];
+  } catch (err) {
+    errors.push({ scope: 'WT_LIST', message: err.message, status: err.status || null });
+  }
+
+  // 2. Lấy bảng kê WCS gần đây để kiểm tra WC-15
+  const wcToWcsMap = new Map();
+  try {
+    onProgress('Đang kiểm tra bảng kê WCS (WC-15)...');
+    const wcsPage = await client.getClaimSubmissionsPage({ page: 1, limit: 30 });
+    const wcsList = extractList(wcsPage).items || [];
+    const activeWcs = wcsList.slice(0, 10);
+    await client.mapWithConcurrency(activeWcs, async (wcs) => {
+      const wcsId = getRecordId(wcs);
+      const wcsNumber = pickFirst(wcs, ['submissionNumber', 'code', 'number', 'wcsNumber']) || String(wcsId || '');
+      if (!wcsId) return;
+      try {
+        const rawDetail = await client.getClaimSubmissionDetail(wcsId);
+        const detail = unwrapDetail(rawDetail).record || {};
+        const claims = pickFirst(detail, ['warrantyClaims', 'claims', 'claimItems', 'items', 'claimIds']) || [];
+        if (Array.isArray(claims)) {
+          for (const c of claims) {
+            const cId = typeof c === 'object' ? getRecordId(c) : c;
+            const cCode = typeof c === 'object' ? pickFirst(c, ['claimNumber', 'code', 'number']) : null;
+            if (cId) wcToWcsMap.set(String(cId), wcsNumber);
+            if (cCode) wcToWcsMap.set(String(cCode), wcsNumber);
+          }
+        }
+      } catch (_) {
+        // Bỏ qua nếu không đọc được detail của 1 WCS
+      }
+    });
+  } catch (err) {
+    errors.push({ scope: 'WCS_LIST', message: err.message, status: err.status || null });
+  }
+
+  // 3. Lọc mục tiêu cần check (Chờ duyệt cấp 1 hoặc 5 mẫu gần nhất)
+  const targetWcs = mode === 'recent_5' ? rawWcList.slice(0, 5) : rawWcList.filter(isPendingLevel1);
+  const targetWts = mode === 'recent_5' ? rawWtList.slice(0, 5) : rawWtList.filter(isPendingLevel1);
+
+  // Chuẩn hóa sơ bộ danh sách lịch sử WC để check trùng lặp 90 ngày (WC-12)
+  const historicalWcs = rawWcList.map((r) => normalizeWcRecord(r));
+
+  async function fetchWoSafe(woId, woNumber) {
+    const cacheKey = woId ? `id:${woId}` : woNumber ? `no:${woNumber}` : null;
+    if (!cacheKey) return null;
+    if (woCache.has(cacheKey)) return woCache.get(cacheKey);
+    try {
+      let wo = null;
+      if (woId) {
+        wo = unwrapDetail(await client.getWorkOrderDetail(woId)).record;
+      } else if (woNumber) {
+        const list = extractList(await client.getWorkOrders({ search: woNumber, limit: 5 })).items;
+        wo = list.find((x) => x.workOrderNumber === woNumber) || list[0] || null;
+      }
+      woCache.set(cacheKey, wo);
+      return wo;
+    } catch (_) {
+      woCache.set(cacheKey, null);
+      return null;
+    }
+  }
+
+  async function fetchAssetSafe(vin) {
+    if (!vin || vin.length < 10) return null;
+    const key = String(vin).toUpperCase();
+    if (assetCache.has(key)) return assetCache.get(key);
+    try {
+      const res = await client.getAssetsByVin(key);
+      const list = extractList(res).items;
+      const asset = list.find((a) => String(a.vin || '').toUpperCase() === key) || list[0] || null;
+      assetCache.set(key, asset);
+      return asset;
+    } catch (_) {
+      assetCache.set(key, null);
+      return null;
+    }
+  }
+
+  async function fetchTechReportSafe(reportId) {
+    if (!reportId) return null;
+    const key = String(reportId);
+    if (techReportCache.has(key)) return techReportCache.get(key);
+    try {
+      const tr = unwrapDetail(await client.getTechnicianReportDetail(key)).record;
+      techReportCache.set(key, tr);
+      return tr;
+    } catch (_) {
+      techReportCache.set(key, null);
+      return null;
+    }
+  }
+
+  // 4. Tải chi tiết & chấm điểm WC
+  onProgress(`Đang kiểm tra ${targetWcs.length} đề xuất WC...`);
+  const wcResults = await client.mapWithConcurrency(targetWcs, async (item, idx) => {
+    const id = getRecordId(item);
+    let rawDetail = item;
+    if (id) {
+      try {
+        rawDetail = unwrapDetail(await client.getWarrantyClaimDetail(id)).record || item;
+      } catch (err) {
+        errors.push({ scope: `WC_DETAIL:${id}`, message: err.message, status: err.status || null });
+      }
+    }
+
+    const woId = pickFirst(rawDetail, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
+    const woNumber = pickFirst(rawDetail, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']);
+    const techReportId = pickFirst(rawDetail, ['detailTechnicianReportId', 'technicianReportId', 'techReportId', 'bcktId']);
+    const rawVin = pickFirst(rawDetail, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']);
+
+    const [wo, techReport] = await Promise.all([
+      fetchWoSafe(woId, woNumber),
+      fetchTechReportSafe(techReportId),
+    ]);
+    const vin = rawVin || pickFirst(wo, ['vin']);
+    const asset = await fetchAssetSafe(vin);
+
+    const code = pickFirst(rawDetail, ['claimNumber', 'code', 'number']);
+    const wcsCode = (id && wcToWcsMap.get(String(id))) || (code && wcToWcsMap.get(String(code))) || null;
+
+    const normalized = normalizeWcRecord(rawDetail, { workOrder: wo, asset, technicianReport: techReport, wcsCode });
+    onProgress(`WC (${idx + 1}/${targetWcs.length}): đã chấm ${normalized.code}`);
+    return evaluateWcClaim(normalized, { historicalWcs, now: options.now || new Date() }, config);
+  });
+
+  // 5. Tải chi tiết & chấm điểm WT
+  onProgress(`Đang kiểm tra ${targetWts.length} đề xuất WT...`);
+  const wtResults = await client.mapWithConcurrency(targetWts, async (item, idx) => {
+    const id = getRecordId(item);
+    let rawDetail = item;
+    if (id) {
+      try {
+        rawDetail = unwrapDetail(await client.getTowingDetail(id)).record || item;
+      } catch (err) {
+        errors.push({ scope: `WT_DETAIL:${id}`, message: err.message, status: err.status || null });
+      }
+    }
+
+    const woId = pickFirst(rawDetail, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
+    const woNumber = pickFirst(rawDetail, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']);
+    const rawVin = pickFirst(rawDetail, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']);
+
+    const wo = await fetchWoSafe(woId, woNumber);
+    const vin = rawVin || pickFirst(wo, ['vin']);
+    const asset = await fetchAssetSafe(vin);
+
+    const normalized = normalizeWtRecord(rawDetail, { workOrder: wo, asset });
+    const gmapsKm = userInputs.gmapsKmByCode ? userInputs.gmapsKmByCode[normalized.code] : null;
+    const checkedPhotoIds = userInputs.checkedPhotosByCode ? userInputs.checkedPhotosByCode[normalized.code] : [];
+
+    onProgress(`WT (${idx + 1}/${targetWts.length}): đã chấm ${normalized.code}`);
+    return evaluateWtClaim(
+      normalized,
+      {
+        gmapsKm,
+        checkedPhotoIds,
+        a1: userInputs.a1,
+      },
+      config
+    );
+  });
+
+  onProgress(`Hoàn tất! Tìm thấy ${wcResults.length} WC và ${wtResults.length} WT.`);
+
+  return {
+    scannedAt: new Date().toISOString(),
+    mode,
+    totalRawWc: rawWcList.length,
+    totalRawWt: rawWtList.length,
+    wcResults,
+    wtResults,
+    errors,
+  };
+}
+
+/**
+ * Mục 3: Quét lịch sử 6 tháng gần nhất để tổng hợp Tab "Bài học cấp 2".
+ */
+async function scanTier2History(options = {}) {
+  const config = options.config || {};
+  const months = Number(options.months || config?.tier2Lessons?.defaultScanMonths || 6);
+  const client = options.client || createDmsClient({
+    baseUrl: config?.api?.baseUrl,
+    pageLimit: config?.api?.pageLimit || 50,
+    maxConcurrency: config?.api?.maxConcurrency || 5,
+    fetchFn: options.fetchFn,
+  });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const cutoff = new Date();
+  cutoff.setMonth(cutoff.getMonth() - months);
+
+  onProgress(`Đang quét lịch sử WC & WT trong ${months} tháng gần nhất...`);
+  const [wcPages, wtPages] = await Promise.all([
+    client.getAllWarrantyClaims({}, { maxPages: 30 }),
+    client.getAllTowings({}, { maxPages: 30 }),
+  ]);
+
+  const filterCandidate = (raw) => {
+    const dtStr = pickFirst(raw, ['updatedAt', 'submittedAt', 'createdAt', 'claimDate']);
+    if (dtStr) {
+      const dt = new Date(dtStr);
+      if (!Number.isNaN(dt.getTime()) && dt < cutoff) return false;
+    }
+    const status = String(pickFirst(raw, ['status', 'claimStatus', 'towingStatus', 'approvalStatus']) || '');
+    return /(reject|return|declin|lock|trả về|từ chối|khóa)/i.test(status);
+  };
+
+  const wcCandidates = (wcPages.items || []).filter(filterCandidate);
+  const wtCandidates = (wtPages.items || []).filter(filterCandidate);
+
+  onProgress(`Tìm thấy ${wcCandidates.length} WC & ${wtCandidates.length} WT bị trả về/khóa. Đang tải approvalHistory...`);
+
+  const wcDetails = await client.mapWithConcurrency(wcCandidates, async (item) => {
+    const id = getRecordId(item);
+    try {
+      const raw = id ? unwrapDetail(await client.getWarrantyClaimDetail(id)).record || item : item;
+      return normalizeWcRecord(raw);
+    } catch (_) {
+      return normalizeWcRecord(item);
+    }
+  });
+
+  const wtDetails = await client.mapWithConcurrency(wtCandidates, async (item) => {
+    const id = getRecordId(item);
+    try {
+      const raw = id ? unwrapDetail(await client.getTowingDetail(id)).record || item : item;
+      return normalizeWtRecord(raw);
+    } catch (_) {
+      return normalizeWtRecord(item);
+    }
+  });
+
+  return analyzeTier2Lessons([...wcDetails, ...wtDetails], config);
+}
+
+// === src/ui-panel.js ===
+/**
+ * Giao diện Panel nổi Tampermonkey chạy trực tiếp trên https://dealer-portal.vinfast.com/*
+ *
+ * Tính năng:
+ * - Tự động quét lệnh chờ duyệt cấp 1 ngay khi mở DMS & tự động kiểm tra định kỳ (mặc định 5 phút).
+ * - Nút nổi "🔍 Check cấp 1" hiển thị badge số lượng cần sửa / sắp quá hạn.
+ * - Tab mặc định "💬 Nhắn CVDV (Zalo)": gom theo HỌ TÊN ĐẦY ĐỦ từng CVDV, bấm 1 nút Copy là dán Zalo gửi ngay.
+ * - Tab WC, Tab WT (có link Google Maps + ô nhập km Google Maps tự tính lại + checklist 9 mục ảnh),
+ *   Copy TSV, Xuất Excel (SheetJS cdnjs chỉ tải khi bấm), Tab Tổng quan & Bài học cấp 2, Tab Cấu hình & Bước 0.
+ */
+
+
+
+
+
+const STORAGE_STATE_KEY = 's42001_l1_assistant_state_v1';
+const SHEETJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+
+function safeLoadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_STATE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function safeSaveState(next) {
+  try {
+    localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(next));
+  } catch (_) {
+    // Bỏ qua nếu trình duyệt chặn localStorage
+  }
+}
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtVnd(n) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '--';
+  return `${Math.round(Number(n)).toLocaleString('vi-VN')}đ`;
+}
+
+async function copyClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    return true;
+  }
+}
+
+function loadSheetJsOnDemand() {
+  return new Promise((resolve, reject) => {
+    if (window.XLSX) return resolve(window.XLSX);
+    const script = document.createElement('script');
+    script.src = SHEETJS_CDN;
+    script.onload = () => (window.XLSX ? resolve(window.XLSX) : reject(new Error('Không khởi tạo được SheetJS')));
+    script.onerror = () => reject(new Error('Không tải được SheetJS từ cdnjs'));
+    document.head.appendChild(script);
+  });
+}
+function mountLevel1Assistant(CONFIG) {
+  if (document.getElementById('s42001-l1-fab')) return;
+
+  const saved = safeLoadState();
+  const state = {
+    activeTab: 'zalo',
+    isScanning: false,
+    includeNeedPhotoInZalo: Boolean(saved.includeNeedPhotoInZalo),
+    autoPollEnabled: saved.autoPollEnabled !== undefined ? Boolean(saved.autoPollEnabled) : true,
+    autoPollMinutes: Number(saved.autoPollMinutes || 5),
+    a1: saved.a1 !== undefined && saved.a1 !== null && saved.a1 !== '' ? Number(saved.a1) : CONFIG?.wt?.pricing?.extraKmUnitPriceVnd ?? null,
+    holidays: Array.isArray(saved.holidays) ? saved.holidays : CONFIG?.wt?.holidays || [],
+    gmapsKmByCode: saved.gmapsKmByCode || {},
+    checkedPhotosByCode: saved.checkedPhotosByCode || {},
+    lastScan: null,
+    tier2Live: null,
+    lastDumpJson: '',
+    pollTimerId: null,
+  };
+
+  function getEffectiveConfig() {
+    const cloned = JSON.parse(JSON.stringify(CONFIG));
+    if (cloned.wt && cloned.wt.pricing && state.a1 !== null) {
+      cloned.wt.pricing.extraKmUnitPriceVnd = Number(state.a1);
+    }
+    if (cloned.wt && Array.isArray(state.holidays) && state.holidays.length > 0) {
+      cloned.wt.holidays = state.holidays;
+    }
+    return cloned;
+  }
+
+  function persistState() {
+    safeSaveState({
+      includeNeedPhotoInZalo: state.includeNeedPhotoInZalo,
+      autoPollEnabled: state.autoPollEnabled,
+      autoPollMinutes: state.autoPollMinutes,
+      a1: state.a1,
+      holidays: state.holidays,
+      gmapsKmByCode: state.gmapsKmByCode,
+      checkedPhotosByCode: state.checkedPhotosByCode,
+    });
+  }
+
+  // Inject scoped CSS
+  const style = document.createElement('style');
+  style.textContent = `
+    #s42001-l1-fab {
+      position: fixed; right: 20px; bottom: 20px; z-index: 999998;
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 11px 16px; border-radius: 999px; border: none;
+      background: #1464f4; color: #fff; font-family: system-ui, -apple-system, sans-serif;
+      font-size: 13.5px; font-weight: 700; cursor: pointer;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+      transition: transform 0.12s ease, background 0.15s ease;
+    }
+    #s42001-l1-fab:hover { background: #0e4fd1; transform: translateY(-1px); }
+    #s42001-l1-fab .s42-badge {
+      padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: rgba(255,255,255,0.2); color: #fff;
+    }
+    #s42001-l1-fab .s42-badge.red { background: #dc2626; }
+    #s42001-l1-fab .s42-badge.green { background: #059669; }
+    #s42001-l1-overlay {
+      display: none; position: fixed; inset: 0; z-index: 999999;
+      background: rgba(15, 23, 42, 0.48); align-items: center; justify-content: center;
+      padding: 16px; font-family: system-ui, -apple-system, sans-serif;
+    }
+    #s42001-l1-modal {
+      width: min(1240px, 98vw); height: min(88vh, 860px);
+      background: #f4f6fa; color: #0f1f33; border-radius: 14px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.35);
+      display: flex; flex-direction: column; overflow: hidden;
+      border: 1px solid #cbd5e1;
+    }
+    .s42-head {
+      background: #0d1f36; color: #fff; padding: 12px 18px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .s42-head-title { font-size: 15px; font-weight: 700; }
+    .s42-head-sub { font-size: 12px; color: #a9bfd8; }
+    .s42-toolbar {
+      background: #fff; border-bottom: 1px solid #dce4ef; padding: 8px 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .s42-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .s42-tab {
+      background: transparent; border: 1px solid transparent; padding: 7px 12px;
+      border-radius: 8px; font-size: 13px; font-weight: 600; color: #475569; cursor: pointer;
+    }
+    .s42-tab.active { background: #eaf2ff; color: #1464f4; border-color: #c5dcff; }
+    .s42-body { flex: 1; overflow: auto; padding: 14px 16px; }
+    .s42-btn {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 6px 11px; border-radius: 7px; border: 1px solid #cbd5e1;
+      background: #fff; color: #0f1f33; font-size: 12.5px; font-weight: 600; cursor: pointer;
+      text-decoration: none;
+    }
+    .s42-btn:hover { background: #f1f5f9; }
+    .s42-btn.primary { background: #1464f4; border-color: #1464f4; color: #fff; }
+    .s42-btn.primary:hover { background: #0e4fd1; }
+    .s42-btn.ok { background: #0d8a55; border-color: #0d8a55; color: #fff; }
+    .s42-card {
+      background: #fff; border: 1px solid #dce4ef; border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 12px;
+    }
+    .s42-table-wrap { overflow: auto; border: 1px solid #dce4ef; border-radius: 10px; background: #fff; }
+    .s42-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .s42-table th, .s42-table td { padding: 8px 10px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+    .s42-table th { background: #f8fafc; font-weight: 700; color: #475569; white-space: nowrap; position: sticky; top: 0; }
+    .s42-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+    .s42-pill.red { background: #fdecec; color: #c62828; }
+    .s42-pill.yellow { background: #fef5e7; color: #b46908; }
+    .s42-pill.green { background: #e7f7ef; color: #0d8a55; }
+    .s42-pill.blue { background: #eaf2ff; color: #1464f4; }
+    .s42-zalo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px; }
+    .s42-zalo-box {
+      width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px; line-height: 1.5; padding: 10px; border-radius: 8px;
+      border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; resize: vertical;
+    }
+    .s42-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .s42-kpi { background: #fff; border: 1px solid #dce4ef; border-radius: 10px; padding: 10px 12px; }
+    .s42-kpi-label { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; }
+    .s42-kpi-val { font-size: 20px; font-weight: 700; margin-top: 3px; }
+    .s42-status-bar {
+      background: #fff; border-top: 1px solid #dce4ef; padding: 7px 16px;
+      font-size: 12px; color: #475569; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .s42-toast {
+      position: fixed; right: 24px; bottom: 76px; z-index: 1000000;
+      background: #0f172a; color: #fff; padding: 9px 14px; border-radius: 8px;
+      font-size: 12.5px; font-weight: 600; display: none; box-shadow: 0 8px 20px rgba(0,0,0,0.3);
+    }
+    .s42-km-input {
+      width: 78px; padding: 4px 6px; border: 1px solid #94a3b8; border-radius: 6px;
+      font-size: 12.5px; font-weight: 600;
+    }
+  `;
+  document.head.appendChild(style);
+
+  // Create Floating Button
+  const fab = document.createElement('button');
+  fab.id = 's42001-l1-fab';
+  fab.type = 'button';
+  fab.innerHTML = '<span>🔍 Check cấp 1</span><span class="s42-badge" id="s42-fab-badge">Đang kiểm tra...</span>';
+  document.body.appendChild(fab);
+
+  const toastEl = document.createElement('div');
+  toastEl.className = 's42-toast';
+  document.body.appendChild(toastEl);
+
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => {
+      toastEl.style.display = 'none';
+    }, 2400);
+  }
+
+  // Create Overlay Modal
+  const overlay = document.createElement('div');
+  overlay.id = 's42001-l1-overlay';
+  overlay.innerHTML = `
+    <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
+      <div class="s42-head">
+        <div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – XDV VinFast S42001</div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra lệnh chờ cấp 1 • Copy 1 nút gửi Zalo nhắc CVDV</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
+          <button class="s42-btn" id="s42-btn-scan-recent" type="button" title="Chạy thử trên 5 WC &amp; 5 WT gần nhất để đối chiếu tay">🧪 Thử 5 WC + 5 WT</button>
+          <button class="s42-btn" id="s42-btn-close" type="button">✕ Đóng</button>
+        </div>
+      </div>
+
+      <div class="s42-toolbar">
+        <div class="s42-tabs">
+          <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn CVDV (Zalo)</button>
+          <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
+          <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
+          <button class="s42-tab" data-tab="overview" type="button">📊 Tổng quan &amp; Bài học cấp 2</button>
+          <button class="s42-tab" data-tab="config" type="button">⚙️ Cấu hình &amp; Bước 0</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="s42-btn" id="s42-btn-copy-tsv" type="button">📋 Copy bảng (TSV)</button>
+          <button class="s42-btn" id="s42-btn-export-xlsx" type="button">📥 Xuất Excel</button>
+        </div>
+      </div>
+
+      <div class="s42-body" id="s42-body"></div>
+
+      <div class="s42-status-bar">
+        <span id="s42-status-text">Sẵn sàng quét dữ liệu DMS...</span>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="s42-autopoll-chk" ${state.autoPollEnabled ? 'checked' : ''} />
+          <span>Tự động quét mỗi ${state.autoPollMinutes} phút</span>
+        </label>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  const bodyEl = overlay.querySelector('#s42-body');
+  const statusEl = overlay.querySelector('#s42-status-text');
+  const fabBadge = fab.querySelector('#s42-fab-badge');
+
+  function updateFabBadge() {
+    if (state.isScanning) {
+      fabBadge.className = 's42-badge';
+      fabBadge.textContent = 'Đang quét...';
+      return;
+    }
+    if (!state.lastScan) {
+      fabBadge.className = 's42-badge';
+      fabBadge.textContent = 'Chưa quét';
+      return;
+    }
+    const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+    const redCount = all.filter((r) => r.verdict === VERDICT.NOT_OK).length;
+    if (all.length === 0) {
+      fabBadge.className = 's42-badge green';
+      fabBadge.textContent = '0 chờ cấp 1';
+    } else if (redCount > 0) {
+      fabBadge.className = 's42-badge red';
+      fabBadge.textContent = `${redCount} cần sửa / ${all.length} chờ`;
+    } else {
+      fabBadge.className = 's42-badge green';
+      fabBadge.textContent = `${all.length} chờ (0 lỗi đỏ)`;
+    }
+  }
+
+  function recalculateWtByCode(code) {
+    if (!state.lastScan) return;
+    const idx = state.lastScan.wtResults.findIndex((r) => r.code === code);
+    if (idx === -1) return;
+    const oldRes = state.lastScan.wtResults[idx];
+    const updated = evaluateWtClaim(
+      oldRes.record,
+      {
+        gmapsKm: state.gmapsKmByCode[code],
+        checkedPhotoIds: state.checkedPhotosByCode[code] || [],
+        a1: state.a1,
+      },
+      getEffectiveConfig()
+    );
+    state.lastScan.wtResults[idx] = updated;
+    updateFabBadge();
+  }
+
+  function renderVerdictPill(verdict) {
+    if (verdict === VERDICT.NOT_OK) return `<span class="s42-pill red">🔴 ${esc(verdict)}</span>`;
+    if (verdict === VERDICT.NEED_PHOTO) return `<span class="s42-pill yellow">🟡 ${esc(verdict)}</span>`;
+    return `<span class="s42-pill green">🟢 ${esc(verdict)}</span>`;
+  }
+
+  function renderZaloTab() {
+    if (!state.lastScan) {
+      return `<div class="s42-card">Đang chờ quét dữ liệu DMS... Bấm <strong>🔄 Quét chờ cấp 1</strong> ở góc trên để kiểm tra ngay.</div>`;
+    }
+
+    const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+    const groups = groupMessagesByCvdv(all, { includeNeedPhoto: state.includeNeedPhotoInZalo });
+
+    const headerBar = `
+      <div class="s42-card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div>
+          <strong>Bản nhắn Zalo gom theo từng CVDV (Họ tên đầy đủ – không viết tắt)</strong>
+          <div style="font-size:12px;color:#64748b;margin-top:2px;">
+            Đang có <strong>${all.length}</strong> đề xuất (${state.lastScan.wcResults.length} WC, ${state.lastScan.wtResults.length} WT) • <strong>${groups.length}</strong> CVDV cần gửi nhắc sửa.
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="s42-zalo-include-yellow" ${state.includeNeedPhotoInZalo ? 'checked' : ''} />
+            <span>Gồm cả đề xuất "CẦN XEM ẢNH"</span>
+          </label>
+          <button class="s42-btn primary" id="s42-copy-all-zalo" type="button">📋 Copy tất cả tin nhắn</button>
+        </div>
+      </div>
+    `;
+
+    if (groups.length === 0) {
+      return (
+        headerBar +
+        `<div class="s42-card" style="color:#0d8a55;font-weight:600;">
+          Không có đề xuất nào bị lỗi đỏ (CHƯA ĐỦ) cần nhắc CVDV! ${
+            all.length === 0
+              ? 'Nếu hiện chưa có lệnh chờ cấp 1, anh có thể bấm "🧪 Thử 5 WC + 5 WT" ở góc trên để test ngay.'
+              : 'Anh có thể bật "Gồm cả đề xuất CẦN XEM ẢNH" hoặc xem chi tiết ở tab WC / WT.'
+          }
+        </div>`
+      );
+    }
+
+    const cards = groups
+      .map(
+        (g, idx) => `
+        <div class="s42-card" style="margin-bottom:0;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <div>
+              <strong style="font-size:14px;">${esc(g.cvdvFullName)}</strong>
+              <div style="margin-top:3px;display:flex;gap:6px;flex-wrap:wrap;">
+                ${g.redCount > 0 ? `<span class="s42-pill red">${g.redCount} CHƯA ĐỦ</span>` : ''}
+                ${g.yellowCount > 0 ? `<span class="s42-pill yellow">${g.yellowCount} CẦN XEM ẢNH</span>` : ''}
+              </div>
+            </div>
+            <button class="s42-btn primary s42-copy-cvdv-btn" data-idx="${idx}" type="button">📋 Copy tin nhắn</button>
+          </div>
+          <textarea class="s42-zalo-box" id="s42-zalo-ta-${idx}" rows="${Math.min(12, Math.max(4, g.zaloMessage.split('\n').length + 1))}">${esc(g.zaloMessage)}</textarea>
+        </div>`
+      )
+      .join('');
+
+    return headerBar + `<div class="s42-zalo-grid">${cards}</div>`;
+  }
+
+  function renderWcTab() {
+    if (!state.lastScan) return `<div class="s42-card">Chưa có dữ liệu WC.</div>`;
+    const list = state.lastScan.wcResults;
+    if (list.length === 0) {
+      return `<div class="s42-card">Không có đề xuất WC nào đang chờ duyệt cấp 1.</div>`;
+    }
+
+    const over5m = buildOver5mTable(list);
+    const over5mHtml =
+      over5m.length > 0
+        ? `
+        <div class="s42-card">
+          <strong style="color:#b46908;">⚠️ Bảng riêng WC ≥ 5.000.000đ (Thẩm định – VF duyệt) – ${over5m.length} đề xuất</strong>
+          <div class="s42-table-wrap" style="margin-top:8px;">
+            <table class="s42-table">
+              <thead><tr><th>Số LSC / WC</th><th>CVDV (họ tên đầy đủ)</th><th>Số tiền</th><th>Kết luận</th><th>Vấn đề cần đối chiếu</th></tr></thead>
+              <tbody>
+                ${over5m
+                  .map(
+                    (r) =>
+                      `<tr><td><code>${esc(r.woAndWc)}</code></td><td><strong>${esc(r.cvdvFullName)}</strong></td><td>${fmtVnd(r.amount)}</td><td>${renderVerdictPill(r.verdict)}</td><td>${esc(r.issuesToVerify)}</td></tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+        : '';
+
+    const rowsHtml = list
+      .map((r, idx) => {
+        const comment = buildDmsReturnComment(r);
+        const rem = r.deadline?.remainingDays;
+        const remHtml =
+          rem === null || rem === undefined
+            ? '<span style="color:#64748b;">--</span>'
+            : rem <= 1
+            ? `<span class="s42-pill red">${rem} ngày</span>`
+            : `<span class="s42-pill green">${rem} ngày</span>`;
+        const issueHtml = (r.findings || [])
+          .filter((f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW)
+          .map(
+            (f) =>
+              `<div style="margin-bottom:4px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`
+          )
+          .join('');
+
+        return `
+          <tr>
+            <td>${idx + 1}</td>
+            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)}</div></td>
+            <td><strong>${esc(r.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(r.vin)}</div></td>
+            <td><strong>${esc(r.cvdvFullName)}</strong></td>
+            <td>${fmtVnd(r.proposedAmount)}<div style="font-size:11px;color:#1464f4;">${esc(r.authority?.label || '')}</div></td>
+            <td>${remHtml}</td>
+            <td>${renderVerdictPill(r.verdict)}</td>
+            <td style="min-width:260px;">${issueHtml || '<span style="color:#0d8a55;">Không có lỗi</span>'}</td>
+            <td style="min-width:220px;">
+              ${
+                comment
+                  ? `<div style="font-size:11.5px;margin-bottom:4px;">${esc(comment)}</div>
+                     <button class="s42-btn s42-copy-comment" data-text="${esc(comment)}" type="button">📋 Copy Comment</button>`
+                  : '<span style="color:#64748b;">--</span>'
+              }
+            </td>
+          </tr>`;
+      })
+      .join('');
+
+    return `
+      ${over5mHtml}
+      <div class="s42-table-wrap">
+        <table class="s42-table">
+          <thead>
+            <tr>
+              <th>#</th><th>Mã WC / WO</th><th>Biển số / VIN</th><th>CVDV (họ tên đầy đủ)</th>
+              <th>Số tiền / Phân quyền</th><th>Hạn còn</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderWtTab() {
+    if (!state.lastScan) return `<div class="s42-card">Chưa có dữ liệu WT.</div>`;
+    const list = state.lastScan.wtResults;
+    if (list.length === 0) {
+      return `<div class="s42-card">Không có đề xuất WT nào đang chờ duyệt cấp 1.</div>`;
+    }
+
+    const checklistDefs = CONFIG?.wt?.requiredAttachmentChecklist || [];
+    const a1Notice =
+      state.a1 === null
+        ? `<div class="s42-card" style="background:#fef5e7;border-color:#f6dcad;color:#92400e;">
+            ⚠️ Chưa cấu hình đơn giá <strong>A1</strong> (đ/km từ km thứ 11). Hãy sang tab <strong>⚙️ Cấu hình</strong> để nhập A1 thì app sẽ tự tính chính xác CPCH (WT-07).
+           </div>`
+        : '';
+
+    const rowsHtml = list
+      .map((r, idx) => {
+        const comment = buildDmsReturnComment(r);
+        const savedKm = state.gmapsKmByCode[r.code] ?? '';
+        const checkedIds = state.checkedPhotosByCode[r.code] || [];
+        const issueHtml = (r.findings || [])
+          .filter((f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW)
+          .map(
+            (f) =>
+              `<div style="margin-bottom:4px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`
+          )
+          .join('');
+
+        const photoChecksHtml = checklistDefs
+          .map(
+            (p) =>
+              `<label style="display:block;font-size:11.5px;margin:2px 0;cursor:pointer;">
+                <input type="checkbox" class="s42-wt-photo-chk" data-code="${esc(r.code)}" data-pid="${p.id}" ${checkedIds.includes(p.id) ? 'checked' : ''} />
+                (${p.id}) ${esc(p.label)}
+              </label>`
+          )
+          .join('');
+
+        return `
+          <tr>
+            <td>${idx + 1}</td>
+            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)} • RSA: ${esc(r.record?.rsaCode || '--')}</div></td>
+            <td><strong>${esc(r.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(r.vin)}</div></td>
+            <td><strong>${esc(r.cvdvFullName)}</strong></td>
+            <td style="min-width:165px;">
+              <div style="font-size:11.5px;">DMS: <strong>${r.record?.kmDms ?? '--'} km</strong>${r.record?.kmApp !== null ? ` • App: ${r.record.kmApp}` : ''}</div>
+              <div style="display:flex;gap:4px;align-items:center;margin-top:4px;">
+                <input class="s42-km-input" type="number" step="0.1" min="0" placeholder="km GMaps" data-code="${esc(r.code)}" value="${esc(savedKm)}" />
+                <a class="s42-btn" href="${esc(r.gmapsUrl)}" target="_blank" rel="noopener" title="Mở Google Maps đo km ngắn nhất về S42001">🗺️ Maps</a>
+              </div>
+              <details style="margin-top:6px;">
+                <summary style="cursor:pointer;font-size:11.5px;color:#1464f4;font-weight:600;">☑️ Ảnh (${checkedIds.length}/9)</summary>
+                <div style="margin-top:4px;">${photoChecksHtml}</div>
+              </details>
+            </td>
+            <td>
+              <div>Đề xuất: <strong>${fmtVnd(r.proposedAmount)}</strong></div>
+              <div style="font-size:11.5px;color:#0d8a55;">Đúng: <strong>${fmtVnd(r.expectedAmount)}</strong></div>
+            </td>
+            <td>${renderVerdictPill(r.verdict)}</td>
+            <td style="min-width:250px;">${issueHtml || '<span style="color:#0d8a55;">Đạt</span>'}</td>
+            <td style="min-width:210px;">
+              ${
+                comment
+                  ? `<div style="font-size:11.5px;margin-bottom:4px;">${esc(comment)}</div>
+                     <button class="s42-btn s42-copy-comment" data-text="${esc(comment)}" type="button">📋 Copy Comment</button>`
+                  : '<span style="color:#64748b;">--</span>'
+              }
+            </td>
+          </tr>`;
+      })
+      .join('');
+
+    return `
+      ${a1Notice}
+      <div class="s42-table-wrap">
+        <table class="s42-table">
+          <thead>
+            <tr>
+              <th>#</th><th>Mã WT / WO / RSA</th><th>Biển số / VIN</th><th>CVDV (họ tên đầy đủ)</th>
+              <th>Đo km Google Maps &amp; Ảnh</th><th>Tiền ĐX / Đúng</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderOverviewTab() {
+    const stats = state.lastScan
+      ? buildOverviewStats(state.lastScan.wcResults, state.lastScan.wtResults)
+      : buildOverviewStats([], []);
+
+    const seeded = CONFIG?.tier2Lessons?.seededCases || [];
+    const liveLessons = state.tier2Live;
+
+    return `
+      <div class="s42-kpi-grid">
+        <div class="s42-kpi"><div class="s42-kpi-label">WC chờ cấp 1</div><div class="s42-kpi-val">${stats.wc.total}</div><div style="font-size:11.5px;">🔴 ${stats.wc.notOk} • 🟡 ${stats.wc.needPhoto} • 🟢 ${stats.wc.ok}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">WT chờ cấp 1</div><div class="s42-kpi-val">${stats.wt.total}</div><div style="font-size:11.5px;">🔴 ${stats.wt.notOk} • 🟡 ${stats.wt.needPhoto} • 🟢 ${stats.wt.ok}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">Sắp quá hạn (≤ 1 ngày)</div><div class="s42-kpi-val" style="color:#c62828;">${stats.urgentCount}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">Top lỗi phổ biến</div><div style="font-size:12px;margin-top:4px;">${stats.topRules.slice(0, 3).map((x) => `${esc(x.ruleId)} (${x.count})`).join(', ') || '--'}</div></div>
+      </div>
+
+      <div class="s42-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <div>
+            <strong>📚 Bài học cấp 2 – Quét lịch sử trả về / khóa (6 tháng)</strong>
+            <div style="font-size:12px;color:#64748b;">Tự lọc comment cấp 2 / VF / BHTC / hậu kiểm và cảnh báo "Lỗi mới – cần bổ sung rule".</div>
+          </div>
+          <button class="s42-btn primary" id="s42-btn-scan-tier2" type="button">🔍 Quét 6 tháng lịch sử cấp 2</button>
+        </div>
+
+        ${
+          liveLessons
+            ? `<div class="s42-table-wrap" style="margin-bottom:12px;">
+                <table class="s42-table">
+                  <thead><tr><th>Nhóm lỗi</th><th>Số lần</th><th>Ví dụ mã WC/WT</th><th>CVDV</th><th>Comment gốc</th><th>Rule tương ứng</th></tr></thead>
+                  <tbody>
+                    ${liveLessons.rows
+                      .map(
+                        (r) =>
+                          `<tr>
+                            <td>${r.isNewRuleNeeded ? `<span class="s42-pill red">${esc(r.group)}</span>` : `<strong>${esc(r.group)}</strong>`}</td>
+                            <td><strong>${r.count}</strong></td>
+                            <td><code>${esc(r.examples.join(', '))}</code></td>
+                            <td>${esc(r.cvdvs.join(', '))}</td>
+                            <td style="font-size:11.5px;">${esc(r.rawComments.join(' | '))}</td>
+                            <td><code>${esc(r.ruleId)}</code></td>
+                          </tr>`
+                      )
+                      .join('') || '<tr><td colspan="6">Không tìm thấy lượt trả về cấp 2 nào trong 6 tháng gần nhất.</td></tr>'}
+                  </tbody>
+                </table>
+              </div>`
+            : ''
+        }
+
+        <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">Bài học thực tế S42001 đã seed sẵn vào bộ rule:</div>
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Loại</th><th>Rule</th><th>Lỗi cấp 2 ghi nhận</th><th>Ví dụ mã</th></tr></thead>
+            <tbody>
+              ${seeded
+                .map(
+                  (c) =>
+                    `<tr><td><span class="s42-pill blue">${esc(c.type)}</span></td><td><code>${esc(c.ruleId)}</code></td><td>${esc(c.issue)}</td><td><code>${esc((c.codes || []).join(', '))}</code></td></tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderConfigTab() {
+    return `
+      <div class="s42-card">
+        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá &amp; tự động quét (lưu cục bộ trên trình duyệt)</strong>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:12px;">
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Đơn giá A1 từ km 11 (đ/km, trước VAT)</label>
+            <input id="s42-cfg-a1" type="number" step="1000" min="0" value="${state.a1 !== null ? esc(state.a1) : ''}" placeholder="VD: 25000" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Chu kỳ tự động quét (phút)</label>
+            <input id="s42-cfg-poll" type="number" step="1" min="1" max="60" value="${esc(state.autoPollMinutes)}" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div style="grid-column:1/-1;">
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Ngày lễ áp dụng D = 2 (YYYY-MM-DD, cách nhau dấu phẩy)</label>
+            <input id="s42-cfg-holidays" type="text" value="${esc((state.holidays || []).join(', '))}" placeholder="VD: 2026-01-01, 2026-04-30, 2026-05-01, 2026-09-02" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+        </div>
+        <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="s42-btn primary" id="s42-cfg-save" type="button">💾 Lưu cấu hình &amp; tính lại</button>
+        </div>
+      </div>
+
+      <div class="s42-card">
+        <strong style="font-size:14px;">🔎 Công cụ Bước 0 – Dump Sample Schema (ẩn PII)</strong>
+        <p style="font-size:12.5px;color:#64748b;margin:4px 0 10px;">
+          Nếu có trường nào báo "KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay", bấm chạy công cụ này để xuất cây key/kiểu dữ liệu JSON (đã ẩn toàn bộ SĐT/CCCD/tên KH) gửi lại để tinh chỉnh mapping chính xác 100%.
+        </p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <button class="s42-btn" id="s42-btn-dump-sample" type="button">▶ Chạy dumpSample()</button>
+          <button class="s42-btn" id="s42-btn-copy-dump" type="button" ${state.lastDumpJson ? '' : 'disabled'}>📋 Copy JSON Schema</button>
+        </div>
+        <textarea id="s42-dump-out" class="s42-zalo-box" rows="8" readonly placeholder="Kết quả schema JSON Bước 0 sẽ hiển thị tại đây...">${esc(state.lastDumpJson)}</textarea>
+      </div>
+    `;
+  }
+
+  function renderActiveTab() {
+    const wcCnt = state.lastScan ? state.lastScan.wcResults.length : 0;
+    const wtCnt = state.lastScan ? state.lastScan.wtResults.length : 0;
+    overlay.querySelector('#s42-cnt-wc').textContent = String(wcCnt);
+    overlay.querySelector('#s42-cnt-wt').textContent = String(wtCnt);
+
+    overlay.querySelectorAll('.s42-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
+    });
+
+    if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
+    else if (state.activeTab === 'wc') bodyEl.innerHTML = renderWcTab();
+    else if (state.activeTab === 'wt') bodyEl.innerHTML = renderWtTab();
+    else if (state.activeTab === 'overview') bodyEl.innerHTML = renderOverviewTab();
+    else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
+
+    bindDynamicEvents();
+  }
+
+  function bindDynamicEvents() {
+    // Zalo tab events
+    const incYellow = bodyEl.querySelector('#s42-zalo-include-yellow');
+    if (incYellow) {
+      incYellow.addEventListener('change', () => {
+        state.includeNeedPhotoInZalo = incYellow.checked;
+        persistState();
+        renderActiveTab();
+      });
+    }
+
+    bodyEl.querySelectorAll('.s42-copy-cvdv-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = btn.getAttribute('data-idx');
+        const ta = bodyEl.querySelector(`#s42-zalo-ta-${idx}`);
+        if (ta) {
+          await copyClipboard(ta.value);
+          toast('Đã copy tin nhắn Zalo cho CVDV!');
+        }
+      });
+    });
+
+    const copyAllZalo = bodyEl.querySelector('#s42-copy-all-zalo');
+    if (copyAllZalo) {
+      copyAllZalo.addEventListener('click', async () => {
+        const boxes = Array.from(bodyEl.querySelectorAll('.s42-zalo-box'));
+        const joined = boxes.map((b) => b.value.trim()).filter(Boolean).join('\n\n---\n\n');
+        if (!joined) return toast('Không có tin nhắn nào để copy.');
+        await copyClipboard(joined);
+        toast(`Đã copy toàn bộ ${boxes.length} tin nhắn Zalo!`);
+      });
+    }
+
+    // Copy DMS Comment buttons
+    bodyEl.querySelectorAll('.s42-copy-comment').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await copyClipboard(btn.getAttribute('data-text') || '');
+        toast('Đã copy Comment trả về DMS!');
+      });
+    });
+
+    // WT Google Maps km inline input
+    bodyEl.querySelectorAll('.s42-km-input').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const code = inp.getAttribute('data-code');
+        const val = inp.value.trim();
+        if (val === '') delete state.gmapsKmByCode[code];
+        else state.gmapsKmByCode[code] = Number(val);
+        persistState();
+        recalculateWtByCode(code);
+        renderActiveTab();
+        toast(`Đã cập nhật km Google Maps cho ${code} và tính lại CPCH!`);
+      });
+    });
+
+    // WT 9-item photo checklist
+    bodyEl.querySelectorAll('.s42-wt-photo-chk').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const code = chk.getAttribute('data-code');
+        const pid = Number(chk.getAttribute('data-pid'));
+        const current = new Set(state.checkedPhotosByCode[code] || []);
+        if (chk.checked) current.add(pid);
+        else current.delete(pid);
+        state.checkedPhotosByCode[code] = Array.from(current).sort((a, b) => a - b);
+        persistState();
+        recalculateWtByCode(code);
+        renderActiveTab();
+      });
+    });
+
+    // Tier-2 6-month history scan
+    const scanT2Btn = bodyEl.querySelector('#s42-btn-scan-tier2');
+    if (scanT2Btn) {
+      scanT2Btn.addEventListener('click', async () => {
+        scanT2Btn.disabled = true;
+        statusEl.textContent = 'Đang quét 6 tháng lịch sử trả về cấp 2...';
+        try {
+          state.tier2Live = await scanTier2History({
+            config: getEffectiveConfig(),
+            onProgress: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          statusEl.textContent = `Quét xong lịch sử cấp 2 (${state.tier2Live.totalRejectEvents} lượt trả về/khóa).`;
+          renderActiveTab();
+        } catch (err) {
+          statusEl.textContent = 'Lỗi quét lịch sử cấp 2: ' + err.message;
+        } finally {
+          scanT2Btn.disabled = false;
+        }
+      });
+    }
+
+    // Config save
+    const saveCfgBtn = bodyEl.querySelector('#s42-cfg-save');
+    if (saveCfgBtn) {
+      saveCfgBtn.addEventListener('click', () => {
+        const a1Raw = bodyEl.querySelector('#s42-cfg-a1').value.trim();
+        const pollRaw = Number(bodyEl.querySelector('#s42-cfg-poll').value) || 5;
+        const holRaw = bodyEl.querySelector('#s42-cfg-holidays').value
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+        state.a1 = a1Raw !== '' ? Number(a1Raw) : null;
+        state.autoPollMinutes = Math.max(1, Math.min(60, pollRaw));
+        state.holidays = holRaw;
+        persistState();
+        setupAutoPoll();
+
+        if (state.lastScan) {
+          for (const wt of state.lastScan.wtResults) {
+            recalculateWtByCode(wt.code);
+          }
+        }
+        toast('Đã lưu cấu hình và tính lại toàn bộ WT!');
+      });
+    }
+
+    // Step 0 Dump Sample button
+    const dumpBtn = bodyEl.querySelector('#s42-btn-dump-sample');
+    if (dumpBtn) {
+      dumpBtn.addEventListener('click', async () => {
+        dumpBtn.disabled = true;
+        statusEl.textContent = 'Đang chạy dumpSample() Bước 0...';
+        try {
+          const rep = await dumpSample({
+            baseUrl: CONFIG.api.baseUrl,
+            onLog: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          state.lastDumpJson = JSON.stringify(rep, null, 2);
+          renderActiveTab();
+          toast('Xong dumpSample() – đã ẩn toàn bộ PII!');
+        } catch (err) {
+          statusEl.textContent = 'Lỗi dumpSample(): ' + err.message;
+        } finally {
+          dumpBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyDumpBtn = bodyEl.querySelector('#s42-btn-copy-dump');
+    if (copyDumpBtn) {
+      copyDumpBtn.addEventListener('click', async () => {
+        if (!state.lastDumpJson) return;
+        await copyClipboard(state.lastDumpJson);
+        toast('Đã copy JSON Schema Bước 0!');
+      });
+    }
+  }
+
+  async function runScan(mode = 'pending_l1', silent = false) {
+    if (state.isScanning) return;
+    state.isScanning = true;
+    updateFabBadge();
+    statusEl.textContent = mode === 'recent_5' ? 'Đang quét 5 WC + 5 WT gần nhất...' : 'Đang tự động kiểm tra lệnh chờ duyệt cấp 1...';
+
+    try {
+      const res = await scanLevel1Queue({
+        config: getEffectiveConfig(),
+        mode,
+        userInputs: {
+          gmapsKmByCode: state.gmapsKmByCode,
+          checkedPhotosByCode: state.checkedPhotosByCode,
+          a1: state.a1,
+        },
+        onProgress: (msg) => {
+          statusEl.textContent = msg;
+        },
+      });
+      state.lastScan = res;
+      const errNote = res.errors.length > 0 ? ` • ${res.errors.length} cảnh báo API` : '';
+      statusEl.textContent = `Cập nhật lúc ${new Date().toLocaleTimeString('vi-VN')}: ${res.wcResults.length} WC + ${res.wtResults.length} WT${errNote}`;
+      if (!silent) toast(`Đã kiểm tra xong: ${res.wcResults.length} WC & ${res.wtResults.length} WT`);
+    } catch (err) {
+      statusEl.textContent = 'Lỗi kết nối DMS: ' + err.message;
+      if (!silent) toast('Lỗi quét DMS: ' + err.message);
+    } finally {
+      state.isScanning = false;
+      updateFabBadge();
+      renderActiveTab();
+    }
+  }
+
+  function setupAutoPoll() {
+    if (state.pollTimerId) {
+      clearInterval(state.pollTimerId);
+      state.pollTimerId = null;
+    }
+    if (state.autoPollEnabled) {
+      state.pollTimerId = setInterval(() => {
+        if (!document.hidden) runScan('pending_l1', true);
+      }, state.autoPollMinutes * 60 * 1000);
+    }
+  }
+
+  // Static listeners
+  fab.addEventListener('click', () => {
+    overlay.style.display = 'flex';
+    renderActiveTab();
+    if (!state.lastScan && !state.isScanning) {
+      runScan('pending_l1', false);
+    }
+  });
+
+  overlay.querySelector('#s42-btn-close').addEventListener('click', () => {
+    overlay.style.display = 'none';
+  });
+
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) overlay.style.display = 'none';
+  });
+
+  overlay.querySelectorAll('.s42-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.getAttribute('data-tab');
+      renderActiveTab();
+    });
+  });
+
+  overlay.querySelector('#s42-btn-scan-l1').addEventListener('click', () => runScan('pending_l1', false));
+  overlay.querySelector('#s42-btn-scan-recent').addEventListener('click', () => runScan('recent_5', false));
+
+  overlay.querySelector('#s42-autopoll-chk').addEventListener('change', (e) => {
+    state.autoPollEnabled = e.target.checked;
+    persistState();
+    setupAutoPoll();
+    toast(state.autoPollEnabled ? `Đã bật tự động quét mỗi ${state.autoPollMinutes} phút.` : 'Đã tắt tự động quét định kỳ.');
+  });
+
+  overlay.querySelector('#s42-btn-copy-tsv').addEventListener('click', async () => {
+    if (!state.lastScan) return toast('Chưa có dữ liệu để copy.');
+    const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+    await copyClipboard(buildTsvTable(all));
+    toast(`Đã copy bảng TSV (${all.length} dòng) để dán Excel/Zalo!`);
+  });
+
+  // Xuất Excel bằng SheetJS (chỉ tải & xuất khi người dùng chủ động bấm)
+  overlay.querySelector('#s42-btn-export-xlsx').addEventListener('click', async () => {
+    if (!state.lastScan) return toast('Chưa có dữ liệu để xuất Excel.');
+    statusEl.textContent = 'Đang tạo file Excel...';
+    try {
+      const XLSX = await loadSheetJsOnDemand();
+      const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+      const rows = buildReportRows(all).map((r) => ({
+        STT: r.stt,
+        'Loại': r.type,
+        'Mã đề xuất': r.code,
+        'Mã WO': r.workOrderNumber,
+        'Biển số': r.licensePlate,
+        VIN: r.vin,
+        'CVDV (họ tên đầy đủ)': r.cvdvFullName,
+        'Số tiền đề xuất': r.proposedAmount,
+        'Số tiền đúng (WT)': r.expectedAmount,
+        'Hạn còn': r.remainingDays,
+        'Kết luận': r.verdict,
+        'Lỗi phát hiện': r.errorsText,
+        'Cần chỉnh sửa': r.fixText,
+        'Comment trả về DMS': r.returnComment,
+      }));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'CheckCap1');
+
+      const zaloRows = groupMessagesByCvdv(all, { includeNeedPhoto: state.includeNeedPhotoInZalo }).map((g) => ({
+        'CVDV (họ tên đầy đủ)': g.cvdvFullName,
+        'Số đề xuất cần sửa': g.count,
+        'Tin nhắn Zalo soạn sẵn': g.zaloMessage,
+      }));
+      if (zaloRows.length > 0) {
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(zaloRows), 'NhanZaloCVDV');
+      }
+
+      XLSX.writeFile(wb, `S42001-CheckCap1-${new Date().toISOString().slice(0, 10)}.xlsx`);
+      statusEl.textContent = 'Đã xuất file Excel thành công.';
+      toast('Đã tải xuống file Excel!');
+    } catch (err) {
+      statusEl.textContent = 'Lỗi xuất Excel: ' + err.message;
+      toast('Lỗi xuất Excel: ' + err.message);
+    }
+  });
+
+  // Expose helper trên window
+  window.dumpSample = (opts = {}) => dumpSample({ baseUrl: CONFIG.api.baseUrl, ...opts });
+  window.__S42001_RUN_SCAN = (mode = 'pending_l1') => runScan(mode, false);
+
+  // Tự động quét nhẹ ngay sau khi DMS tải xong (delay 2.5s để SPA DMS ổn định cookie)
+  setupAutoPoll();
+  setTimeout(() => {
+    runScan('pending_l1', true);
+  }, 2500);
+}
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => mountLevel1Assistant(CONFIG));
+  } else {
+    mountLevel1Assistant(CONFIG);
+  }
+})();
