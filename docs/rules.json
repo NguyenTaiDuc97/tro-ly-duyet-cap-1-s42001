@@ -1,0 +1,215 @@
+{
+  "_meta": {
+    "version": "0.1.0-step0",
+    "note": "Mọi ngưỡng, đơn giá và hệ số nằm tại đây để tự cập nhật khi VinFast đổi chính sách. Các mục null là CHỜ XÁC NHẬN từ QLV/XDV, tuyệt đối không tự đặt số."
+  },
+  "dealer": {
+    "code": "S42001",
+    "name": "XDV VinFast Huy Tiến Dũng Sa Đéc",
+    "address": "48 QL80, Sa Đéc, Đồng Tháp",
+    "googleMapsDestination": "VinFast Huy Tiến Dũng - Sa Đéc, 48 QL80, Sa Đéc",
+    "qlv": "Trần Quốc Toản"
+  },
+  "api": {
+    "baseUrl": "https://dealer-portal-api.vinfast.com/api/",
+    "pageLimit": 50,
+    "maxConcurrency": 5,
+    "readOnlyStrict": true
+  },
+  "wc": {
+    "policyReferences": [
+      "VF_HM13.1 Quy trình hoạt động bảo hành TTVN",
+      "Thông báo điều chỉnh VF_HM13.01 (06/05/2026, hiệu lực 07/05/2026)",
+      "260415 Danh mục hậu kiểm bảo hành tại đại lý"
+    ],
+    "approvalThresholdVnd": 5000000,
+    "approvalThresholdEffectiveFrom": "2026-05-07",
+    "deadlines": {
+      "firstSubmitDays": 7,
+      "resubmitDays": 3,
+      "maxRejectPerLevel": 3,
+      "gddvApproveDays": 3,
+      "urgentRemainingDays": 1,
+      "onTimeTargetPercent": 95
+    },
+    "duplicateCheckWindowDays": 90,
+    "partRetentionDays": {
+      "default": 60,
+      "battery12V": 30
+    },
+    "recallPartKeywords": [
+      "pin lithium",
+      "pin cao áp",
+      "hv battery",
+      "túi khí",
+      "airbag",
+      "động cơ",
+      "motor",
+      "pdu",
+      "bộ sạc",
+      "obc",
+      "charger"
+    ],
+    "dtcRelatedKeywords": [
+      "dtc",
+      "mã lỗi",
+      "chẩn đoán",
+      "hệ thống điện",
+      "pin",
+      "bms",
+      "ecu",
+      "vcu",
+      "cảm biến",
+      "sensor",
+      "cảnh báo lỗi"
+    ],
+    "commercialVehicleIndicators": [
+      "gsm",
+      "xanh sm",
+      "biển vàng",
+      "kinh doanh vận tải",
+      "taxi",
+      "dịch vụ"
+    ],
+    "postAudit": {
+      "minSamplePercent": 5,
+      "monthlyDeadlineDay": 26,
+      "hoRejectRateTargetPercent": 1
+    }
+  },
+  "wt": {
+    "policyReferences": [
+      "VF_HM57 Quy trình cứu hộ ô tô (đào tạo 08/2026)",
+      "Check trước khi gửi đề xuất cứu hộ (WT) lên phê duyệt cấp 2 — S42001"
+    ],
+    "rsaCodeLength": 12,
+    "rsaBackfillKeyword": "RSA tạo bù",
+    "nearestDealerNotePattern": "+ĐL gần nhất",
+    "kmTolerancePercent": 2,
+    "costDiffToleranceVnd": 1000,
+    "vatPercent": 8,
+    "pricing": {
+      "baseFee10KmVnd": 850000,
+      "baseIncludedKm": 10,
+      "extraKmUnitPriceVnd": null,
+      "_extraKmUnitPriceNote": "A1 - CHỜ XÁC NHẬN từ QLV (không tự đặt số)",
+      "maxPullFeeVnd": 1000000,
+      "maxCraneFeeVnd": 3000000,
+      "rollerUnitPriceVnd": 100000,
+      "allowedExtraCosts": null,
+      "_allowedExtraCostsNote": "CHỜ XÁC NHẬN danh mục chi phí phát sinh được phép tính",
+      "disallowedExtraCostKeywords": [
+        "câu bình",
+        "kích bình có phí"
+      ]
+    },
+    "multipliers": {
+      "normal": 1,
+      "peak": 1.5,
+      "night": 2,
+      "holiday": 2,
+      "dispatch": 1.15
+    },
+    "timeWindows": {
+      "peak": [
+        ["07:00", "09:00"],
+        ["16:00", "19:00"]
+      ],
+      "night": [
+        ["21:00", "07:00"]
+      ]
+    },
+    "holidays": null,
+    "_holidaysNote": "CHỜ XÁC NHẬN danh sách ngày lễ áp dụng hệ số D = 2 (ví dụ YYYY-MM-DD)",
+    "arrivalTime": {
+      "effectiveFrom": "2026-03-04",
+      "realtimeRsaAppFrom": "2026-06-04",
+      "baseKm": 30,
+      "baseMinutes": 60,
+      "extraBlockKm": 10,
+      "extraBlockMinutes": 10
+    },
+    "requiredAttachmentChecklist": [
+      { "id": 1, "code": "VEHICLE_DOCS", "label": "Giấy tờ xe (xe GSM/biển vàng bắt buộc đăng ký xe)" },
+      { "id": 2, "code": "RSA_INCIDENT", "label": "Ảnh sự vụ trên RSA (giờ tạo, mã RSA, xe, vị trí)" },
+      { "id": 3, "code": "GMAPS_KM", "label": "Ảnh km Google Maps" },
+      { "id": 4, "code": "ODO_PHOTO", "label": "Ảnh ODO (đúng ODO, không phải Trip A/B, rõ nét)" },
+      { "id": 5, "code": "DEFECT_MEDIA", "label": "Ảnh/video hiện trạng lỗi (thấy đồng thời thông tin xe và lỗi)" },
+      { "id": 6, "code": "TOWING_MEDIA", "label": "Ảnh/video thực hiện cứu hộ (xe nằm trên xe cứu hộ)" },
+      { "id": 7, "code": "ARRIVAL_DEALER", "label": "Ảnh xe về tới xưởng thấy nhận diện XDV" },
+      { "id": 8, "code": "HANDOVER_RECORD", "label": "Biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ)" },
+      { "id": 9, "code": "EXTRA_COST_PROOF", "label": "Ảnh công việc phát sinh chi phí (cẩu, kéo hầm, con lăn... nếu có)" }
+    ]
+  },
+  "tier2Lessons": {
+    "defaultScanMonths": 6,
+    "keywordGroups": [
+      { "group": "Sai loại hình bảo hành / chiến dịch", "keywords": ["sai loại hình", "chiến dịch", "fam", "bhtc"], "ruleId": "WC-03" },
+      { "group": "Thiếu báo cáo DTC thời điểm lỗi", "keywords": ["dtc", "chẩn đoán", "mã lỗi", "xóa lỗi"], "ruleId": "WC-07" },
+      { "group": "Ảnh / thông số ODO không đạt", "keywords": ["odo", "trip", "số km bảo hành"], "ruleId": "WT-05 / WC-10" },
+      { "group": "Sai km / tính sai phần > 10 km", "keywords": ["km", ">10 km", "đường sửa", "đi vòng", "vị trí", "google maps"], "ruleId": "WT-02 / WT-07" },
+      { "group": "Không đạt thời gian tiếp cận nhưng tính phụ phí", "keywords": ["thời gian tiếp cận", "điều phối", "cao điểm", "đêm", "phụ phí", "lùi giờ"], "ruleId": "WT-06 / WT-12" },
+      { "group": "Chi phí con lăn nhập sai ô / sai quy cách", "keywords": ["con lăn", "nhập sai ô"], "ruleId": "WT-08" },
+      { "group": "Chi phí câu bình / phát sinh không hợp lệ", "keywords": ["câu bình", "phát sinh", "cẩu", "kéo"], "ruleId": "WT-09" },
+      { "group": "Thiếu ảnh / video / biên bản / chữ ký", "keywords": ["ảnh", "video", "biên bản", "chữ ký", "quyết toán", "bckt", "báo cáo kỹ thuật"], "ruleId": "WC-07 / WT-10 / WT-11" },
+      { "group": "Sai mã CCC / mã phụ tùng / giờ công", "keywords": ["ccc", "mã phụ tùng", "giờ công", "stp"], "ruleId": "WC-05 / WC-06 / WC-11" },
+      { "group": "Quá hạn nộp / nộp lại", "keywords": ["quá hạn", "khóa", "trễ hạn"], "ruleId": "WC-02" }
+    ],
+    "seededCases": [
+      {
+        "type": "WC",
+        "codes": ["WC-S42001-26-11-17-39-0001", "WC-S42001-26-11-14-48-0001", "WC-S42001-26-11-14-07-0001"],
+        "issue": "BHTC: sai loại hình bảo hành (càng chữ I thuộc chiến dịch, kẹt bảng kê WCS-26-11-0001)",
+        "ruleId": "WC-03 / WC-15"
+      },
+      {
+        "type": "WC",
+        "codes": ["WC-S42001-26-27-26-0001"],
+        "issue": "Bổ sung DTC thời điểm lỗi",
+        "ruleId": "WC-07"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-10-0022", "WT-26-10-0036", "WT-26-09-0040", "WT-26-09-0035", "WT-26-09-0020", "WT-26-09-0018", "WT-26-09-0017", "WT-26-09-0013", "WT-26-08-0002"],
+        "issue": "Không đạt thời gian tiếp cận nhưng vẫn tính phụ phí điều phối / cao điểm / đêm",
+        "ruleId": "WT-06"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-10-0031", "WT-26-09-0047", "WT-26-09-0039", "WT-26-09-0009", "WT-26-11-0007"],
+        "issue": "Tính sai tiền phần km thứ 11 trở đi / khai km cao hơn thực tế",
+        "ruleId": "WT-02 / WT-07"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-09-0049"],
+        "issue": "Km khai lệch lớn so với vị trí RSA, nghi sai vị trí (Tân Quới – Vĩnh Long vs Tân Long – Đồng Tháp)",
+        "ruleId": "WT-02 / WT-03"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-09-0013"],
+        "issue": "Chi phí con lăn nhập sai ô",
+        "ruleId": "WT-08"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-08-0002"],
+        "issue": "Bị từ chối chi phí câu bình",
+        "ruleId": "WT-09"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-11-0030"],
+        "issue": "Check số km bảo hành",
+        "ruleId": "WT-05"
+      },
+      {
+        "type": "WT",
+        "codes": ["WT-26-12-0001", "WT-26-11-0040", "WT-26-11-0037"],
+        "issue": "Ảnh ODO không đạt; lệch km > ±2%; lùi giờ không có bằng chứng khách đồng ý",
+        "ruleId": "WT-05 / WT-02 / WT-06"
+      }
+    ]
+  }
+}

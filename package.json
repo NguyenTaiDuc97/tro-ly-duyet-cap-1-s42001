@@ -1,0 +1,14 @@
+{
+  "name": "tro-ly-duyet-cap-1-s42001",
+  "version": "0.1.0",
+  "description": "Trợ lý duyệt cấp 1 – Đề xuất bảo hành (WC) & Đề xuất cứu hộ (WT) – XDV VinFast S42001",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
