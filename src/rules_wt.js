@@ -1,9 +1,495 @@
 /**
- * Rule Engine – Đề xuất cứu hộ (WT: WT-01 .. WT-12)
+ * Rule Engine – Đề xuất chi phí cứu hộ (WT: WT-01 .. WT-12)
  *
- * TRẠNG THÁI: Chờ hoàn thành Bước 0 (dumpSample), duyệt bảng ánh xạ trường (docs/field-mapping.md)
- * và chốt tham số chính sách còn mở trong config/rules.json (đơn giá A1, danh mục chi phí phát sinh, ngày lễ).
- * Sẽ triển khai đầy đủ 12 rule WT + unit test ở Bước 2.
+ * Căn cứ:
+ * - VF_HM57 Quy trình cứu hộ ô tô (đào tạo 08/2026)
+ * - Check trước khi gửi đề xuất cứu hộ (WT) lên phê duyệt cấp 2 — S42001
  */
 
-export const WT_RULES_STATUS = 'PENDING_STEP0_MAPPING';
+import { MISSING_DATA_LABEL, SEVERITY, VERDICT } from './config.js';
+
+/**
+ * WT-06: Tính thời gian tiếp cận cho phép (phút).
+ * Chính sách từ 04/03/2026:
+ * - 60 phút cho 30 km đầu
+ * - Cộng 10 phút cho mỗi 10 km tiếp theo (làm tròn lên theo từng block 10 km).
+ * Ví dụ: 30 km -> 60p; 35 km -> 70p; 42 km -> 80p; 105 km -> 140p.
+ */
+export function calcAllowedArrivalMinutes(km, config = {}) {
+  const baseKm = Number(config?.wt?.arrivalTime?.baseKm ?? 30);
+  const baseMinutes = Number(config?.wt?.arrivalTime?.baseMinutes ?? 60);
+  const extraBlockKm = Number(config?.wt?.arrivalTime?.extraBlockKm ?? 10);
+  const extraBlockMinutes = Number(config?.wt?.arrivalTime?.extraBlockMinutes ?? 10);
+
+  const dist = Number(km);
+  if (!Number.isFinite(dist) || dist <= baseKm) return baseMinutes;
+  const blocks = Math.ceil((dist - baseKm) / extraBlockKm);
+  return baseMinutes + blocks * extraBlockMinutes;
+}
+
+/**
+ * WT-02: So sánh km DMS khai so với km Google Maps (1 chiều, tuyến ngắn nhất).
+ * - Lệch dương > +2% -> RED (phải sửa về B = Math.round(gmapsKm))
+ * - Lệch âm < -2% -> YELLOW (cảnh báo nhẹ, không chặn vì cấp 2 duyệt theo km thực tế)
+ * - Trong khoảng ±2% -> GREEN
+ */
+export function compareKm(gmapsKm, dmsKm, tolerancePercent = 2) {
+  const ref = Number(gmapsKm);
+  const claimed = Number(dmsKm);
+  if (!Number.isFinite(ref) || ref <= 0 || !Number.isFinite(claimed)) {
+    return {
+      status: 'MISSING',
+      severity: SEVERITY.YELLOW,
+      diffPercent: null,
+      recommendedB: Number.isFinite(ref) && ref > 0 ? Math.round(ref) : null,
+    };
+  }
+
+  const diffPercent = ((claimed - ref) / ref) * 100;
+  const recommendedB = Math.round(ref);
+
+  if (diffPercent > tolerancePercent) {
+    return {
+      status: 'OVER_CLAIMED',
+      severity: SEVERITY.RED,
+      diffPercent,
+      recommendedB,
+    };
+  }
+  if (diffPercent < -tolerancePercent) {
+    return {
+      status: 'UNDER_CLAIMED',
+      severity: SEVERITY.YELLOW,
+      diffPercent,
+      recommendedB,
+    };
+  }
+  return {
+    status: 'OK',
+    severity: SEVERITY.GREEN,
+    diffPercent,
+    recommendedB,
+  };
+}
+
+/**
+ * WT-12: Xác định hệ số khung giờ D theo mốc thời gian chứng minh:
+ * - Ngày lễ: D = 2
+ * - Ban đêm (21:00 – 07:00): D = 2
+ * - Cao điểm (07:00 – 09:00, 16:00 – 19:00): D = 1.5
+ * - Bình thường: D = 1
+ */
+export function determineTimeMultiplier(dateInput, config = {}) {
+  if (!dateInput) return { D: 1, label: 'Bình thường' };
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return { D: 1, label: 'Bình thường' };
+
+  const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const holidays = Array.isArray(config?.wt?.holidays) ? config.wt.holidays : [];
+  if (holidays.includes(ymd)) {
+    return { D: Number(config?.wt?.multipliers?.holiday ?? 2), label: 'Ngày lễ' };
+  }
+
+  const minutes = d.getHours() * 60 + d.getMinutes();
+  // Đêm: 21:00 (1260) -> 07:00 (420)
+  if (minutes >= 21 * 60 || minutes < 7 * 60) {
+    return { D: Number(config?.wt?.multipliers?.night ?? 2), label: 'Ban đêm (21h–07h)' };
+  }
+  // Cao điểm: 07:00–09:00 (420..540) hoặc 16:00–19:00 (960..1140)
+  if ((minutes >= 7 * 60 && minutes < 9 * 60) || (minutes >= 16 * 60 && minutes < 19 * 60)) {
+    return { D: Number(config?.wt?.multipliers?.peak ?? 1.5), label: 'Cao điểm' };
+  }
+  return { D: Number(config?.wt?.multipliers?.normal ?? 1), label: 'Bình thường' };
+}
+
+/**
+ * WT-07: Tính công thức CPCH trước VAT 8%:
+ * CPCH = (A + A1 × max(0, B - 10) + C) × D × E
+ * Trong đó:
+ * - A = 850.000đ cho 10 km đầu
+ * - B = km tính phí làm tròn đến số nguyên gần nhất
+ * - C = kéo xe (≤ 1tr) + cẩu (≤ 3tr) + con lăn (100k/cái) + vé cầu đường/phà (trước VAT)
+ * - Nếu KHÔNG đạt thời gian tiếp cận (arrivalPassed === false) -> bắt buộc D = 1, E = 1 (kể cả giờ đêm/lễ).
+ */
+export function calcCpch(
+  {
+    km,
+    a1,
+    pullFee = 0,
+    craneFee = 0,
+    rollerCount = 0,
+    tollFee = 0,
+    otherAllowedC = 0,
+    D = 1,
+    E = 1,
+    arrivalPassed = true,
+  },
+  config = {}
+) {
+  const A = Number(config?.wt?.pricing?.baseFee10KmVnd ?? 850000);
+  const baseKm = Number(config?.wt?.pricing?.baseIncludedKm ?? 10);
+  const rollerUnit = Number(config?.wt?.pricing?.rollerUnitPriceVnd ?? 100000);
+
+  const B = Math.round(Number(km));
+  if (!Number.isFinite(B) || B < 0) {
+    return { cpch: null, missingA1: false, effectiveD: 1, effectiveE: 1, breakdown: null };
+  }
+
+  const extraKm = Math.max(0, B - baseKm);
+  const effectiveA1 = a1 !== undefined && a1 !== null && a1 !== '' ? Number(a1) : config?.wt?.pricing?.extraKmUnitPriceVnd;
+
+  const effectiveD = arrivalPassed ? Number(D || 1) : 1;
+  const effectiveE = arrivalPassed ? Number(E || 1) : 1;
+
+  if (extraKm > 0 && (effectiveA1 === null || effectiveA1 === undefined || !Number.isFinite(Number(effectiveA1)))) {
+    return {
+      cpch: null,
+      missingA1: true,
+      B,
+      extraKm,
+      effectiveD,
+      effectiveE,
+      breakdown: null,
+    };
+  }
+
+  const extraKmCost = extraKm > 0 ? extraKm * Number(effectiveA1) : 0;
+  const rollerCost = Math.max(0, Number(rollerCount) || 0) * rollerUnit;
+  const C =
+    Math.max(0, Number(pullFee) || 0) +
+    Math.max(0, Number(craneFee) || 0) +
+    rollerCost +
+    Math.max(0, Number(tollFee) || 0) +
+    Math.max(0, Number(otherAllowedC) || 0);
+
+  const subtotal = A + extraKmCost + C;
+  const cpch = Math.round(subtotal * effectiveD * effectiveE);
+
+  // Sinh mẫu ghi chú CPCH chuẩn (WT-08)
+  const parts = [`${Math.round(A / 1000)}k (10km đầu)`];
+  if (extraKm > 0) parts.push(`${Math.round(extraKmCost / 1000)}k (${extraKm}km vượt × ${Math.round(Number(effectiveA1) / 1000)}k)`);
+  if (tollFee > 0) parts.push(`${Math.round(tollFee / 1000)}k (vé chưa VAT)`);
+  if (pullFee > 0) parts.push(`${Math.round(pullFee / 1000)}k (kéo xe)`);
+  if (craneFee > 0) parts.push(`${Math.round(craneFee / 1000)}k (cẩu xe)`);
+  if (rollerCount > 0) parts.push(`${Math.round(rollerCost / 1000)}k (${rollerCount} con lăn)`);
+
+  let noteFormula = `CPCH = ${parts.join(' + ')}`;
+  if (effectiveD > 1 || effectiveE > 1) {
+    noteFormula = `CPCH = (${parts.join(' + ')})`;
+    if (effectiveD > 1) noteFormula += ` × ${effectiveD}`;
+    if (effectiveE > 1) noteFormula += ` × ${effectiveE}`;
+  }
+
+  return {
+    cpch,
+    missingA1: false,
+    B,
+    extraKm,
+    A,
+    A1: extraKm > 0 ? Number(effectiveA1) : 0,
+    extraKmCost,
+    C,
+    subtotal,
+    effectiveD,
+    effectiveE,
+    noteFormula,
+  };
+}
+
+/**
+ * Mục 5.2: Tạo link Google Maps chỉ đường ngắn nhất từ vị trí RSA về XDV S42001.
+ */
+export function buildGoogleMapsUrl(origin, config = {}) {
+  const dest = config?.dealer?.googleMapsDestination || 'VinFast Huy Tiến Dũng - Sa Đéc, 48 QL80, Sa Đéc';
+  const cleanOrigin = encodeURIComponent(String(origin || '').trim() || 'Đồng Tháp');
+  const cleanDest = encodeURIComponent(dest);
+  return `https://www.google.com/maps/dir/${cleanOrigin}/${cleanDest}/?hl=vi`;
+}
+
+/**
+ * Đánh giá toàn bộ 12 rule WT-01 .. WT-12 cho 1 đề xuất cứu hộ đã chuẩn hóa.
+ */
+export function evaluateWtClaim(wt, context = {}, config = {}) {
+  const findings = [];
+  const add = (ruleId, severity, message, action = '', commentItem = '') => {
+    findings.push({ ruleId, severity, message, action, commentItem: commentItem || action });
+  };
+
+  const manualGmapsKm = context.gmapsKm !== undefined && context.gmapsKm !== null && context.gmapsKm !== ''
+    ? Number(context.gmapsKm)
+    : null;
+  const gmapsUrl = buildGoogleMapsUrl(wt.locationForMaps, config);
+
+  // WT-01: Mã RSA 12 ký tự & RSA tạo bù
+  const expectedRsaLen = Number(config?.wt?.rsaCodeLength ?? 12);
+  if (!wt.rsaCode) {
+    add('WT-01', SEVERITY.RED, `Mã RSA: ${MISSING_DATA_LABEL}.`, 'Bổ sung mã RSA (12 ký tự) khớp VIN và biển số.', 'Bổ sung mã RSA (12 ký tự) khớp VIN/biển số.');
+  } else if (wt.rsaCode.length !== expectedRsaLen) {
+    add(
+      'WT-01',
+      SEVERITY.RED,
+      `Mã RSA "${wt.rsaCode}" có ${wt.rsaCode.length} ký tự (chuẩn ${expectedRsaLen} ký tự).`,
+      'Kiểm tra và nhập đúng mã RSA 12 ký tự khớp VIN và biển số.',
+      `Kiểm tra lại mã RSA "${wt.rsaCode}" (chuẩn 12 ký tự, khớp VIN/biển số).`
+    );
+  }
+  if (/tạo bù|tao_?bu|backfill/i.test(`${wt.costNote} ${wt.towingReason} ${wt.customerNote}`)) {
+    if (!/rsa tạo bù/i.test(wt.customerNote || '')) {
+      add(
+        'WT-01',
+        SEVERITY.RED,
+        'RSA tạo bù nhưng ô "Khách hàng ghi chú" thiếu từ khóa "RSA tạo bù".',
+        'Bổ sung đúng cụm từ "RSA tạo bù" vào ô Khách hàng ghi chú và đính kèm ảnh CSKH VF xác nhận.',
+        'Bổ sung từ khóa "RSA tạo bù" vào ô Khách hàng ghi chú và ảnh CSKH VF xác nhận.'
+      );
+    }
+  }
+
+  // WT-02: So sánh km (Google Maps vs DMS)
+  const kmTolerance = Number(config?.wt?.kmTolerancePercent ?? 2);
+  const kmCheck = compareKm(manualGmapsKm, wt.kmDms, kmTolerance);
+  if (manualGmapsKm === null) {
+    add(
+      'WT-02',
+      SEVERITY.YELLOW,
+      `Chưa nhập km Google Maps (DMS đang khai ${wt.kmDms ?? MISSING_DATA_LABEL} km${wt.kmApp !== null ? `, App ${wt.kmApp} km` : ''}).`,
+      'Bấm link Google Maps để đo quãng đường ngắn nhất 1 chiều và nhập vào ô km Google Maps.'
+    );
+  } else if (kmCheck.status === 'OVER_CLAIMED') {
+    add(
+      'WT-02',
+      SEVERITY.RED,
+      `Km khai DMS (${wt.kmDms} km) cao hơn Google Maps (${manualGmapsKm} km) là +${kmCheck.diffPercent.toFixed(1)}% (vượt ±${kmTolerance}%).`,
+      `Sửa km tính phí thành B = ${kmCheck.recommendedB} km (không chấp nhận lý do đường sửa/đi vòng).`,
+      `Km Google Maps ${manualGmapsKm} km, WT khai ${wt.kmDms} km → sửa B = ${kmCheck.recommendedB}, tính lại CPCH.`
+    );
+  } else if (kmCheck.status === 'UNDER_CLAIMED') {
+    add(
+      'WT-02',
+      SEVERITY.YELLOW,
+      `Km DMS (${wt.kmDms} km) thấp hơn Google Maps (${manualGmapsKm} km) ${kmCheck.diffPercent.toFixed(1)}% (chỉ cảnh báo, không chặn).`,
+      'Đối chiếu biên bản giao nhận (cấp 2 vẫn duyệt theo km thực tế).'
+    );
+  } else if (kmCheck.status === 'OK') {
+    add('WT-02', SEVERITY.GREEN, `Km hợp lệ: DMS ${wt.kmDms} km vs Google Maps ${manualGmapsKm} km (lệch ${kmCheck.diffPercent.toFixed(1)}%).`);
+  }
+
+  // WT-03: Vị trí RSA / ĐL gần nhất
+  if (wt.kmApp !== null && manualGmapsKm !== null && Math.abs(wt.kmApp - manualGmapsKm) / Math.max(1, manualGmapsKm) > 0.35) {
+    add(
+      'WT-03',
+      SEVERITY.YELLOW,
+      `Km App (${wt.kmApp} km) lệch lớn so với Google Maps (${manualGmapsKm} km) – nghi sai vị trí/trùng tên xã.`,
+      'Xác minh lại vị trí RSA thực tế (tránh nhầm tỉnh/xã trùng tên như Tân Quới – Vĩnh Long vs Tân Long – Đồng Tháp).'
+    );
+  }
+  if (/đl khác gần hơn|đại lý gần hơn/i.test(`${wt.towingReason} ${wt.costNote}`) && !/\+đl gần nhất/i.test(wt.towingReason || '')) {
+    add(
+      'WT-03',
+      SEVERITY.RED,
+      'Có đại lý gần hơn nhưng ô "Nguyên nhân cứu hộ" thiếu ghi chú "+ĐL gần nhất x km".',
+      'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.',
+      'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.'
+    );
+  }
+
+  // WT-04: Phạm vi miễn phí (GSM / biển vàng)
+  const commercialKeywords = config?.wc?.commercialVehicleIndicators || ['gsm', 'xanh sm', 'biển vàng', 'taxi', 'doanh nghiệp'];
+  const isCommercial = commercialKeywords.some((kw) => String(wt.vehicleUsageText || '').toLowerCase().includes(kw));
+  const isBatteryOrJumpCause = /(hết pin|het_?pin|kích bình|kich_?binh|câu bình|12v)/i.test(`${wt.towingReason} ${wt.costNote}`);
+  if (isCommercial && isBatteryOrJumpCause) {
+    add(
+      'WT-04',
+      SEVERITY.RED,
+      'Xe GSM / biển vàng doanh nghiệp KHÔNG được áp dụng miễn phí kích bình 12V và kéo xe hết pin.',
+      'Kiểm tra đăng ký xe (chỉ trừ xe biển trắng cho khách thuê); không duyệt miễn phí nếu là xe dịch vụ/biển vàng.',
+      'Xe GSM / biển vàng doanh nghiệp không được miễn phí kéo hết pin / kích bình 12V (WT-04).'
+    );
+  }
+
+  // WT-05: ODO khớp WO & không nhỏ hơn lần vào xưởng trước
+  if (wt.odoWt !== null && wt.odoWo !== null && wt.odoWt !== wt.odoWo) {
+    add(
+      'WT-05',
+      SEVERITY.RED,
+      `ODO trên WT (${wt.odoWt} km) không khớp ODO trên WO (${wt.odoWo} km).`,
+      `Sửa lại ODO khớp với ảnh ODO thực tế và WO (${wt.odoWo} km).`,
+      `Sửa ODO trên WT (${wt.odoWt}) khớp WO/ảnh ODO (${wt.odoWo}).`
+    );
+  }
+  const activeOdo = wt.odoWt ?? wt.odoWo;
+  if (activeOdo !== null && wt.previousOdo !== null && activeOdo < wt.previousOdo) {
+    add(
+      'WT-05',
+      SEVERITY.RED,
+      `ODO (${activeOdo} km) nhỏ hơn ODO lần vào xưởng trước (${wt.previousOdo} km).`,
+      'Kiểm tra lại ảnh ODO (đảm bảo không chụp nhầm Trip A/B).',
+      `Kiểm tra lại ảnh ODO (số hiện tại ${activeOdo} nhỏ hơn lần trước ${wt.previousOdo}, lưu ý không chụp Trip A/B).`
+    );
+  }
+
+  // WT-06 & WT-12: Thời gian tiếp cận & phụ phí D, E
+  const kmForArrival = manualGmapsKm ?? wt.kmDms ?? wt.kmApp;
+  const allowedMinutes = kmForArrival !== null ? calcAllowedArrivalMinutes(kmForArrival, config) : null;
+  let actualMinutes = context.arrivalMinutes !== undefined && context.arrivalMinutes !== null ? Number(context.arrivalMinutes) : null;
+  if (actualMinutes === null && wt.rsaCreatedAt && wt.chvArrivedAt) {
+    actualMinutes = Math.round((wt.chvArrivedAt.getTime() - wt.rsaCreatedAt.getTime()) / 60000);
+  }
+
+  let arrivalPassed = true;
+  if (actualMinutes === null || allowedMinutes === null) {
+    add(
+      'WT-06',
+      SEVERITY.YELLOW,
+      `Thời gian tiếp cận (giờ tạo RSA / giờ CHV tới nơi): ${MISSING_DATA_LABEL}.`,
+      'Kiểm tra tay giờ tạo RSA và giờ CHV tới nơi trên ảnh sự vụ RSA App.'
+    );
+  } else if (actualMinutes > allowedMinutes) {
+    const hasDelayProof = Boolean(context.hasCustomerDelayProof);
+    if (!hasDelayProof) {
+      arrivalPassed = false;
+      add(
+        'WT-06',
+        SEVERITY.RED,
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km) và chưa có bằng chứng khách đồng ý lùi giờ.`,
+        'Bỏ toàn bộ phụ phí điều phối (E = 1) và phụ phí cao điểm/đêm/lễ (D = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.',
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép → bỏ toàn bộ phụ phí điều phối (E = 1) và cao điểm/đêm/lễ (D = 1).`
+      );
+    } else {
+      add('WT-06', SEVERITY.GREEN, `Khách hẹn lùi giờ có bằng chứng (${actualMinutes}p vs ${allowedMinutes}p).`);
+    }
+  } else {
+    add('WT-06', SEVERITY.GREEN, `Đạt thời gian tiếp cận (${actualMinutes}/${allowedMinutes} phút).`);
+  }
+
+  // WT-07: Công thức CPCH
+  const timeInfo = context.overrideD
+    ? { D: Number(context.overrideD), label: 'Tùy chỉnh' }
+    : determineTimeMultiplier(wt.rsaCreatedAt || wt.chvArrivedAt, config);
+  const requestedE = context.overrideE !== undefined ? Number(context.overrideE) : Number(config?.wt?.multipliers?.dispatch ?? 1.15);
+
+  const kmForCost = manualGmapsKm ?? wt.kmDms;
+  const cpchResult =
+    kmForCost !== null
+      ? calcCpch(
+          {
+            km: kmForCost,
+            a1: context.a1,
+            pullFee: wt.pullFee,
+            craneFee: wt.craneFee,
+            rollerCount: wt.rollerCount,
+            tollFee: wt.tollFee,
+            D: timeInfo.D,
+            E: requestedE,
+            arrivalPassed,
+          },
+          config
+        )
+      : { cpch: null, missingA1: false };
+
+  if (wt.pullFee > Number(config?.wt?.pricing?.maxPullFeeVnd ?? 1000000)) {
+    add('WT-07', SEVERITY.RED, `Phí kéo xe (${wt.pullFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 1.000.000đ.`, 'Giảm phí kéo xe ≤ 1.000.000đ.', 'Điều chỉnh phí kéo xe ≤ 1.000.000đ.');
+  }
+  if (wt.craneFee > Number(config?.wt?.pricing?.maxCraneFeeVnd ?? 3000000)) {
+    add('WT-07', SEVERITY.RED, `Phí cẩu xe (${wt.craneFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 3.000.000đ.`, 'Giảm phí cẩu xe ≤ 3.000.000đ.', 'Điều chỉnh phí cẩu xe ≤ 3.000.000đ.');
+  }
+
+  if (cpchResult.missingA1) {
+    add(
+      'WT-07',
+      SEVERITY.YELLOW,
+      `Quãng đường B = ${cpchResult.B} km (> 10 km) nhưng chưa cấu hình đơn giá A1 trong rules.json / tab Cấu hình.`,
+      'Nhập đơn giá A1 (đ/km từ km thứ 11) ở tab Cấu hình để app tự tính lại CPCH.'
+    );
+  } else if (cpchResult.cpch !== null && wt.totalAmount !== null) {
+    const costTolerance = Number(config?.wt?.costDiffToleranceVnd ?? 1000);
+    const diff = Math.abs(wt.totalAmount - cpchResult.cpch);
+    if (diff > costTolerance) {
+      add(
+        'WT-07',
+        SEVERITY.RED,
+        `Số tiền XDV đề xuất (${wt.totalAmount.toLocaleString('vi-VN')}đ) lệch ${diff.toLocaleString('vi-VN')}đ so với CPCH tính đúng (${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT).`,
+        `Sửa lại tổng CPCH trước VAT thành ${cpchResult.cpch.toLocaleString('vi-VN')}đ (${cpchResult.noteFormula}).`,
+        `Tính lại CPCH đúng = ${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT (${cpchResult.noteFormula}), hiện đề xuất ${wt.totalAmount.toLocaleString('vi-VN')}đ.`
+      );
+    }
+  }
+
+  // WT-08: Ghi chú CPCH & nhập đúng ô
+  if (!wt.costNote) {
+    add(
+      'WT-08',
+      SEVERITY.RED,
+      'Thiếu ghi chú CPCH theo mẫu chuẩn.',
+      `Điền ghi chú theo mẫu: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`,
+      `Bổ sung ghi chú CPCH theo mẫu chuẩn (${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}).`
+    );
+  }
+  if (/con lăn/i.test(wt.costNote) && wt.rollerCount === 0 && wt.rollerFee === 0) {
+    add(
+      'WT-08',
+      SEVERITY.RED,
+      'Ghi chú có nhắc con lăn nhưng ô chi phí con lăn đang bằng 0 (nghi nhập sai ô như ca WT-26-09-0013).',
+      'Kiểm tra và nhập chi phí con lăn (100.000đ/cái) vào đúng ô Con lăn.',
+      'Nhập chi phí con lăn (100k/cái) vào đúng ô Con lăn.'
+    );
+  }
+
+  // WT-09: Chi phí phát sinh không hợp lệ (câu bình)
+  const disallowedKeywords = config?.wt?.pricing?.disallowedExtraCostKeywords || ['câu bình'];
+  if (wt.batteryJumpFee > 0 || disallowedKeywords.some((kw) => `${wt.costNote} ${wt.towingReason}`.toLowerCase().includes(kw))) {
+    add(
+      'WT-09',
+      SEVERITY.RED,
+      'Có khoản chi phí câu bình (không nằm trong danh mục được phép, dễ bị cấp 2 từ chối như ca WT-26-08-0002).',
+      'Loại bỏ chi phí câu bình khỏi đề xuất WT.',
+      'Loại bỏ chi phí câu bình khỏi đề xuất (không được cấp 2 duyệt).'
+    );
+  }
+
+  // WT-10 & WT-11: 9 mục ảnh/video & Biên bản giao nhận 3 chữ ký
+  const fileCount = (wt.attachments || []).length;
+  const checkedPhotoIds = Array.isArray(context.checkedPhotoIds) ? context.checkedPhotoIds : [];
+  if (fileCount === 0) {
+    add(
+      'WT-10',
+      SEVERITY.RED,
+      'Không đọc được file ảnh/video đính kèm nào trên WT (cần đủ 9 mục bắt buộc).',
+      'Bổ sung đủ 9 mục ảnh/video và biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).',
+      'Bổ sung đầy đủ 9 mục ảnh/video cứu hộ và biên bản giao nhận đủ 3 chữ ký.'
+    );
+  } else if (checkedPhotoIds.length < 9) {
+    add(
+      'WT-10',
+      SEVERITY.YELLOW,
+      `Đọc được ${fileCount} file đính kèm (đã tick ${checkedPhotoIds.length}/9 mục ảnh/video bắt buộc & 3 chữ ký biên bản giao nhận).`,
+      'Mở xem ảnh xác nhận rõ nét, đúng ODO (không phải Trip), biên bản đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).'
+    );
+  }
+
+  const hasRed = findings.some((f) => f.severity === SEVERITY.RED);
+  const hasYellow = findings.some((f) => f.severity === SEVERITY.YELLOW);
+  const verdict = hasRed ? VERDICT.NOT_OK : hasYellow ? VERDICT.NEED_PHOTO : VERDICT.OK;
+
+  return {
+    entityType: 'WT',
+    code: wt.code,
+    workOrderNumber: wt.workOrderNumber,
+    licensePlate: wt.licensePlate,
+    vin: wt.vin,
+    cvdvFullName: wt.cvdvFullName,
+    proposedAmount: wt.totalAmount,
+    expectedAmount: cpchResult.cpch,
+    cpchResult,
+    kmCheck,
+    allowedMinutes,
+    actualMinutes,
+    arrivalPassed,
+    gmapsUrl,
+    manualGmapsKm,
+    deadline: null,
+    verdict,
+    findings,
+    record: wt,
+  };
+}

@@ -27,7 +27,7 @@
 
   <nav class="nav-bar" aria-label="Chức năng chính">
     <div class="nav-inner">
-      <button class="tab-btn active" id="tab-btn-step0" data-tab="step0" type="button">1. Kết nối DMS (Bước 0)</button>
+      <button class="tab-btn active" id="tab-btn-step0" data-tab="step0" type="button">1. Cài đặt tự động trên DMS</button>
       <button class="tab-btn" id="tab-btn-wt" data-tab="wt" type="button">2. Kiểm tra nhanh WT (Cứu hộ)</button>
       <button class="tab-btn" id="tab-btn-wc" data-tab="wc" type="button">3. Kiểm tra nhanh WC (Bảo hành)</button>
       <button class="tab-btn" id="tab-btn-lessons" data-tab="lessons" type="button">4. Bài học cấp 2</button>
@@ -36,41 +36,40 @@
   </nav>
 
   <main class="container">
-    <!-- TAB 1: STEP 0 DMS CONNECTION -->
+    <!-- TAB 1: FULL AUTO DMS INSTALL & STEP 0 -->
     <section class="tab-panel active" id="panel-step0">
       <div class="sheet">
         <div class="sheet-header">
           <div>
-            <h2 class="sheet-title">Bước 0 – Kết nối phiên DMS &amp; Khám phá schema thật (dumpSample)</h2>
+            <h2 class="sheet-title">Cài đặt 1-click: Tự động quét DMS chờ cấp 1 &amp; Copy tin nhắn Zalo nhắc CVDV</h2>
             <p class="sheet-sub">
-              Vì API DMS sử dụng cookie phiên trên <code>dealer-portal.vinfast.com</code>, trình duyệt chạy trực tiếp userscript trên tab DMS đã đăng nhập (không cần nhập hay lưu mật khẩu).
+              Chạy trực tiếp trên phiên <code>dealer-portal.vinfast.com</code> bạn đã đăng nhập (CHỈ ĐỌC <code>GET</code>, không lưu mật khẩu). Tự động kiểm tra khi có lệnh phê duyệt cấp 1 và gom sẵn tin nhắn theo <strong>họ tên đầy đủ từng CVDV</strong> để bạn bấm Copy gửi Zalo.
             </p>
           </div>
           <div class="btn-row">
-            <a class="btn btn-primary" id="btn-install-userscript" href="./step0-dump-sample.user.js" target="_blank" rel="noopener">
-              Cài 1-click Userscript (Tampermonkey)
+            <a class="btn btn-primary" id="btn-install-userscript" href="./tro-ly-duyet-cap-1.user.js" target="_blank" rel="noopener">
+              ⚡ Cài 1-click App Tự động trên DMS (Tampermonkey)
             </a>
-            <button class="btn" id="btn-copy-snippet" type="button">Copy lệnh chạy nhanh F12</button>
+            <button class="btn" id="btn-copy-snippet" type="button">Copy lệnh F12 Bước 0 (nếu cần debug key)</button>
           </div>
         </div>
 
         <div class="split-2">
           <div class="callout">
-            <strong>Cách 1 – Dùng Tampermonkey (khuyến nghị):</strong>
+            <strong>Cách cài &amp; dùng hằng ngày (chỉ làm 1 lần):</strong>
             <ol class="step-list" style="margin-top:6px;">
               <li>Cài tiện ích <strong>Tampermonkey</strong> trên Chrome hoặc Edge.</li>
-              <li>Bấm nút <strong>Cài 1-click Userscript</strong> ở trên → chọn <strong>Install</strong>.</li>
-              <li>Mở &amp; đăng nhập <code>https://dealer-portal.vinfast.com</code>.</li>
-              <li>Bấm nút nổi <strong>Bước 0: Dump Sample</strong> góc dưới phải → bấm <strong>Chạy dumpSample()</strong> → bấm <strong>Copy JSON</strong>.</li>
+              <li>Bấm nút xanh <strong>Cài 1-click App Tự động trên DMS</strong> ở trên → chọn <strong>Install</strong>.</li>
+              <li>Mở &amp; đăng nhập <code>https://dealer-portal.vinfast.com</code> như bình thường.</li>
+              <li>App <strong>tự động quét</strong> lệnh WC/WT chờ duyệt cấp 1 (và tự cập nhật mỗi 5 phút). Bấm nút nổi <strong>🔍 Check cấp 1</strong> ở góc dưới phải → chọn từng CVDV → bấm <strong>📋 Copy tin nhắn</strong> dán thẳng vào Zalo!</li>
             </ol>
           </div>
           <div class="callout" style="background:#f8fafc;border-color:#dce4ef;color:#0f1f33;">
-            <strong>Cách 2 – Chạy ngay bằng F12 Console (không cần cài gì):</strong>
+            <strong>Mẹo đối chiếu lần đầu &amp; tinh chỉnh key DMS:</strong>
             <ol class="step-list" style="margin-top:6px;">
-              <li>Bấm nút <strong>Copy lệnh chạy nhanh F12</strong> ở trên.</li>
-              <li>Mở tab <code>https://dealer-portal.vinfast.com</code> đã đăng nhập → nhấn <strong>F12</strong> → chọn tab <strong>Console</strong>.</li>
-              <li>Dán đoạn mã vừa copy và nhấn <strong>Enter</strong>.</li>
-              <li>Gõ tiếp: <code>const r = await window.dumpSample(); copy(JSON.stringify(r, null, 2));</code></li>
+              <li>Nếu hiện chưa có lệnh chờ duyệt cấp 1, bấm nút <strong>🧪 Thử 5 WC + 5 WT</strong> ngay trên thanh công cụ để chạy thử trên 5 WC &amp; 5 WT gần nhất của S42001.</li>
+              <li>Vào tab <strong>⚙️ Cấu hình</strong> ngay trong panel DMS để nhập đơn giá <code>A1</code> (km thứ 11) – app lưu trên máy và tự tính lại CPCH.</li>
+              <li>Nếu trường nào hiện <code>KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay</code>, bấm <strong>▶ Chạy dumpSample()</strong> trong tab Cấu hình rồi dán JSON vào ô bên dưới để tinh chỉnh key thật.</li>
             </ol>
           </div>
         </div>

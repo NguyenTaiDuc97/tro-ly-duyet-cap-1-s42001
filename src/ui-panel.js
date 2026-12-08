@@ -1,0 +1,995 @@
+/**
+ * Giao diện Panel nổi Tampermonkey chạy trực tiếp trên https://dealer-portal.vinfast.com/*
+ *
+ * Tính năng:
+ * - Tự động quét lệnh chờ duyệt cấp 1 ngay khi mở DMS & tự động kiểm tra định kỳ (mặc định 5 phút).
+ * - Nút nổi "🔍 Check cấp 1" hiển thị badge số lượng cần sửa / sắp quá hạn.
+ * - Tab mặc định "💬 Nhắn CVDV (Zalo)": gom theo HỌ TÊN ĐẦY ĐỦ từng CVDV, bấm 1 nút Copy là dán Zalo gửi ngay.
+ * - Tab WC, Tab WT (có link Google Maps + ô nhập km Google Maps tự tính lại + checklist 9 mục ảnh),
+ *   Copy TSV, Xuất Excel (SheetJS cdnjs chỉ tải khi bấm), Tab Tổng quan & Bài học cấp 2, Tab Cấu hình & Bước 0.
+ */
+
+import { SEVERITY, VERDICT } from './config.js';
+import { evaluateWtClaim } from './rules_wt.js';
+import {
+  buildDmsReturnComment,
+  buildOver5mTable,
+  buildOverviewStats,
+  buildReportRows,
+  buildTsvTable,
+  groupMessagesByCvdv,
+} from './report.js';
+import { scanLevel1Queue, scanTier2History } from './scanner.js';
+import { dumpSample } from './dump-sample.js';
+
+const STORAGE_STATE_KEY = 's42001_l1_assistant_state_v1';
+const SHEETJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+
+function safeLoadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_STATE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function safeSaveState(next) {
+  try {
+    localStorage.setItem(STORAGE_STATE_KEY, JSON.stringify(next));
+  } catch (_) {
+    // Bỏ qua nếu trình duyệt chặn localStorage
+  }
+}
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtVnd(n) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '--';
+  return `${Math.round(Number(n)).toLocaleString('vi-VN')}đ`;
+}
+
+async function copyClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    return true;
+  }
+}
+
+function loadSheetJsOnDemand() {
+  return new Promise((resolve, reject) => {
+    if (window.XLSX) return resolve(window.XLSX);
+    const script = document.createElement('script');
+    script.src = SHEETJS_CDN;
+    script.onload = () => (window.XLSX ? resolve(window.XLSX) : reject(new Error('Không khởi tạo được SheetJS')));
+    script.onerror = () => reject(new Error('Không tải được SheetJS từ cdnjs'));
+    document.head.appendChild(script);
+  });
+}
+
+export function mountLevel1Assistant(CONFIG) {
+  if (document.getElementById('s42001-l1-fab')) return;
+
+  const saved = safeLoadState();
+  const state = {
+    activeTab: 'zalo',
+    isScanning: false,
+    includeNeedPhotoInZalo: Boolean(saved.includeNeedPhotoInZalo),
+    autoPollEnabled: saved.autoPollEnabled !== undefined ? Boolean(saved.autoPollEnabled) : true,
+    autoPollMinutes: Number(saved.autoPollMinutes || 5),
+    a1: saved.a1 !== undefined && saved.a1 !== null && saved.a1 !== '' ? Number(saved.a1) : CONFIG?.wt?.pricing?.extraKmUnitPriceVnd ?? null,
+    holidays: Array.isArray(saved.holidays) ? saved.holidays : CONFIG?.wt?.holidays || [],
+    gmapsKmByCode: saved.gmapsKmByCode || {},
+    checkedPhotosByCode: saved.checkedPhotosByCode || {},
+    lastScan: null,
+    tier2Live: null,
+    lastDumpJson: '',
+    pollTimerId: null,
+  };
+
+  function getEffectiveConfig() {
+    const cloned = JSON.parse(JSON.stringify(CONFIG));
+    if (cloned.wt && cloned.wt.pricing && state.a1 !== null) {
+      cloned.wt.pricing.extraKmUnitPriceVnd = Number(state.a1);
+    }
+    if (cloned.wt && Array.isArray(state.holidays) && state.holidays.length > 0) {
+      cloned.wt.holidays = state.holidays;
+    }
+    return cloned;
+  }
+
+  function persistState() {
+    safeSaveState({
+      includeNeedPhotoInZalo: state.includeNeedPhotoInZalo,
+      autoPollEnabled: state.autoPollEnabled,
+      autoPollMinutes: state.autoPollMinutes,
+      a1: state.a1,
+      holidays: state.holidays,
+      gmapsKmByCode: state.gmapsKmByCode,
+      checkedPhotosByCode: state.checkedPhotosByCode,
+    });
+  }
+
+  // Inject scoped CSS
+  const style = document.createElement('style');
+  style.textContent = `
+    #s42001-l1-fab {
+      position: fixed; right: 20px; bottom: 20px; z-index: 999998;
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 11px 16px; border-radius: 999px; border: none;
+      background: #1464f4; color: #fff; font-family: system-ui, -apple-system, sans-serif;
+      font-size: 13.5px; font-weight: 700; cursor: pointer;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+      transition: transform 0.12s ease, background 0.15s ease;
+    }
+    #s42001-l1-fab:hover { background: #0e4fd1; transform: translateY(-1px); }
+    #s42001-l1-fab .s42-badge {
+      padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: rgba(255,255,255,0.2); color: #fff;
+    }
+    #s42001-l1-fab .s42-badge.red { background: #dc2626; }
+    #s42001-l1-fab .s42-badge.green { background: #059669; }
+    #s42001-l1-overlay {
+      display: none; position: fixed; inset: 0; z-index: 999999;
+      background: rgba(15, 23, 42, 0.48); align-items: center; justify-content: center;
+      padding: 16px; font-family: system-ui, -apple-system, sans-serif;
+    }
+    #s42001-l1-modal {
+      width: min(1240px, 98vw); height: min(88vh, 860px);
+      background: #f4f6fa; color: #0f1f33; border-radius: 14px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.35);
+      display: flex; flex-direction: column; overflow: hidden;
+      border: 1px solid #cbd5e1;
+    }
+    .s42-head {
+      background: #0d1f36; color: #fff; padding: 12px 18px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .s42-head-title { font-size: 15px; font-weight: 700; }
+    .s42-head-sub { font-size: 12px; color: #a9bfd8; }
+    .s42-toolbar {
+      background: #fff; border-bottom: 1px solid #dce4ef; padding: 8px 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .s42-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .s42-tab {
+      background: transparent; border: 1px solid transparent; padding: 7px 12px;
+      border-radius: 8px; font-size: 13px; font-weight: 600; color: #475569; cursor: pointer;
+    }
+    .s42-tab.active { background: #eaf2ff; color: #1464f4; border-color: #c5dcff; }
+    .s42-body { flex: 1; overflow: auto; padding: 14px 16px; }
+    .s42-btn {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 6px 11px; border-radius: 7px; border: 1px solid #cbd5e1;
+      background: #fff; color: #0f1f33; font-size: 12.5px; font-weight: 600; cursor: pointer;
+      text-decoration: none;
+    }
+    .s42-btn:hover { background: #f1f5f9; }
+    .s42-btn.primary { background: #1464f4; border-color: #1464f4; color: #fff; }
+    .s42-btn.primary:hover { background: #0e4fd1; }
+    .s42-btn.ok { background: #0d8a55; border-color: #0d8a55; color: #fff; }
+    .s42-card {
+      background: #fff; border: 1px solid #dce4ef; border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 12px;
+    }
+    .s42-table-wrap { overflow: auto; border: 1px solid #dce4ef; border-radius: 10px; background: #fff; }
+    .s42-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .s42-table th, .s42-table td { padding: 8px 10px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+    .s42-table th { background: #f8fafc; font-weight: 700; color: #475569; white-space: nowrap; position: sticky; top: 0; }
+    .s42-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+    .s42-pill.red { background: #fdecec; color: #c62828; }
+    .s42-pill.yellow { background: #fef5e7; color: #b46908; }
+    .s42-pill.green { background: #e7f7ef; color: #0d8a55; }
+    .s42-pill.blue { background: #eaf2ff; color: #1464f4; }
+    .s42-zalo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px; }
+    .s42-zalo-box {
+      width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px; line-height: 1.5; padding: 10px; border-radius: 8px;
+      border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; resize: vertical;
+    }
+    .s42-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .s42-kpi { background: #fff; border: 1px solid #dce4ef; border-radius: 10px; padding: 10px 12px; }
+    .s42-kpi-label { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; }
+    .s42-kpi-val { font-size: 20px; font-weight: 700; margin-top: 3px; }
+    .s42-status-bar {
+      background: #fff; border-top: 1px solid #dce4ef; padding: 7px 16px;
+      font-size: 12px; color: #475569; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .s42-toast {
+      position: fixed; right: 24px; bottom: 76px; z-index: 1000000;
+      background: #0f172a; color: #fff; padding: 9px 14px; border-radius: 8px;
+      font-size: 12.5px; font-weight: 600; display: none; box-shadow: 0 8px 20px rgba(0,0,0,0.3);
+    }
+    .s42-km-input {
+      width: 78px; padding: 4px 6px; border: 1px solid #94a3b8; border-radius: 6px;
+      font-size: 12.5px; font-weight: 600;
+    }
+  `;
+  document.head.appendChild(style);
+
+  // Create Floating Button
+  const fab = document.createElement('button');
+  fab.id = 's42001-l1-fab';
+  fab.type = 'button';
+  fab.innerHTML = '<span>🔍 Check cấp 1</span><span class="s42-badge" id="s42-fab-badge">Đang kiểm tra...</span>';
+  document.body.appendChild(fab);
+
+  const toastEl = document.createElement('div');
+  toastEl.className = 's42-toast';
+  document.body.appendChild(toastEl);
+
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => {
+      toastEl.style.display = 'none';
+    }, 2400);
+  }
+
+  // Create Overlay Modal
+  const overlay = document.createElement('div');
+  overlay.id = 's42001-l1-overlay';
+  overlay.innerHTML = `
+    <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
+      <div class="s42-head">
+        <div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – XDV VinFast S42001</div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra lệnh chờ cấp 1 • Copy 1 nút gửi Zalo nhắc CVDV</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
+          <button class="s42-btn" id="s42-btn-scan-recent" type="button" title="Chạy thử trên 5 WC &amp; 5 WT gần nhất để đối chiếu tay">🧪 Thử 5 WC + 5 WT</button>
+          <button class="s42-btn" id="s42-btn-close" type="button">✕ Đóng</button>
+        </div>
+      </div>
+
+      <div class="s42-toolbar">
+        <div class="s42-tabs">
+          <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn CVDV (Zalo)</button>
+          <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
+          <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
+          <button class="s42-tab" data-tab="overview" type="button">📊 Tổng quan &amp; Bài học cấp 2</button>
+          <button class="s42-tab" data-tab="config" type="button">⚙️ Cấu hình &amp; Bước 0</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="s42-btn" id="s42-btn-copy-tsv" type="button">📋 Copy bảng (TSV)</button>
+          <button class="s42-btn" id="s42-btn-export-xlsx" type="button">📥 Xuất Excel</button>
+        </div>
+      </div>
+
+      <div class="s42-body" id="s42-body"></div>
+
+      <div class="s42-status-bar">
+        <span id="s42-status-text">Sẵn sàng quét dữ liệu DMS...</span>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="s42-autopoll-chk" ${state.autoPollEnabled ? 'checked' : ''} />
+          <span>Tự động quét mỗi ${state.autoPollMinutes} phút</span>
+        </label>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  const bodyEl = overlay.querySelector('#s42-body');
+  const statusEl = overlay.querySelector('#s42-status-text');
+  const fabBadge = fab.querySelector('#s42-fab-badge');
+
+  function updateFabBadge() {
+    if (state.isScanning) {
+      fabBadge.className = 's42-badge';
+      fabBadge.textContent = 'Đang quét...';
+      return;
+    }
+    if (!state.lastScan) {
+      fabBadge.className = 's42-badge';
+      fabBadge.textContent = 'Chưa quét';
+      return;
+    }
+    const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+    const redCount = all.filter((r) => r.verdict === VERDICT.NOT_OK).length;
+    if (all.length === 0) {
+      fabBadge.className = 's42-badge green';
+      fabBadge.textContent = '0 chờ cấp 1';
+    } else if (redCount > 0) {
+      fabBadge.className = 's42-badge red';
+      fabBadge.textContent = `${redCount} cần sửa / ${all.length} chờ`;
+    } else {
+      fabBadge.className = 's42-badge green';
+      fabBadge.textContent = `${all.length} chờ (0 lỗi đỏ)`;
+    }
+  }
+
+  function recalculateWtByCode(code) {
+    if (!state.lastScan) return;
+    const idx = state.lastScan.wtResults.findIndex((r) => r.code === code);
+    if (idx === -1) return;
+    const oldRes = state.lastScan.wtResults[idx];
+    const updated = evaluateWtClaim(
+      oldRes.record,
+      {
+        gmapsKm: state.gmapsKmByCode[code],
+        checkedPhotoIds: state.checkedPhotosByCode[code] || [],
+        a1: state.a1,
+      },
+      getEffectiveConfig()
+    );
+    state.lastScan.wtResults[idx] = updated;
+    updateFabBadge();
+  }
+
+  function renderVerdictPill(verdict) {
+    if (verdict === VERDICT.NOT_OK) return `<span class="s42-pill red">🔴 ${esc(verdict)}</span>`;
+    if (verdict === VERDICT.NEED_PHOTO) return `<span class="s42-pill yellow">🟡 ${esc(verdict)}</span>`;
+    return `<span class="s42-pill green">🟢 ${esc(verdict)}</span>`;
+  }
+
+  function renderZaloTab() {
+    if (!state.lastScan) {
+      return `<div class="s42-card">Đang chờ quét dữ liệu DMS... Bấm <strong>🔄 Quét chờ cấp 1</strong> ở góc trên để kiểm tra ngay.</div>`;
+    }
+
+    const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+    const groups = groupMessagesByCvdv(all, { includeNeedPhoto: state.includeNeedPhotoInZalo });
+
+    const headerBar = `
+      <div class="s42-card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div>
+          <strong>Bản nhắn Zalo gom theo từng CVDV (Họ tên đầy đủ – không viết tắt)</strong>
+          <div style="font-size:12px;color:#64748b;margin-top:2px;">
+            Đang có <strong>${all.length}</strong> đề xuất (${state.lastScan.wcResults.length} WC, ${state.lastScan.wtResults.length} WT) • <strong>${groups.length}</strong> CVDV cần gửi nhắc sửa.
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <label style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="s42-zalo-include-yellow" ${state.includeNeedPhotoInZalo ? 'checked' : ''} />
+            <span>Gồm cả đề xuất "CẦN XEM ẢNH"</span>
+          </label>
+          <button class="s42-btn primary" id="s42-copy-all-zalo" type="button">📋 Copy tất cả tin nhắn</button>
+        </div>
+      </div>
+    `;
+
+    if (groups.length === 0) {
+      return (
+        headerBar +
+        `<div class="s42-card" style="color:#0d8a55;font-weight:600;">
+          Không có đề xuất nào bị lỗi đỏ (CHƯA ĐỦ) cần nhắc CVDV! ${
+            all.length === 0
+              ? 'Nếu hiện chưa có lệnh chờ cấp 1, anh có thể bấm "🧪 Thử 5 WC + 5 WT" ở góc trên để test ngay.'
+              : 'Anh có thể bật "Gồm cả đề xuất CẦN XEM ẢNH" hoặc xem chi tiết ở tab WC / WT.'
+          }
+        </div>`
+      );
+    }
+
+    const cards = groups
+      .map(
+        (g, idx) => `
+        <div class="s42-card" style="margin-bottom:0;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <div>
+              <strong style="font-size:14px;">${esc(g.cvdvFullName)}</strong>
+              <div style="margin-top:3px;display:flex;gap:6px;flex-wrap:wrap;">
+                ${g.redCount > 0 ? `<span class="s42-pill red">${g.redCount} CHƯA ĐỦ</span>` : ''}
+                ${g.yellowCount > 0 ? `<span class="s42-pill yellow">${g.yellowCount} CẦN XEM ẢNH</span>` : ''}
+              </div>
+            </div>
+            <button class="s42-btn primary s42-copy-cvdv-btn" data-idx="${idx}" type="button">📋 Copy tin nhắn</button>
+          </div>
+          <textarea class="s42-zalo-box" id="s42-zalo-ta-${idx}" rows="${Math.min(12, Math.max(4, g.zaloMessage.split('\n').length + 1))}">${esc(g.zaloMessage)}</textarea>
+        </div>`
+      )
+      .join('');
+
+    return headerBar + `<div class="s42-zalo-grid">${cards}</div>`;
+  }
+
+  function renderWcTab() {
+    if (!state.lastScan) return `<div class="s42-card">Chưa có dữ liệu WC.</div>`;
+    const list = state.lastScan.wcResults;
+    if (list.length === 0) {
+      return `<div class="s42-card">Không có đề xuất WC nào đang chờ duyệt cấp 1.</div>`;
+    }
+
+    const over5m = buildOver5mTable(list);
+    const over5mHtml =
+      over5m.length > 0
+        ? `
+        <div class="s42-card">
+          <strong style="color:#b46908;">⚠️ Bảng riêng WC ≥ 5.000.000đ (Thẩm định – VF duyệt) – ${over5m.length} đề xuất</strong>
+          <div class="s42-table-wrap" style="margin-top:8px;">
+            <table class="s42-table">
+              <thead><tr><th>Số LSC / WC</th><th>CVDV (họ tên đầy đủ)</th><th>Số tiền</th><th>Kết luận</th><th>Vấn đề cần đối chiếu</th></tr></thead>
+              <tbody>
+                ${over5m
+                  .map(
+                    (r) =>
+                      `<tr><td><code>${esc(r.woAndWc)}</code></td><td><strong>${esc(r.cvdvFullName)}</strong></td><td>${fmtVnd(r.amount)}</td><td>${renderVerdictPill(r.verdict)}</td><td>${esc(r.issuesToVerify)}</td></tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+        : '';
+
+    const rowsHtml = list
+      .map((r, idx) => {
+        const comment = buildDmsReturnComment(r);
+        const rem = r.deadline?.remainingDays;
+        const remHtml =
+          rem === null || rem === undefined
+            ? '<span style="color:#64748b;">--</span>'
+            : rem <= 1
+            ? `<span class="s42-pill red">${rem} ngày</span>`
+            : `<span class="s42-pill green">${rem} ngày</span>`;
+        const issueHtml = (r.findings || [])
+          .filter((f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW)
+          .map(
+            (f) =>
+              `<div style="margin-bottom:4px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`
+          )
+          .join('');
+
+        return `
+          <tr>
+            <td>${idx + 1}</td>
+            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)}</div></td>
+            <td><strong>${esc(r.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(r.vin)}</div></td>
+            <td><strong>${esc(r.cvdvFullName)}</strong></td>
+            <td>${fmtVnd(r.proposedAmount)}<div style="font-size:11px;color:#1464f4;">${esc(r.authority?.label || '')}</div></td>
+            <td>${remHtml}</td>
+            <td>${renderVerdictPill(r.verdict)}</td>
+            <td style="min-width:260px;">${issueHtml || '<span style="color:#0d8a55;">Không có lỗi</span>'}</td>
+            <td style="min-width:220px;">
+              ${
+                comment
+                  ? `<div style="font-size:11.5px;margin-bottom:4px;">${esc(comment)}</div>
+                     <button class="s42-btn s42-copy-comment" data-text="${esc(comment)}" type="button">📋 Copy Comment</button>`
+                  : '<span style="color:#64748b;">--</span>'
+              }
+            </td>
+          </tr>`;
+      })
+      .join('');
+
+    return `
+      ${over5mHtml}
+      <div class="s42-table-wrap">
+        <table class="s42-table">
+          <thead>
+            <tr>
+              <th>#</th><th>Mã WC / WO</th><th>Biển số / VIN</th><th>CVDV (họ tên đầy đủ)</th>
+              <th>Số tiền / Phân quyền</th><th>Hạn còn</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderWtTab() {
+    if (!state.lastScan) return `<div class="s42-card">Chưa có dữ liệu WT.</div>`;
+    const list = state.lastScan.wtResults;
+    if (list.length === 0) {
+      return `<div class="s42-card">Không có đề xuất WT nào đang chờ duyệt cấp 1.</div>`;
+    }
+
+    const checklistDefs = CONFIG?.wt?.requiredAttachmentChecklist || [];
+    const a1Notice =
+      state.a1 === null
+        ? `<div class="s42-card" style="background:#fef5e7;border-color:#f6dcad;color:#92400e;">
+            ⚠️ Chưa cấu hình đơn giá <strong>A1</strong> (đ/km từ km thứ 11). Hãy sang tab <strong>⚙️ Cấu hình</strong> để nhập A1 thì app sẽ tự tính chính xác CPCH (WT-07).
+           </div>`
+        : '';
+
+    const rowsHtml = list
+      .map((r, idx) => {
+        const comment = buildDmsReturnComment(r);
+        const savedKm = state.gmapsKmByCode[r.code] ?? '';
+        const checkedIds = state.checkedPhotosByCode[r.code] || [];
+        const issueHtml = (r.findings || [])
+          .filter((f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW)
+          .map(
+            (f) =>
+              `<div style="margin-bottom:4px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`
+          )
+          .join('');
+
+        const photoChecksHtml = checklistDefs
+          .map(
+            (p) =>
+              `<label style="display:block;font-size:11.5px;margin:2px 0;cursor:pointer;">
+                <input type="checkbox" class="s42-wt-photo-chk" data-code="${esc(r.code)}" data-pid="${p.id}" ${checkedIds.includes(p.id) ? 'checked' : ''} />
+                (${p.id}) ${esc(p.label)}
+              </label>`
+          )
+          .join('');
+
+        return `
+          <tr>
+            <td>${idx + 1}</td>
+            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)} • RSA: ${esc(r.record?.rsaCode || '--')}</div></td>
+            <td><strong>${esc(r.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(r.vin)}</div></td>
+            <td><strong>${esc(r.cvdvFullName)}</strong></td>
+            <td style="min-width:165px;">
+              <div style="font-size:11.5px;">DMS: <strong>${r.record?.kmDms ?? '--'} km</strong>${r.record?.kmApp !== null ? ` • App: ${r.record.kmApp}` : ''}</div>
+              <div style="display:flex;gap:4px;align-items:center;margin-top:4px;">
+                <input class="s42-km-input" type="number" step="0.1" min="0" placeholder="km GMaps" data-code="${esc(r.code)}" value="${esc(savedKm)}" />
+                <a class="s42-btn" href="${esc(r.gmapsUrl)}" target="_blank" rel="noopener" title="Mở Google Maps đo km ngắn nhất về S42001">🗺️ Maps</a>
+              </div>
+              <details style="margin-top:6px;">
+                <summary style="cursor:pointer;font-size:11.5px;color:#1464f4;font-weight:600;">☑️ Ảnh (${checkedIds.length}/9)</summary>
+                <div style="margin-top:4px;">${photoChecksHtml}</div>
+              </details>
+            </td>
+            <td>
+              <div>Đề xuất: <strong>${fmtVnd(r.proposedAmount)}</strong></div>
+              <div style="font-size:11.5px;color:#0d8a55;">Đúng: <strong>${fmtVnd(r.expectedAmount)}</strong></div>
+            </td>
+            <td>${renderVerdictPill(r.verdict)}</td>
+            <td style="min-width:250px;">${issueHtml || '<span style="color:#0d8a55;">Đạt</span>'}</td>
+            <td style="min-width:210px;">
+              ${
+                comment
+                  ? `<div style="font-size:11.5px;margin-bottom:4px;">${esc(comment)}</div>
+                     <button class="s42-btn s42-copy-comment" data-text="${esc(comment)}" type="button">📋 Copy Comment</button>`
+                  : '<span style="color:#64748b;">--</span>'
+              }
+            </td>
+          </tr>`;
+      })
+      .join('');
+
+    return `
+      ${a1Notice}
+      <div class="s42-table-wrap">
+        <table class="s42-table">
+          <thead>
+            <tr>
+              <th>#</th><th>Mã WT / WO / RSA</th><th>Biển số / VIN</th><th>CVDV (họ tên đầy đủ)</th>
+              <th>Đo km Google Maps &amp; Ảnh</th><th>Tiền ĐX / Đúng</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderOverviewTab() {
+    const stats = state.lastScan
+      ? buildOverviewStats(state.lastScan.wcResults, state.lastScan.wtResults)
+      : buildOverviewStats([], []);
+
+    const seeded = CONFIG?.tier2Lessons?.seededCases || [];
+    const liveLessons = state.tier2Live;
+
+    return `
+      <div class="s42-kpi-grid">
+        <div class="s42-kpi"><div class="s42-kpi-label">WC chờ cấp 1</div><div class="s42-kpi-val">${stats.wc.total}</div><div style="font-size:11.5px;">🔴 ${stats.wc.notOk} • 🟡 ${stats.wc.needPhoto} • 🟢 ${stats.wc.ok}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">WT chờ cấp 1</div><div class="s42-kpi-val">${stats.wt.total}</div><div style="font-size:11.5px;">🔴 ${stats.wt.notOk} • 🟡 ${stats.wt.needPhoto} • 🟢 ${stats.wt.ok}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">Sắp quá hạn (≤ 1 ngày)</div><div class="s42-kpi-val" style="color:#c62828;">${stats.urgentCount}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">Top lỗi phổ biến</div><div style="font-size:12px;margin-top:4px;">${stats.topRules.slice(0, 3).map((x) => `${esc(x.ruleId)} (${x.count})`).join(', ') || '--'}</div></div>
+      </div>
+
+      <div class="s42-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <div>
+            <strong>📚 Bài học cấp 2 – Quét lịch sử trả về / khóa (6 tháng)</strong>
+            <div style="font-size:12px;color:#64748b;">Tự lọc comment cấp 2 / VF / BHTC / hậu kiểm và cảnh báo "Lỗi mới – cần bổ sung rule".</div>
+          </div>
+          <button class="s42-btn primary" id="s42-btn-scan-tier2" type="button">🔍 Quét 6 tháng lịch sử cấp 2</button>
+        </div>
+
+        ${
+          liveLessons
+            ? `<div class="s42-table-wrap" style="margin-bottom:12px;">
+                <table class="s42-table">
+                  <thead><tr><th>Nhóm lỗi</th><th>Số lần</th><th>Ví dụ mã WC/WT</th><th>CVDV</th><th>Comment gốc</th><th>Rule tương ứng</th></tr></thead>
+                  <tbody>
+                    ${liveLessons.rows
+                      .map(
+                        (r) =>
+                          `<tr>
+                            <td>${r.isNewRuleNeeded ? `<span class="s42-pill red">${esc(r.group)}</span>` : `<strong>${esc(r.group)}</strong>`}</td>
+                            <td><strong>${r.count}</strong></td>
+                            <td><code>${esc(r.examples.join(', '))}</code></td>
+                            <td>${esc(r.cvdvs.join(', '))}</td>
+                            <td style="font-size:11.5px;">${esc(r.rawComments.join(' | '))}</td>
+                            <td><code>${esc(r.ruleId)}</code></td>
+                          </tr>`
+                      )
+                      .join('') || '<tr><td colspan="6">Không tìm thấy lượt trả về cấp 2 nào trong 6 tháng gần nhất.</td></tr>'}
+                  </tbody>
+                </table>
+              </div>`
+            : ''
+        }
+
+        <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">Bài học thực tế S42001 đã seed sẵn vào bộ rule:</div>
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Loại</th><th>Rule</th><th>Lỗi cấp 2 ghi nhận</th><th>Ví dụ mã</th></tr></thead>
+            <tbody>
+              ${seeded
+                .map(
+                  (c) =>
+                    `<tr><td><span class="s42-pill blue">${esc(c.type)}</span></td><td><code>${esc(c.ruleId)}</code></td><td>${esc(c.issue)}</td><td><code>${esc((c.codes || []).join(', '))}</code></td></tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderConfigTab() {
+    return `
+      <div class="s42-card">
+        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá &amp; tự động quét (lưu cục bộ trên trình duyệt)</strong>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:12px;">
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Đơn giá A1 từ km 11 (đ/km, trước VAT)</label>
+            <input id="s42-cfg-a1" type="number" step="1000" min="0" value="${state.a1 !== null ? esc(state.a1) : ''}" placeholder="VD: 25000" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Chu kỳ tự động quét (phút)</label>
+            <input id="s42-cfg-poll" type="number" step="1" min="1" max="60" value="${esc(state.autoPollMinutes)}" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div style="grid-column:1/-1;">
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Ngày lễ áp dụng D = 2 (YYYY-MM-DD, cách nhau dấu phẩy)</label>
+            <input id="s42-cfg-holidays" type="text" value="${esc((state.holidays || []).join(', '))}" placeholder="VD: 2026-01-01, 2026-04-30, 2026-05-01, 2026-09-02" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+        </div>
+        <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="s42-btn primary" id="s42-cfg-save" type="button">💾 Lưu cấu hình &amp; tính lại</button>
+        </div>
+      </div>
+
+      <div class="s42-card">
+        <strong style="font-size:14px;">🔎 Công cụ Bước 0 – Dump Sample Schema (ẩn PII)</strong>
+        <p style="font-size:12.5px;color:#64748b;margin:4px 0 10px;">
+          Nếu có trường nào báo "KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay", bấm chạy công cụ này để xuất cây key/kiểu dữ liệu JSON (đã ẩn toàn bộ SĐT/CCCD/tên KH) gửi lại để tinh chỉnh mapping chính xác 100%.
+        </p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <button class="s42-btn" id="s42-btn-dump-sample" type="button">▶ Chạy dumpSample()</button>
+          <button class="s42-btn" id="s42-btn-copy-dump" type="button" ${state.lastDumpJson ? '' : 'disabled'}>📋 Copy JSON Schema</button>
+        </div>
+        <textarea id="s42-dump-out" class="s42-zalo-box" rows="8" readonly placeholder="Kết quả schema JSON Bước 0 sẽ hiển thị tại đây...">${esc(state.lastDumpJson)}</textarea>
+      </div>
+    `;
+  }
+
+  function renderActiveTab() {
+    const wcCnt = state.lastScan ? state.lastScan.wcResults.length : 0;
+    const wtCnt = state.lastScan ? state.lastScan.wtResults.length : 0;
+    overlay.querySelector('#s42-cnt-wc').textContent = String(wcCnt);
+    overlay.querySelector('#s42-cnt-wt').textContent = String(wtCnt);
+
+    overlay.querySelectorAll('.s42-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
+    });
+
+    if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
+    else if (state.activeTab === 'wc') bodyEl.innerHTML = renderWcTab();
+    else if (state.activeTab === 'wt') bodyEl.innerHTML = renderWtTab();
+    else if (state.activeTab === 'overview') bodyEl.innerHTML = renderOverviewTab();
+    else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
+
+    bindDynamicEvents();
+  }
+
+  function bindDynamicEvents() {
+    // Zalo tab events
+    const incYellow = bodyEl.querySelector('#s42-zalo-include-yellow');
+    if (incYellow) {
+      incYellow.addEventListener('change', () => {
+        state.includeNeedPhotoInZalo = incYellow.checked;
+        persistState();
+        renderActiveTab();
+      });
+    }
+
+    bodyEl.querySelectorAll('.s42-copy-cvdv-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = btn.getAttribute('data-idx');
+        const ta = bodyEl.querySelector(`#s42-zalo-ta-${idx}`);
+        if (ta) {
+          await copyClipboard(ta.value);
+          toast('Đã copy tin nhắn Zalo cho CVDV!');
+        }
+      });
+    });
+
+    const copyAllZalo = bodyEl.querySelector('#s42-copy-all-zalo');
+    if (copyAllZalo) {
+      copyAllZalo.addEventListener('click', async () => {
+        const boxes = Array.from(bodyEl.querySelectorAll('.s42-zalo-box'));
+        const joined = boxes.map((b) => b.value.trim()).filter(Boolean).join('\n\n---\n\n');
+        if (!joined) return toast('Không có tin nhắn nào để copy.');
+        await copyClipboard(joined);
+        toast(`Đã copy toàn bộ ${boxes.length} tin nhắn Zalo!`);
+      });
+    }
+
+    // Copy DMS Comment buttons
+    bodyEl.querySelectorAll('.s42-copy-comment').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await copyClipboard(btn.getAttribute('data-text') || '');
+        toast('Đã copy Comment trả về DMS!');
+      });
+    });
+
+    // WT Google Maps km inline input
+    bodyEl.querySelectorAll('.s42-km-input').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const code = inp.getAttribute('data-code');
+        const val = inp.value.trim();
+        if (val === '') delete state.gmapsKmByCode[code];
+        else state.gmapsKmByCode[code] = Number(val);
+        persistState();
+        recalculateWtByCode(code);
+        renderActiveTab();
+        toast(`Đã cập nhật km Google Maps cho ${code} và tính lại CPCH!`);
+      });
+    });
+
+    // WT 9-item photo checklist
+    bodyEl.querySelectorAll('.s42-wt-photo-chk').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const code = chk.getAttribute('data-code');
+        const pid = Number(chk.getAttribute('data-pid'));
+        const current = new Set(state.checkedPhotosByCode[code] || []);
+        if (chk.checked) current.add(pid);
+        else current.delete(pid);
+        state.checkedPhotosByCode[code] = Array.from(current).sort((a, b) => a - b);
+        persistState();
+        recalculateWtByCode(code);
+        renderActiveTab();
+      });
+    });
+
+    // Tier-2 6-month history scan
+    const scanT2Btn = bodyEl.querySelector('#s42-btn-scan-tier2');
+    if (scanT2Btn) {
+      scanT2Btn.addEventListener('click', async () => {
+        scanT2Btn.disabled = true;
+        statusEl.textContent = 'Đang quét 6 tháng lịch sử trả về cấp 2...';
+        try {
+          state.tier2Live = await scanTier2History({
+            config: getEffectiveConfig(),
+            onProgress: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          statusEl.textContent = `Quét xong lịch sử cấp 2 (${state.tier2Live.totalRejectEvents} lượt trả về/khóa).`;
+          renderActiveTab();
+        } catch (err) {
+          statusEl.textContent = 'Lỗi quét lịch sử cấp 2: ' + err.message;
+        } finally {
+          scanT2Btn.disabled = false;
+        }
+      });
+    }
+
+    // Config save
+    const saveCfgBtn = bodyEl.querySelector('#s42-cfg-save');
+    if (saveCfgBtn) {
+      saveCfgBtn.addEventListener('click', () => {
+        const a1Raw = bodyEl.querySelector('#s42-cfg-a1').value.trim();
+        const pollRaw = Number(bodyEl.querySelector('#s42-cfg-poll').value) || 5;
+        const holRaw = bodyEl.querySelector('#s42-cfg-holidays').value
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+        state.a1 = a1Raw !== '' ? Number(a1Raw) : null;
+        state.autoPollMinutes = Math.max(1, Math.min(60, pollRaw));
+        state.holidays = holRaw;
+        persistState();
+        setupAutoPoll();
+
+        if (state.lastScan) {
+          for (const wt of state.lastScan.wtResults) {
+            recalculateWtByCode(wt.code);
+          }
+        }
+        toast('Đã lưu cấu hình và tính lại toàn bộ WT!');
+      });
+    }
+
+    // Step 0 Dump Sample button
+    const dumpBtn = bodyEl.querySelector('#s42-btn-dump-sample');
+    if (dumpBtn) {
+      dumpBtn.addEventListener('click', async () => {
+        dumpBtn.disabled = true;
+        statusEl.textContent = 'Đang chạy dumpSample() Bước 0...';
+        try {
+          const rep = await dumpSample({
+            baseUrl: CONFIG.api.baseUrl,
+            onLog: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          state.lastDumpJson = JSON.stringify(rep, null, 2);
+          renderActiveTab();
+          toast('Xong dumpSample() – đã ẩn toàn bộ PII!');
+        } catch (err) {
+          statusEl.textContent = 'Lỗi dumpSample(): ' + err.message;
+        } finally {
+          dumpBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyDumpBtn = bodyEl.querySelector('#s42-btn-copy-dump');
+    if (copyDumpBtn) {
+      copyDumpBtn.addEventListener('click', async () => {
+        if (!state.lastDumpJson) return;
+        await copyClipboard(state.lastDumpJson);
+        toast('Đã copy JSON Schema Bước 0!');
+      });
+    }
+  }
+
+  async function runScan(mode = 'pending_l1', silent = false) {
+    if (state.isScanning) return;
+    state.isScanning = true;
+    updateFabBadge();
+    statusEl.textContent = mode === 'recent_5' ? 'Đang quét 5 WC + 5 WT gần nhất...' : 'Đang tự động kiểm tra lệnh chờ duyệt cấp 1...';
+
+    try {
+      const res = await scanLevel1Queue({
+        config: getEffectiveConfig(),
+        mode,
+        userInputs: {
+          gmapsKmByCode: state.gmapsKmByCode,
+          checkedPhotosByCode: state.checkedPhotosByCode,
+          a1: state.a1,
+        },
+        onProgress: (msg) => {
+          statusEl.textContent = msg;
+        },
+      });
+      state.lastScan = res;
+      const errNote = res.errors.length > 0 ? ` • ${res.errors.length} cảnh báo API` : '';
+      statusEl.textContent = `Cập nhật lúc ${new Date().toLocaleTimeString('vi-VN')}: ${res.wcResults.length} WC + ${res.wtResults.length} WT${errNote}`;
+      if (!silent) toast(`Đã kiểm tra xong: ${res.wcResults.length} WC & ${res.wtResults.length} WT`);
+    } catch (err) {
+      statusEl.textContent = 'Lỗi kết nối DMS: ' + err.message;
+      if (!silent) toast('Lỗi quét DMS: ' + err.message);
+    } finally {
+      state.isScanning = false;
+      updateFabBadge();
+      renderActiveTab();
+    }
+  }
+
+  function setupAutoPoll() {
+    if (state.pollTimerId) {
+      clearInterval(state.pollTimerId);
+      state.pollTimerId = null;
+    }
+    if (state.autoPollEnabled) {
+      state.pollTimerId = setInterval(() => {
+        if (!document.hidden) runScan('pending_l1', true);
+      }, state.autoPollMinutes * 60 * 1000);
+    }
+  }
+
+  // Static listeners
+  fab.addEventListener('click', () => {
+    overlay.style.display = 'flex';
+    renderActiveTab();
+    if (!state.lastScan && !state.isScanning) {
+      runScan('pending_l1', false);
+    }
+  });
+
+  overlay.querySelector('#s42-btn-close').addEventListener('click', () => {
+    overlay.style.display = 'none';
+  });
+
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) overlay.style.display = 'none';
+  });
+
+  overlay.querySelectorAll('.s42-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.getAttribute('data-tab');
+      renderActiveTab();
+    });
+  });
+
+  overlay.querySelector('#s42-btn-scan-l1').addEventListener('click', () => runScan('pending_l1', false));
+  overlay.querySelector('#s42-btn-scan-recent').addEventListener('click', () => runScan('recent_5', false));
+
+  overlay.querySelector('#s42-autopoll-chk').addEventListener('change', (e) => {
+    state.autoPollEnabled = e.target.checked;
+    persistState();
+    setupAutoPoll();
+    toast(state.autoPollEnabled ? `Đã bật tự động quét mỗi ${state.autoPollMinutes} phút.` : 'Đã tắt tự động quét định kỳ.');
+  });
+
+  overlay.querySelector('#s42-btn-copy-tsv').addEventListener('click', async () => {
+    if (!state.lastScan) return toast('Chưa có dữ liệu để copy.');
+    const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+    await copyClipboard(buildTsvTable(all));
+    toast(`Đã copy bảng TSV (${all.length} dòng) để dán Excel/Zalo!`);
+  });
+
+  // Xuất Excel bằng SheetJS (chỉ tải & xuất khi người dùng chủ động bấm)
+  overlay.querySelector('#s42-btn-export-xlsx').addEventListener('click', async () => {
+    if (!state.lastScan) return toast('Chưa có dữ liệu để xuất Excel.');
+    statusEl.textContent = 'Đang tạo file Excel...';
+    try {
+      const XLSX = await loadSheetJsOnDemand();
+      const all = [...state.lastScan.wcResults, ...state.lastScan.wtResults];
+      const rows = buildReportRows(all).map((r) => ({
+        STT: r.stt,
+        'Loại': r.type,
+        'Mã đề xuất': r.code,
+        'Mã WO': r.workOrderNumber,
+        'Biển số': r.licensePlate,
+        VIN: r.vin,
+        'CVDV (họ tên đầy đủ)': r.cvdvFullName,
+        'Số tiền đề xuất': r.proposedAmount,
+        'Số tiền đúng (WT)': r.expectedAmount,
+        'Hạn còn': r.remainingDays,
+        'Kết luận': r.verdict,
+        'Lỗi phát hiện': r.errorsText,
+        'Cần chỉnh sửa': r.fixText,
+        'Comment trả về DMS': r.returnComment,
+      }));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'CheckCap1');
+
+      const zaloRows = groupMessagesByCvdv(all, { includeNeedPhoto: state.includeNeedPhotoInZalo }).map((g) => ({
+        'CVDV (họ tên đầy đủ)': g.cvdvFullName,
+        'Số đề xuất cần sửa': g.count,
+        'Tin nhắn Zalo soạn sẵn': g.zaloMessage,
+      }));
+      if (zaloRows.length > 0) {
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(zaloRows), 'NhanZaloCVDV');
+      }
+
+      XLSX.writeFile(wb, `S42001-CheckCap1-${new Date().toISOString().slice(0, 10)}.xlsx`);
+      statusEl.textContent = 'Đã xuất file Excel thành công.';
+      toast('Đã tải xuống file Excel!');
+    } catch (err) {
+      statusEl.textContent = 'Lỗi xuất Excel: ' + err.message;
+      toast('Lỗi xuất Excel: ' + err.message);
+    }
+  });
+
+  // Expose helper trên window
+  window.dumpSample = (opts = {}) => dumpSample({ baseUrl: CONFIG.api.baseUrl, ...opts });
+  window.__S42001_RUN_SCAN = (mode = 'pending_l1') => runScan(mode, false);
+
+  // Tự động quét nhẹ ngay sau khi DMS tải xong (delay 2.5s để SPA DMS ổn định cookie)
+  setupAutoPoll();
+  setTimeout(() => {
+    runScan('pending_l1', true);
+  }, 2500);
+}
