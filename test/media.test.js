@@ -1,0 +1,148 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { SEVERITY, VERDICT } from '../src/config.js';
+import {
+  applyManualMediaDefects,
+  collectClaimMedia,
+  extractMediaItems,
+  parseGeminiInspectionResponse,
+  runGeminiImageInspection,
+} from '../src/media.js';
+import { buildDmsReturnComment, groupMessagesByCvdv } from '../src/report.js';
+
+test('extractMediaItems recursively discovers nested images, videos, and PDFs in DTR & WC', () => {
+  const mockDtr = {
+    id: 'dtr-1',
+    dtcFiles: [{ fileName: 'dtc_vin.png', fileUrl: 'https://cdn.vinfast.com/dtr/dtc_vin.png' }],
+    symptomVideos: ['https://cdn.vinfast.com/dtr/tieng_keu.mp4'],
+    nested: {
+      afterRepairPhotos: [{ name: 'after.jpg', url: 'https://cdn.vinfast.com/dtr/after.jpg', mimeType: 'image/jpeg' }],
+    },
+  };
+  const mockWc = {
+    id: 'wc-1',
+    attachments: [{ fileName: 'quyet_toan.pdf', fileUrl: 'https://cdn.vinfast.com/wc/quyet_toan.pdf' }],
+  };
+
+  const dtrMedia = extractMediaItems(mockDtr, 'DTR');
+  assert.equal(dtrMedia.length, 3);
+  assert.equal(dtrMedia.filter((m) => m.kind === 'image').length, 2);
+  assert.equal(dtrMedia.filter((m) => m.kind === 'video').length, 1);
+
+  const combined = collectClaimMedia({
+    entityType: 'WC',
+    record: { techReport: mockDtr, raw: mockWc },
+  });
+  assert.equal(combined.summary.total, 4);
+  assert.equal(combined.summary.images, 2);
+  assert.equal(combined.summary.videos, 1);
+  assert.equal(combined.summary.pdfs, 1);
+  assert.equal(combined.summary.bySource.DTR, 3);
+  assert.equal(combined.summary.bySource.WC, 1);
+});
+
+test('applyManualMediaDefects syncs ticked photo defects straight into DMS Comment and Zalo CVDV message', () => {
+  const baseEval = {
+    entityType: 'WT',
+    code: 'S42001-WT-26-12-0001',
+    workOrderNumber: 'WO-001',
+    licensePlate: '66A-123.45',
+    vin: 'RLLV2A00000000001',
+    cvdvFullName: 'Lê Hồ Hồng Phúc',
+    verdict: VERDICT.NEED_PHOTO,
+    findings: [{ ruleId: 'WT-10', severity: SEVERITY.YELLOW, message: 'Cần xem ảnh' }],
+  };
+
+  const updated = applyManualMediaDefects(baseEval, {
+    defectIds: ['wt_bad_odo_photo', 'wt_missing_3_signatures'],
+    customNotes: ['Ảnh nhận diện XDV bị mờ'],
+    freeNote: '',
+  });
+
+  assert.equal(updated.verdict, VERDICT.NOT_OK);
+  const comment = buildDmsReturnComment(updated);
+  assert.match(comment, /ODO/);
+  assert.match(comment, /3 chữ ký/);
+  assert.match(comment, /Ảnh nhận diện XDV bị mờ/);
+
+  const zalo = groupMessagesByCvdv([updated]);
+  assert.equal(zalo.length, 1);
+  assert.equal(zalo[0].cvdvFullName, 'Lê Hồ Hồng Phúc');
+  assert.match(zalo[0].zaloMessage, /Lê Hồ Hồng Phúc/);
+  assert.match(zalo[0].zaloMessage, /3 chữ ký/);
+});
+
+test('parseGeminiInspectionResponse strictly enforces YELLOW advisory-only warnings', () => {
+  const mockApiResp = {
+    candidates: [
+      {
+        content: {
+          parts: [
+            {
+              text: '```json\n{"summary":"Thấy ảnh đồng hồ hiển thị Trip A 125km thay vì ODO và biên bản mới có 2 chữ ký.","odoReadFromPhoto":"Trip A 125","isTripInsteadOfOdo":true,"signaturesCount":2,"warnings":[{"ruleId":"WT-05","issue":"Ảnh chụp Trip A không phải ODO","suggestedFix":"Chụp lại ảnh ODO rõ nét"}]}\n```',
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  const parsed = parseGeminiInspectionResponse(mockApiResp);
+  assert.equal(parsed.advisoryOnly, true);
+  assert.equal(parsed.isTripInsteadOfOdo, true);
+  assert.equal(parsed.signaturesCount, 2);
+  assert.equal(parsed.warnings.length, 1);
+  assert.equal(parsed.warnings[0].severity, SEVERITY.YELLOW);
+});
+
+test('runGeminiImageInspection sends selected images to Gemini and returns advisory warnings', async () => {
+  let calledUrl = '';
+  const mockFetch = async (url) => {
+    calledUrl = url;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    summary: 'Đã đọc 1 ảnh DTC trên DTR.',
+                    odoReadFromPhoto: null,
+                    isTripInsteadOfOdo: false,
+                    dtcPhotoHasVinAndDate: false,
+                    signaturesCount: null,
+                    warnings: [
+                      {
+                        ruleId: 'WC-07',
+                        issue: 'Ảnh DTC không thấy rõ VIN và ngày giờ',
+                        suggestedFix: 'Bổ sung ảnh DTC thấy đủ VIN và ngày giờ.',
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    };
+  };
+
+  const res = await runGeminiImageInspection({
+    apiKey: 'TEST_KEY_123',
+    model: 'gemini-2.5-flash',
+    evalResult: { entityType: 'WC', code: 'WC-1', licensePlate: '66A-999.99', vin: 'RLLV1', record: {} },
+    imageItems: [{ kind: 'image', source: 'DTR', section: 'dtcFiles', name: 'dtc.png', url: 'https://cdn.vf/dtc.png' }],
+    fetchFn: mockFetch,
+    imageToBase64Fn: async () => ({ mimeType: 'image/jpeg', data: 'AAAA' }),
+  });
+
+  assert.ok(calledUrl.includes('generativelanguage.googleapis.com'));
+  assert.equal(res.inspectedCount, 1);
+  assert.equal(res.advisoryOnly, true);
+  assert.equal(res.dtcPhotoHasVinAndDate, false);
+  assert.equal(res.warnings[0].severity, SEVERITY.YELLOW);
+});

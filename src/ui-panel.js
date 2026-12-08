@@ -6,6 +6,8 @@
  * - Nút nổi "🔍 Check cấp 1" hiển thị badge số lượng cần sửa / sắp quá hạn.
  * - Tab mặc định "💬 Nhắn CVDV (Zalo)": gom theo HỌ TÊN ĐẦY ĐỦ từng CVDV, bấm 1 nút Copy là dán Zalo gửi ngay.
  * - Tab WC, Tab WT (có link Google Maps + ô nhập km Google Maps tự tính lại + checklist 9 mục ảnh),
+ *   xem nhanh ảnh/video của cả WC, DTR & WT ngay trong panel + Quick-Tick lỗi ảnh tự cộng vào Zalo/DMS,
+ *   tùy chọn "🤖 AI soi ảnh (Gemini API)" (chỉ gợi ý 🟡, không tự kết luận ĐỦ),
  *   Copy TSV, Xuất Excel (SheetJS cdnjs chỉ tải khi bấm), Tab Tổng quan & Bài học cấp 2, Tab Cấu hình & Bước 0.
  */
 
@@ -21,6 +23,12 @@ import {
 } from './report.js';
 import { scanLevel1Queue, scanTier2History } from './scanner.js';
 import { dumpSample } from './dump-sample.js';
+import {
+  QUICK_PHOTO_DEFECTS,
+  applyManualMediaDefects,
+  collectClaimMedia,
+  runGeminiImageInspection,
+} from './media.js';
 
 const STORAGE_STATE_KEY = 's42001_l1_assistant_state_v1';
 const SHEETJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
@@ -98,10 +106,16 @@ export function mountLevel1Assistant(CONFIG) {
     holidays: Array.isArray(saved.holidays) ? saved.holidays : CONFIG?.wt?.holidays || [],
     gmapsKmByCode: saved.gmapsKmByCode || {},
     checkedPhotosByCode: saved.checkedPhotosByCode || {},
+    mediaDefectsByCode: saved.mediaDefectsByCode || {},
+    geminiApiKey: String(saved.geminiApiKey || ''),
+    geminiModel: String(saved.geminiModel || 'gemini-2.5-flash'),
+    aiReportsByCode: {},
     lastScan: null,
     tier2Live: null,
     lastDumpJson: '',
     pollTimerId: null,
+    activeMediaCode: null,
+    activeMediaType: null,
   };
 
   function getEffectiveConfig() {
@@ -124,7 +138,39 @@ export function mountLevel1Assistant(CONFIG) {
       holidays: state.holidays,
       gmapsKmByCode: state.gmapsKmByCode,
       checkedPhotosByCode: state.checkedPhotosByCode,
+      mediaDefectsByCode: state.mediaDefectsByCode,
+      geminiApiKey: state.geminiApiKey,
+      geminiModel: state.geminiModel,
     });
+  }
+
+  function findEvalResult(entityType, code) {
+    if (!state.lastScan) return null;
+    const list = entityType === 'WC' ? state.lastScan.wcResults : state.lastScan.wtResults;
+    return list.find((r) => r.code === code) || null;
+  }
+
+  function replaceEvalResult(entityType, code, updated) {
+    if (!state.lastScan) return;
+    const list = entityType === 'WC' ? state.lastScan.wcResults : state.lastScan.wtResults;
+    const idx = list.findIndex((r) => r.code === code);
+    if (idx !== -1) list[idx] = updated;
+  }
+
+  function getManualMediaState(code) {
+    if (!state.mediaDefectsByCode[code]) {
+      state.mediaDefectsByCode[code] = { defectIds: [], customNotes: [], freeNote: '' };
+    }
+    return state.mediaDefectsByCode[code];
+  }
+
+  function reapplyManualMedia(entityType, code) {
+    const current = findEvalResult(entityType, code);
+    if (!current) return null;
+    const updated = applyManualMediaDefects(current, getManualMediaState(code));
+    replaceEvalResult(entityType, code, updated);
+    updateFabBadge();
+    return updated;
   }
 
   // Inject scoped CSS
@@ -152,11 +198,11 @@ export function mountLevel1Assistant(CONFIG) {
       padding: 16px; font-family: system-ui, -apple-system, sans-serif;
     }
     #s42001-l1-modal {
-      width: min(1240px, 98vw); height: min(88vh, 860px);
+      width: min(1260px, 98vw); height: min(89vh, 880px);
       background: #f4f6fa; color: #0f1f33; border-radius: 14px;
       box-shadow: 0 22px 60px rgba(0, 0, 0, 0.35);
       display: flex; flex-direction: column; overflow: hidden;
-      border: 1px solid #cbd5e1;
+      border: 1px solid #cbd5e1; position: relative;
     }
     .s42-head {
       background: #0d1f36; color: #fff; padding: 12px 18px;
@@ -182,9 +228,11 @@ export function mountLevel1Assistant(CONFIG) {
       text-decoration: none;
     }
     .s42-btn:hover { background: #f1f5f9; }
+    .s42-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .s42-btn.primary { background: #1464f4; border-color: #1464f4; color: #fff; }
     .s42-btn.primary:hover { background: #0e4fd1; }
     .s42-btn.ok { background: #0d8a55; border-color: #0d8a55; color: #fff; }
+    .s42-btn.warn { background: #b46908; border-color: #b46908; color: #fff; }
     .s42-card {
       background: #fff; border: 1px solid #dce4ef; border-radius: 10px;
       padding: 14px 16px; margin-bottom: 12px;
@@ -213,13 +261,57 @@ export function mountLevel1Assistant(CONFIG) {
       font-size: 12px; color: #475569; display: flex; justify-content: space-between; align-items: center; gap: 10px;
     }
     .s42-toast {
-      position: fixed; right: 24px; bottom: 76px; z-index: 1000000;
+      position: fixed; right: 24px; bottom: 76px; z-index: 1000002;
       background: #0f172a; color: #fff; padding: 9px 14px; border-radius: 8px;
       font-size: 12.5px; font-weight: 600; display: none; box-shadow: 0 8px 20px rgba(0,0,0,0.3);
     }
     .s42-km-input {
       width: 78px; padding: 4px 6px; border: 1px solid #94a3b8; border-radius: 6px;
       font-size: 12.5px; font-weight: 600;
+    }
+    /* Inline Media & DTR Viewer Drawer */
+    #s42-media-drawer {
+      display: none; position: absolute; inset: 0; z-index: 30;
+      background: #f4f6fa; flex-direction: column;
+    }
+    .s42-media-split {
+      flex: 1; display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px;
+      overflow: hidden; padding: 14px 16px;
+    }
+    .s42-media-col { overflow: auto; padding-right: 4px; }
+    .s42-thumb-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px;
+    }
+    .s42-thumb-card {
+      background: #fff; border: 1px solid #dce4ef; border-radius: 10px; overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .s42-thumb-img {
+      width: 100%; height: 135px; object-fit: cover; cursor: zoom-in; background: #0f172a;
+    }
+    .s42-thumb-video {
+      width: 100%; height: 135px; background: #0f172a;
+    }
+    .s42-thumb-meta {
+      padding: 6px 8px; font-size: 11px; color: #334155; display: flex; flex-direction: column; gap: 3px;
+    }
+    .s42-chk-row {
+      display: flex; gap: 8px; align-items: flex-start; padding: 7px 9px;
+      border-radius: 7px; border: 1px solid #e2e8f0; background: #f8fafc;
+      margin-bottom: 6px; font-size: 12px; cursor: pointer;
+    }
+    .s42-chk-row input { margin-top: 2px; flex-shrink: 0; }
+    #s42-lightbox {
+      display: none; position: fixed; inset: 0; z-index: 1000001;
+      background: rgba(2, 6, 23, 0.88); align-items: center; justify-content: center;
+      flex-direction: column; padding: 20px; gap: 10px;
+    }
+    #s42-lightbox img {
+      max-width: 94vw; max-height: 84vh; border-radius: 8px; box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+    }
+    @media (max-width: 900px) {
+      .s42-media-split { grid-template-columns: 1fr; overflow: auto; }
+      .s42-media-col { overflow: visible; }
     }
   `;
   document.head.appendChild(style);
@@ -235,13 +327,32 @@ export function mountLevel1Assistant(CONFIG) {
   toastEl.className = 's42-toast';
   document.body.appendChild(toastEl);
 
+  const lightbox = document.createElement('div');
+  lightbox.id = 's42-lightbox';
+  lightbox.innerHTML = `
+    <div style="color:#e2e8f0;font-size:13px;font-weight:600;" id="s42-lightbox-caption"></div>
+    <img id="s42-lightbox-img" alt="Zoom ảnh kiểm tra" />
+    <button class="s42-btn" id="s42-lightbox-close" type="button">✕ Đóng ảnh (ESC)</button>
+  `;
+  document.body.appendChild(lightbox);
+
+  function closeLightbox() {
+    lightbox.style.display = 'none';
+  }
+  lightbox.addEventListener('click', (e) => {
+    if (e.target === lightbox || e.target.id === 's42-lightbox-close') closeLightbox();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && lightbox.style.display === 'flex') closeLightbox();
+  });
+
   function toast(msg) {
     toastEl.textContent = msg;
     toastEl.style.display = 'block';
     clearTimeout(toast._t);
     toast._t = setTimeout(() => {
       toastEl.style.display = 'none';
-    }, 2400);
+    }, 2600);
   }
 
   // Create Overlay Modal
@@ -252,7 +363,7 @@ export function mountLevel1Assistant(CONFIG) {
       <div class="s42-head">
         <div>
           <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – XDV VinFast S42001</div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra lệnh chờ cấp 1 • Copy 1 nút gửi Zalo nhắc CVDV</div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
@@ -277,6 +388,8 @@ export function mountLevel1Assistant(CONFIG) {
 
       <div class="s42-body" id="s42-body"></div>
 
+      <div id="s42-media-drawer"></div>
+
       <div class="s42-status-bar">
         <span id="s42-status-text">Sẵn sàng quét dữ liệu DMS...</span>
         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
@@ -289,6 +402,7 @@ export function mountLevel1Assistant(CONFIG) {
   document.body.appendChild(overlay);
 
   const bodyEl = overlay.querySelector('#s42-body');
+  const mediaDrawerEl = overlay.querySelector('#s42-media-drawer');
   const statusEl = overlay.querySelector('#s42-status-text');
   const fabBadge = fab.querySelector('#s42-fab-badge');
 
@@ -322,7 +436,7 @@ export function mountLevel1Assistant(CONFIG) {
     const idx = state.lastScan.wtResults.findIndex((r) => r.code === code);
     if (idx === -1) return;
     const oldRes = state.lastScan.wtResults[idx];
-    const updated = evaluateWtClaim(
+    const baseEval = evaluateWtClaim(
       oldRes.record,
       {
         gmapsKm: state.gmapsKmByCode[code],
@@ -331,7 +445,8 @@ export function mountLevel1Assistant(CONFIG) {
       },
       getEffectiveConfig()
     );
-    state.lastScan.wtResults[idx] = updated;
+    const manualMedia = state.mediaDefectsByCode[code];
+    state.lastScan.wtResults[idx] = manualMedia ? applyManualMediaDefects(baseEval, manualMedia) : baseEval;
     updateFabBadge();
   }
 
@@ -341,6 +456,317 @@ export function mountLevel1Assistant(CONFIG) {
     return `<span class="s42-pill green">🟢 ${esc(verdict)}</span>`;
   }
 
+  // ===== INLINE MEDIA & DTR VIEWER + GEMINI AI =====
+  function closeMediaDrawer() {
+    state.activeMediaCode = null;
+    state.activeMediaType = null;
+    mediaDrawerEl.style.display = 'none';
+    mediaDrawerEl.innerHTML = '';
+    renderActiveTab();
+  }
+
+  function openMediaDrawer(entityType, code) {
+    state.activeMediaType = entityType;
+    state.activeMediaCode = code;
+    renderMediaDrawer();
+    mediaDrawerEl.style.display = 'flex';
+  }
+
+  function renderMediaDrawer() {
+    const evalRes = findEvalResult(state.activeMediaType, state.activeMediaCode);
+    if (!evalRes) return closeMediaDrawer();
+
+    const { items: mediaItems, summary } = collectClaimMedia(evalRes);
+    const manual = getManualMediaState(evalRes.code);
+    const defectCatalog = QUICK_PHOTO_DEFECTS[evalRes.entityType] || [];
+    const aiReport = state.aiReportsByCode[evalRes.code] || null;
+    const commentNow = buildDmsReturnComment(evalRes);
+
+    const imageItems = mediaItems.filter((m) => m.kind === 'image');
+    const sourceBadges = Object.entries(summary.bySource)
+      .map(([src, cnt]) => `<span class="s42-pill blue">${esc(src)}: ${cnt} file</span>`)
+      .join(' ');
+
+    const galleryHtml =
+      mediaItems.length === 0
+        ? `<div class="s42-card" style="color:#c62828;">
+            Không đọc thấy link ảnh/video nào trong JSON của ${esc(evalRes.code)}${evalRes.entityType === 'WC' ? ' và DTR' : ''}.
+            Hãy kiểm tra trực tiếp trên DMS hoặc chạy <strong>Bước 0 dumpSample()</strong> trong tab Cấu hình để kiểm tra tên trường ảnh của DMS.
+          </div>`
+        : `<div class="s42-thumb-grid">
+            ${mediaItems
+              .map((m, i) => {
+                const imgIdx = imageItems.findIndex((x) => x.url === m.url);
+                const checkedAi = imgIdx !== -1 && imgIdx < 6 ? 'checked' : '';
+                if (m.kind === 'image') {
+                  return `
+                    <div class="s42-thumb-card">
+                      <img class="s42-thumb-img s42-zoomable" src="${esc(m.url)}" data-caption="[${esc(m.source)} / ${esc(m.section)}] ${esc(m.name)}" alt="${esc(m.name)}" loading="lazy" />
+                      <div class="s42-thumb-meta">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                          <span class="s42-pill blue">${esc(m.source)}</span>
+                          <label style="cursor:pointer;font-size:10.5px;color:#475569;" title="Chọn gửi ảnh này cho AI soi">
+                            <input type="checkbox" class="s42-ai-pick-img" data-url="${esc(m.url)}" ${checkedAi} /> AI soi
+                          </label>
+                        </div>
+                        <div style="font-weight:600;word-break:break-word;">${esc(m.section)}</div>
+                        <div style="color:#64748b;word-break:break-all;">${esc(m.name)}</div>
+                      </div>
+                    </div>`;
+                }
+                if (m.kind === 'video') {
+                  return `
+                    <div class="s42-thumb-card">
+                      <video class="s42-thumb-video" src="${esc(m.url)}" controls preload="metadata"></video>
+                      <div class="s42-thumb-meta">
+                        <span class="s42-pill yellow">${esc(m.source)} • VIDEO</span>
+                        <div style="font-weight:600;word-break:break-word;">${esc(m.section)}</div>
+                        <div style="color:#64748b;word-break:break-all;">${esc(m.name)}</div>
+                      </div>
+                    </div>`;
+                }
+                return `
+                  <div class="s42-thumb-card" style="padding:10px;justify-content:space-between;">
+                    <div>
+                      <span class="s42-pill blue">${esc(m.source)} • ${esc(m.kind.toUpperCase())}</span>
+                      <div style="font-weight:600;margin-top:6px;word-break:break-word;">${esc(m.section)}</div>
+                      <div style="font-size:11px;color:#64748b;margin-top:2px;word-break:break-all;">${esc(m.name)}</div>
+                    </div>
+                    <a class="s42-btn" style="margin-top:8px;justify-content:center;" href="${esc(m.url)}" target="_blank" rel="noopener">Mở file trên tab mới</a>
+                  </div>`;
+              })
+              .join('')}
+          </div>`;
+
+    const quickDefectsHtml = defectCatalog
+      .map(
+        (d) => `
+        <label class="s42-chk-row">
+          <input type="checkbox" class="s42-media-defect-chk" data-did="${esc(d.id)}" ${manual.defectIds.includes(d.id) ? 'checked' : ''} />
+          <span><span class="s42-pill red">${esc(d.ruleId)}</span> ${esc(d.label)}</span>
+        </label>`
+      )
+      .join('');
+
+    const customNotesHtml =
+      manual.customNotes.length > 0
+        ? `<div style="margin-top:8px;">
+            <div style="font-size:11.5px;font-weight:700;color:#475569;margin-bottom:4px;">Lỗi đã thêm từ gợi ý AI:</div>
+            ${manual.customNotes
+              .map(
+                (n, idx) =>
+                  `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;background:#fdecec;border:1px solid #f5bcbc;padding:5px 8px;border-radius:6px;margin-bottom:4px;font-size:11.5px;">
+                    <span>${esc(n)}</span>
+                    <button class="s42-btn s42-rm-custom-note" data-idx="${idx}" type="button" style="padding:2px 6px;font-size:11px;">✕</button>
+                  </div>`
+              )
+              .join('')}
+          </div>`
+        : '';
+
+    const aiBoxHtml = aiReport
+      ? `<div style="margin-top:10px;background:#fef5e7;border:1px solid #f6dcad;border-radius:8px;padding:10px;font-size:12px;">
+          <div style="font-weight:700;color:#92400e;margin-bottom:4px;">${esc(aiReport.severityLabel)}</div>
+          <div style="margin-bottom:6px;">${esc(aiReport.summary)}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;font-size:11.5px;">
+            <span><strong>ODO AI đọc:</strong> ${esc(aiReport.odoReadFromPhoto ?? 'Không thấy')}</span>
+            ${aiReport.isTripInsteadOfOdo ? '<span class="s42-pill red">⚠️ NGHI CHỤP TRIP A/B!</span>' : ''}
+            ${aiReport.signaturesCount !== null ? `<span><strong>Số chữ ký AI thấy:</strong> ${esc(aiReport.signaturesCount)}</span>` : ''}
+            ${aiReport.dtcPhotoHasVinAndDate !== null ? `<span><strong>DTC đủ VIN &amp; ngày giờ:</strong> ${aiReport.dtcPhotoHasVinAndDate ? 'Có' : 'Không rõ / Thiếu'}</span>` : ''}
+          </div>
+          ${
+            aiReport.warnings.length === 0
+              ? '<div style="color:#0d8a55;">AI chưa phát hiện bất thường rõ rệt trong các ảnh đã soi (anh vẫn cần tự xác nhận trước khi duyệt).</div>'
+              : aiReport.warnings
+                  .map(
+                    (w) => `
+                    <div style="background:#fff;border:1px solid #f6dcad;border-radius:6px;padding:7px 8px;margin-top:6px;">
+                      <div><span class="s42-pill yellow">${esc(w.ruleId)}</span> <strong>${esc(w.issue)}</strong></div>
+                      <div style="color:#475569;margin:3px 0;">→ ${esc(w.suggestedFix)}</div>
+                      <button class="s42-btn s42-promote-ai-warn" data-fix="${esc(w.suggestedFix)}" type="button" style="padding:3px 8px;font-size:11.5px;">+ Thêm vào lỗi trả về &amp; Zalo</button>
+                    </div>`
+                  )
+                  .join('')
+          }
+        </div>`
+      : '';
+
+    mediaDrawerEl.innerHTML = `
+      <div class="s42-head" style="background:#162a47;">
+        <div>
+          <div class="s42-head-title">👁️ Kiểm tra Ảnh / Video (${esc(evalRes.entityType)} ${esc(evalRes.code)} • ${esc(evalRes.licensePlate)})</div>
+          <div class="s42-head-sub">CVDV: <strong>${esc(evalRes.cvdvFullName)}</strong> • WO: ${esc(evalRes.workOrderNumber)} • ${summary.images} ảnh, ${summary.videos} video, ${summary.pdfs} PDF (xem trực tiếp, không tải về máy)</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          ${renderVerdictPill(evalRes.verdict)}
+          <button class="s42-btn primary" id="s42-media-copy-zalo" type="button">📋 Copy tin nhắn Zalo CVDV này</button>
+          <button class="s42-btn" id="s42-media-close" type="button">← Quay lại danh sách</button>
+        </div>
+      </div>
+
+      <div class="s42-media-split">
+        <div class="s42-media-col">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <strong style="font-size:13px;">Thư viện ảnh/video:</strong>
+              ${sourceBadges || '<span class="s42-pill red">0 file</span>'}
+            </div>
+            <span style="font-size:11.5px;color:#64748b;">Bấm vào ảnh để phóng to</span>
+          </div>
+          ${galleryHtml}
+        </div>
+
+        <div class="s42-media-col">
+          <div class="s42-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <strong style="font-size:13px;">🤖 AI soi ảnh (Gemini – chỉ gợi ý 🟡)</strong>
+                <div style="font-size:11px;color:#64748b;">Soi ODO/Trip, chữ ký biên bản, DTC có VIN &amp; ngày giờ (tối đa 6 ảnh đã tick)</div>
+              </div>
+              <button class="s42-btn warn" id="s42-btn-run-ai" type="button" ${imageItems.length === 0 ? 'disabled' : ''}>🤖 AI soi ảnh</button>
+            </div>
+            <div id="s42-ai-status" style="font-size:11.5px;color:#475569;margin-top:6px;">
+              ${state.geminiApiKey ? `Đang dùng model: <code>${esc(state.geminiModel)}</code>` : 'Chưa nhập Gemini API Key → bấm nút để chuyển sang tab Cấu hình nhập key.'}
+            </div>
+            ${aiBoxHtml}
+          </div>
+
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:8px;">☑️ Tick lỗi ảnh / DTR (tự cộng vào Comment DMS &amp; Zalo)</strong>
+            ${quickDefectsHtml}
+            ${customNotesHtml}
+            <div style="margin-top:8px;">
+              <label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:4px;">Ghi chú lỗi ảnh/video khác (tùy chọn):</label>
+              <input id="s42-media-free-note" type="text" value="${esc(manual.freeNote)}" placeholder="VD: Ảnh chụp mờ góc phải, bổ sung ảnh rõ biển số..." style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;" />
+            </div>
+          </div>
+
+          <div class="s42-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong style="font-size:12.5px;">Comment trả về DMS (đã cập nhật):</strong>
+              <button class="s42-btn" id="s42-media-copy-comment" type="button" style="padding:3px 8px;font-size:11.5px;">📋 Copy Comment</button>
+            </div>
+            <div style="font-family:ui-monospace,monospace;font-size:11.5px;background:#f8fafc;border:1px solid #e2e8f0;padding:8px;border-radius:6px;">${esc(commentNow || 'Chưa có lỗi đỏ nào.')}</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Bind Media Drawer events
+    mediaDrawerEl.querySelector('#s42-media-close').addEventListener('click', closeMediaDrawer);
+
+    mediaDrawerEl.querySelectorAll('.s42-zoomable').forEach((img) => {
+      img.addEventListener('click', () => {
+        lightbox.querySelector('#s42-lightbox-img').src = img.src;
+        lightbox.querySelector('#s42-lightbox-caption').textContent = img.getAttribute('data-caption') || '';
+        lightbox.style.display = 'flex';
+      });
+    });
+
+    mediaDrawerEl.querySelectorAll('.s42-media-defect-chk').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const did = chk.getAttribute('data-did');
+        const set = new Set(manual.defectIds);
+        if (chk.checked) set.add(did);
+        else set.delete(did);
+        manual.defectIds = Array.from(set);
+        persistState();
+        reapplyManualMedia(evalRes.entityType, evalRes.code);
+        renderMediaDrawer();
+      });
+    });
+
+    const freeNoteInput = mediaDrawerEl.querySelector('#s42-media-free-note');
+    freeNoteInput.addEventListener('change', () => {
+      manual.freeNote = freeNoteInput.value.trim();
+      persistState();
+      reapplyManualMedia(evalRes.entityType, evalRes.code);
+      renderMediaDrawer();
+      toast('Đã cập nhật ghi chú lỗi ảnh vào Comment & Zalo!');
+    });
+
+    mediaDrawerEl.querySelectorAll('.s42-rm-custom-note').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-idx'));
+        manual.customNotes.splice(idx, 1);
+        persistState();
+        reapplyManualMedia(evalRes.entityType, evalRes.code);
+        renderMediaDrawer();
+      });
+    });
+
+    mediaDrawerEl.querySelectorAll('.s42-promote-ai-warn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fix = btn.getAttribute('data-fix') || '';
+        if (fix && !manual.customNotes.includes(fix)) {
+          manual.customNotes.push(fix);
+          persistState();
+          reapplyManualMedia(evalRes.entityType, evalRes.code);
+          renderMediaDrawer();
+          toast('Đã cộng gợi ý lỗi vào Comment DMS & tin nhắn Zalo!');
+        }
+      });
+    });
+
+    mediaDrawerEl.querySelector('#s42-media-copy-comment').addEventListener('click', async () => {
+      const latest = findEvalResult(evalRes.entityType, evalRes.code);
+      const txt = buildDmsReturnComment(latest);
+      if (!txt) return toast('Chưa có lỗi đỏ nào để copy Comment.');
+      await copyClipboard(txt);
+      toast('Đã copy Comment trả về DMS!');
+    });
+
+    mediaDrawerEl.querySelector('#s42-media-copy-zalo').addEventListener('click', async () => {
+      const latest = findEvalResult(evalRes.entityType, evalRes.code);
+      const groups = groupMessagesByCvdv([latest], { includeNeedPhoto: true });
+      if (groups.length === 0) return toast('Đề xuất này hiện chưa có lỗi để nhắc CVDV.');
+      await copyClipboard(groups[0].zaloMessage);
+      toast(`Đã copy tin nhắn Zalo gửi ${groups[0].cvdvFullName}!`);
+    });
+
+    const aiBtn = mediaDrawerEl.querySelector('#s42-btn-run-ai');
+    aiBtn.addEventListener('click', async () => {
+      if (!state.geminiApiKey) {
+        closeMediaDrawer();
+        state.activeTab = 'config';
+        renderActiveTab();
+        toast('Hãy nhập Gemini API Key ở tab Cấu hình trước khi soi ảnh.');
+        return;
+      }
+
+      const selectedUrls = new Set(
+        Array.from(mediaDrawerEl.querySelectorAll('.s42-ai-pick-img:checked')).map((el) => el.getAttribute('data-url'))
+      );
+      const pickedImages = imageItems.filter((it) => selectedUrls.has(it.url));
+      if (pickedImages.length === 0) {
+        return toast('Hãy tick ít nhất 1 ảnh để gửi AI soi.');
+      }
+
+      const aiStatus = mediaDrawerEl.querySelector('#s42-ai-status');
+      aiBtn.disabled = true;
+      aiStatus.textContent = `Đang gửi ${Math.min(6, pickedImages.length)} ảnh sang Gemini (${state.geminiModel})...`;
+
+      try {
+        const result = await runGeminiImageInspection({
+          apiKey: state.geminiApiKey,
+          model: state.geminiModel,
+          evalResult: findEvalResult(evalRes.entityType, evalRes.code),
+          imageItems: pickedImages,
+          maxImages: 6,
+        });
+        state.aiReportsByCode[evalRes.code] = result;
+        renderMediaDrawer();
+        toast(`AI đã soi xong ${result.inspectedCount} ảnh (chỉ mang tính gợi ý 🟡).`);
+      } catch (err) {
+        aiStatus.textContent = 'Lỗi AI soi ảnh: ' + err.message;
+        toast('Lỗi AI soi ảnh: ' + err.message);
+      } finally {
+        aiBtn.disabled = false;
+      }
+    });
+  }
+
+  // ===== MAIN TABS =====
   function renderZaloTab() {
     if (!state.lastScan) {
       return `<div class="s42-card">Đang chờ quét dữ liệu DMS... Bấm <strong>🔄 Quét chờ cấp 1</strong> ở góc trên để kiểm tra ngay.</div>`;
@@ -374,7 +800,7 @@ export function mountLevel1Assistant(CONFIG) {
           Không có đề xuất nào bị lỗi đỏ (CHƯA ĐỦ) cần nhắc CVDV! ${
             all.length === 0
               ? 'Nếu hiện chưa có lệnh chờ cấp 1, anh có thể bấm "🧪 Thử 5 WC + 5 WT" ở góc trên để test ngay.'
-              : 'Anh có thể bật "Gồm cả đề xuất CẦN XEM ẢNH" hoặc xem chi tiết ở tab WC / WT.'
+              : 'Anh có thể bật "Gồm cả đề xuất CẦN XEM ẢNH" hoặc mở xem ảnh ở tab WC / WT để tick lỗi ảnh.'
           }
         </div>`
       );
@@ -434,6 +860,7 @@ export function mountLevel1Assistant(CONFIG) {
     const rowsHtml = list
       .map((r, idx) => {
         const comment = buildDmsReturnComment(r);
+        const media = collectClaimMedia(r);
         const rem = r.deadline?.remainingDays;
         const remHtml =
           rem === null || rem === undefined
@@ -457,9 +884,17 @@ export function mountLevel1Assistant(CONFIG) {
             <td><strong>${esc(r.cvdvFullName)}</strong></td>
             <td>${fmtVnd(r.proposedAmount)}<div style="font-size:11px;color:#1464f4;">${esc(r.authority?.label || '')}</div></td>
             <td>${remHtml}</td>
+            <td>
+              <button class="s42-btn s42-open-media" data-type="WC" data-code="${esc(r.code)}" type="button">
+                👁️ Xem (${media.summary.images} ảnh, ${media.summary.videos} vid)
+              </button>
+              <div style="font-size:10.5px;color:#64748b;margin-top:3px;">
+                DTR: ${media.summary.bySource.DTR || 0} • WC: ${media.summary.bySource.WC || 0}
+              </div>
+            </td>
             <td>${renderVerdictPill(r.verdict)}</td>
-            <td style="min-width:260px;">${issueHtml || '<span style="color:#0d8a55;">Không có lỗi</span>'}</td>
-            <td style="min-width:220px;">
+            <td style="min-width:240px;">${issueHtml || '<span style="color:#0d8a55;">Không có lỗi</span>'}</td>
+            <td style="min-width:200px;">
               ${
                 comment
                   ? `<div style="font-size:11.5px;margin-bottom:4px;">${esc(comment)}</div>
@@ -478,7 +913,7 @@ export function mountLevel1Assistant(CONFIG) {
           <thead>
             <tr>
               <th>#</th><th>Mã WC / WO</th><th>Biển số / VIN</th><th>CVDV (họ tên đầy đủ)</th>
-              <th>Số tiền / Phân quyền</th><th>Hạn còn</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
+              <th>Số tiền / Phân quyền</th><th>Hạn còn</th><th>Ảnh / Video &amp; DTR</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -505,6 +940,7 @@ export function mountLevel1Assistant(CONFIG) {
     const rowsHtml = list
       .map((r, idx) => {
         const comment = buildDmsReturnComment(r);
+        const media = collectClaimMedia(r);
         const savedKm = state.gmapsKmByCode[r.code] ?? '';
         const checkedIds = state.checkedPhotosByCode[r.code] || [];
         const issueHtml = (r.findings || [])
@@ -531,14 +967,19 @@ export function mountLevel1Assistant(CONFIG) {
             <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)} • RSA: ${esc(r.record?.rsaCode || '--')}</div></td>
             <td><strong>${esc(r.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(r.vin)}</div></td>
             <td><strong>${esc(r.cvdvFullName)}</strong></td>
-            <td style="min-width:165px;">
+            <td style="min-width:170px;">
               <div style="font-size:11.5px;">DMS: <strong>${r.record?.kmDms ?? '--'} km</strong>${r.record?.kmApp !== null ? ` • App: ${r.record.kmApp}` : ''}</div>
               <div style="display:flex;gap:4px;align-items:center;margin-top:4px;">
                 <input class="s42-km-input" type="number" step="0.1" min="0" placeholder="km GMaps" data-code="${esc(r.code)}" value="${esc(savedKm)}" />
                 <a class="s42-btn" href="${esc(r.gmapsUrl)}" target="_blank" rel="noopener" title="Mở Google Maps đo km ngắn nhất về S42001">🗺️ Maps</a>
               </div>
-              <details style="margin-top:6px;">
-                <summary style="cursor:pointer;font-size:11.5px;color:#1464f4;font-weight:600;">☑️ Ảnh (${checkedIds.length}/9)</summary>
+              <div style="margin-top:6px;">
+                <button class="s42-btn s42-open-media" data-type="WT" data-code="${esc(r.code)}" type="button" style="width:100%;justify-content:center;">
+                  👁️ Ảnh/AI (${media.summary.images} ảnh, ${media.summary.videos} vid)
+                </button>
+              </div>
+              <details style="margin-top:5px;">
+                <summary style="cursor:pointer;font-size:11px;color:#1464f4;font-weight:600;">☑️ Checklist 9 mục (${checkedIds.length}/9)</summary>
                 <div style="margin-top:4px;">${photoChecksHtml}</div>
               </details>
             </td>
@@ -547,8 +988,8 @@ export function mountLevel1Assistant(CONFIG) {
               <div style="font-size:11.5px;color:#0d8a55;">Đúng: <strong>${fmtVnd(r.expectedAmount)}</strong></div>
             </td>
             <td>${renderVerdictPill(r.verdict)}</td>
-            <td style="min-width:250px;">${issueHtml || '<span style="color:#0d8a55;">Đạt</span>'}</td>
-            <td style="min-width:210px;">
+            <td style="min-width:240px;">${issueHtml || '<span style="color:#0d8a55;">Đạt</span>'}</td>
+            <td style="min-width:200px;">
               ${
                 comment
                   ? `<div style="font-size:11.5px;margin-bottom:4px;">${esc(comment)}</div>
@@ -567,7 +1008,7 @@ export function mountLevel1Assistant(CONFIG) {
           <thead>
             <tr>
               <th>#</th><th>Mã WT / WO / RSA</th><th>Biển số / VIN</th><th>CVDV (họ tên đầy đủ)</th>
-              <th>Đo km Google Maps &amp; Ảnh</th><th>Tiền ĐX / Đúng</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
+              <th>Đo km Maps &amp; Xem Ảnh/AI</th><th>Tiền ĐX / Đúng</th><th>Kết luận</th><th>Lỗi &amp; Cần sửa</th><th>Comment trả về DMS</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -647,7 +1088,7 @@ export function mountLevel1Assistant(CONFIG) {
   function renderConfigTab() {
     return `
       <div class="s42-card">
-        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá &amp; tự động quét (lưu cục bộ trên trình duyệt)</strong>
+        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá, tự động quét &amp; AI soi ảnh (lưu cục bộ trên trình duyệt)</strong>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:12px;">
           <div>
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Đơn giá A1 từ km 11 (đ/km, trước VAT)</label>
@@ -661,16 +1102,29 @@ export function mountLevel1Assistant(CONFIG) {
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Ngày lễ áp dụng D = 2 (YYYY-MM-DD, cách nhau dấu phẩy)</label>
             <input id="s42-cfg-holidays" type="text" value="${esc((state.holidays || []).join(', '))}" placeholder="VD: 2026-01-01, 2026-04-30, 2026-05-01, 2026-09-02" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
           </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">🤖 Gemini API Key (tùy chọn – chỉ lưu trên máy anh)</label>
+            <input id="s42-cfg-gemini-key" type="password" value="${esc(state.geminiApiKey)}" placeholder="AIza..." style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Model Gemini soi ảnh</label>
+            <select id="s42-cfg-gemini-model" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
+              <option value="gemini-2.5-flash" ${state.geminiModel === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash (Nhanh – Khuyến nghị)</option>
+              <option value="gemini-2.0-flash" ${state.geminiModel === 'gemini-2.0-flash' ? 'selected' : ''}>gemini-2.0-flash</option>
+              <option value="gemini-2.5-pro" ${state.geminiModel === 'gemini-2.5-pro' ? 'selected' : ''}>gemini-2.5-pro (Đọc chữ kỹ hơn)</option>
+            </select>
+          </div>
         </div>
         <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
           <button class="s42-btn primary" id="s42-cfg-save" type="button">💾 Lưu cấu hình &amp; tính lại</button>
+          <button class="s42-btn" id="s42-cfg-clear-key" type="button">Xóa Gemini API Key</button>
         </div>
       </div>
 
       <div class="s42-card">
         <strong style="font-size:14px;">🔎 Công cụ Bước 0 – Dump Sample Schema (ẩn PII)</strong>
         <p style="font-size:12.5px;color:#64748b;margin:4px 0 10px;">
-          Nếu có trường nào báo "KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay", bấm chạy công cụ này để xuất cây key/kiểu dữ liệu JSON (đã ẩn toàn bộ SĐT/CCCD/tên KH) gửi lại để tinh chỉnh mapping chính xác 100%.
+          Nếu có trường nào báo "KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay" hoặc DTR chưa hiện ảnh, bấm chạy công cụ này để xuất cây key/kiểu dữ liệu JSON (đã ẩn toàn bộ SĐT/CCCD/tên KH) gửi lại để tinh chỉnh mapping chính xác 100%.
         </p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
           <button class="s42-btn" id="s42-btn-dump-sample" type="button">▶ Chạy dumpSample()</button>
@@ -701,6 +1155,13 @@ export function mountLevel1Assistant(CONFIG) {
   }
 
   function bindDynamicEvents() {
+    // Open Media & DTR Viewer buttons
+    bodyEl.querySelectorAll('.s42-open-media').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openMediaDrawer(btn.getAttribute('data-type'), btn.getAttribute('data-code'));
+      });
+    });
+
     // Zalo tab events
     const incYellow = bodyEl.querySelector('#s42-zalo-include-yellow');
     if (incYellow) {
@@ -803,10 +1264,14 @@ export function mountLevel1Assistant(CONFIG) {
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean);
+        const keyRaw = bodyEl.querySelector('#s42-cfg-gemini-key').value.trim();
+        const modelRaw = bodyEl.querySelector('#s42-cfg-gemini-model').value;
 
         state.a1 = a1Raw !== '' ? Number(a1Raw) : null;
         state.autoPollMinutes = Math.max(1, Math.min(60, pollRaw));
         state.holidays = holRaw;
+        state.geminiApiKey = keyRaw;
+        state.geminiModel = modelRaw || 'gemini-2.5-flash';
         persistState();
         setupAutoPoll();
 
@@ -815,7 +1280,17 @@ export function mountLevel1Assistant(CONFIG) {
             recalculateWtByCode(wt.code);
           }
         }
-        toast('Đã lưu cấu hình và tính lại toàn bộ WT!');
+        toast('Đã lưu cấu hình & Gemini API key cục bộ trên trình duyệt!');
+      });
+    }
+
+    const clearKeyBtn = bodyEl.querySelector('#s42-cfg-clear-key');
+    if (clearKeyBtn) {
+      clearKeyBtn.addEventListener('click', () => {
+        state.geminiApiKey = '';
+        persistState();
+        renderActiveTab();
+        toast('Đã xóa Gemini API Key khỏi trình duyệt.');
       });
     }
 
@@ -866,6 +1341,7 @@ export function mountLevel1Assistant(CONFIG) {
         userInputs: {
           gmapsKmByCode: state.gmapsKmByCode,
           checkedPhotosByCode: state.checkedPhotosByCode,
+          mediaDefectsByCode: state.mediaDefectsByCode,
           a1: state.a1,
         },
         onProgress: (msg) => {
@@ -882,7 +1358,8 @@ export function mountLevel1Assistant(CONFIG) {
     } finally {
       state.isScanning = false;
       updateFabBadge();
-      renderActiveTab();
+      if (state.activeMediaCode) renderMediaDrawer();
+      else renderActiveTab();
     }
   }
 
@@ -917,6 +1394,7 @@ export function mountLevel1Assistant(CONFIG) {
 
   overlay.querySelectorAll('.s42-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
+      closeMediaDrawer();
       state.activeTab = btn.getAttribute('data-tab');
       renderActiveTab();
     });
