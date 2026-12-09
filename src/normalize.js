@@ -419,11 +419,20 @@ export function normalizeWtRecord(rawWt, context = {}) {
     pickFirst(rawWt, ['workOrderNumber', 'woNumber']) ||
     MISSING_DATA_LABEL;
 
-  // Giữ nguyên họ tên đầy đủ CVDV (trên list WT là submittedBy, trên detail là userName / updatedByName)
+  // Tìm người nộp từ approvalDetails[] (actionBy khi chuyển sang PENDING_LEVEL_1_APPROVAL hoặc bước đầu)
+  const approvalDetailsArr = Array.isArray(rawWt.approvalDetails) ? rawWt.approvalDetails : [];
+  const submitStep =
+    approvalDetailsArr.find((a) => a && a.newStatus === 'PENDING_LEVEL_1_APPROVAL' && a.actionBy && a.actionSource !== 'System') ||
+    approvalDetailsArr.find((a) => a && a.actionBy && a.actionSource !== 'System');
+  const submitterFromHistory = submitStep ? submitStep.actionBy : null;
+
+  // Giữ nguyên họ tên đầy đủ CVDV (trên list WT là submittedBy, trên detail là approvalDetails.actionBy / userName / updatedByName)
   const cvdvFullName =
     pickFirst(wo, ['assignedServiceAdvisorName']) ||
     pickFirst(listItem, ['submittedBy']) ||
-    pickFirst(rawWt, ['submittedBy', 'assignedServiceAdvisorName', 'userName', 'createdByName', 'updatedByName']) ||
+    pickFirst(rawWt, ['submittedBy', 'assignedServiceAdvisorName', 'createdByName']) ||
+    submitterFromHistory ||
+    pickFirst(rawWt, ['userName', 'updatedByName']) ||
     MISSING_DATA_LABEL;
 
   const vin =
