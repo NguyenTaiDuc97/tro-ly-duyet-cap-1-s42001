@@ -116,6 +116,21 @@ export const WT_DOC_TYPE_LABELS = Object.freeze({
   additionalCostImages: '(9) Ảnh công việc phát sinh chi phí',
 });
 
+export const DTR_SECTION_LABELS = Object.freeze({
+  odoImageFiles: 'Ảnh ODO (DTR)',
+  newPartSerialNumberFiles: 'Ảnh QR / Serial phụ tùng mới (DTR)',
+  oldPartSerialNumberFiles: 'Ảnh QR / Serial phụ tùng cũ (DTR)',
+  oldPartSoftwareDamageFiles: 'Ảnh hư hỏng / Phần mềm cũ (DTR)',
+  newPartSoftwareFiles: 'Ảnh sau thay thế / Phần mềm mới (DTR)',
+  dtcFiles: 'Báo cáo chẩn đoán DTC (DTR)',
+  diagnosticFiles: 'File chẩn đoán / DTC (DTR)',
+  vinImageFiles: 'Ảnh số VIN / Biển số (DTR)',
+  symptomFiles: 'Ảnh / Video hiện tượng lỗi (DTR)',
+  videoFiles: 'Video hiện tượng lỗi (DTR)',
+  afterRepairFiles: 'Ảnh sau sửa chữa (DTR)',
+  settlementFiles: 'Quyết toán / Biên bản (DTR)',
+});
+
 export function detectMediaKind(url, mimeType = '', name = '') {
   const mime = String(mimeType || '').toLowerCase();
   const target = `${name || ''} ${url || ''}`;
@@ -128,12 +143,19 @@ export function detectMediaKind(url, mimeType = '', name = '') {
 function formatSectionLabel(rawCategory, pathKey) {
   const cat = String(rawCategory || '').trim();
   if (cat && WT_DOC_TYPE_LABELS[cat]) return WT_DOC_TYPE_LABELS[cat];
-  return cat || String(pathKey || 'Đính kèm chung').trim();
+  if (cat && DTR_SECTION_LABELS[cat]) return DTR_SECTION_LABELS[cat];
+
+  const path = String(pathKey || '').trim();
+  const lastSeg = path.split('.').pop();
+  if (lastSeg && DTR_SECTION_LABELS[lastSeg]) return DTR_SECTION_LABELS[lastSeg];
+  if (lastSeg && WT_DOC_TYPE_LABELS[lastSeg]) return WT_DOC_TYPE_LABELS[lastSeg];
+
+  return cat || path || 'Đính kèm chung';
 }
 
 /**
- * Quét đệ quy toàn bộ ảnh/video/file trong 1 object JSON (WC, WT hoặc DTR)
- * Hỗ trợ đầy đủ tên trường thật của VinFast DMS: sourceUrl, documentUrl, fileUrl, url, docType, fileId...
+ * Quét đệ quy toàn bộ ảnh/video/file trong 1 object JSON (WC, WT hoặc DTR).
+ * Ưu tiên URL đã ký (presignedUrl / signedUrl / previewUrl / url / downloadUrl) trước sourceUrl gốc.
  */
 export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
   if (!rawObject || typeof rawObject !== 'object') return [];
@@ -141,7 +163,7 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
   const found = [];
   const seenKeys = new Set();
 
-  function addItem({ url, fileId, name, category, mimeType, section }) {
+  function addItem({ url, fallbackUrls = [], fileId, name, category, mimeType, section, rawKeys = [] }) {
     const cleanUrl = String(url || '').trim();
     const cleanFileId = String(fileId || '').trim();
     if (!cleanUrl && !cleanFileId) return;
@@ -160,11 +182,14 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
       source: sourceLabel,
       docType: String(category || '').trim(),
       section: formatSectionLabel(category, section),
+      rawSection: String(section || ''),
       name: fileName,
       fileId: cleanFileId || null,
       mimeType: String(mimeType || ''),
       kind,
       url: cleanUrl,
+      fallbackUrls: Array.from(new Set(fallbackUrls.filter((u) => u && u !== cleanUrl))),
+      rawKeys,
     });
   }
 
@@ -192,34 +217,43 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
     }
 
     if (typeof node === 'object') {
-      const candidateUrl =
-        node.sourceUrl ||
-        node.documentUrl ||
-        node.url ||
-        node.fileUrl ||
-        node.downloadUrl ||
-        node.signedUrl ||
-        node.presignedUrl ||
-        node.previewUrl ||
-        node.mediaUrl ||
-        node.imageUrl ||
-        node.videoUrl ||
-        node.src ||
-        node.link ||
-        (typeof node.filePath === 'string' && URL_RE.test(node.filePath) ? node.filePath : null);
+      // Ưu tiên URL có chữ ký / preview trước sourceUrl thô (tránh S3 403)
+      const urlFields = [
+        node.presignedUrl,
+        node.signedUrl,
+        node.previewUrl,
+        node.viewUrl,
+        node.downloadUrl,
+        node.thumbnailUrl,
+        node.fileUrl,
+        node.documentUrl,
+        node.url,
+        node.mediaUrl,
+        node.imageUrl,
+        node.videoUrl,
+        node.src,
+        node.link,
+        node.sourceUrl,
+        typeof node.filePath === 'string' && URL_RE.test(node.filePath) ? node.filePath : null,
+      ].filter((u) => typeof u === 'string' && URL_RE.test(u.trim()));
 
-      const candidateFileId = node.fileId || (node.docType && node.id ? node.id : null);
+      const candidateUrl = urlFields[0] || '';
+      const candidateFileId = node.fileId || ((node.docType || node.fileName || node.mimeType) && node.id ? node.id : null);
       const hasFileMeta = Boolean(candidateUrl || (candidateFileId && (node.fileName || node.mimeType || node.docType)));
 
       if (hasFileMeta) {
         addItem({
-          url: typeof candidateUrl === 'string' ? candidateUrl : '',
+          url: candidateUrl,
+          fallbackUrls: urlFields.slice(1),
           fileId: candidateFileId,
           name: node.fileName || node.originalName || node.name || node.title || '',
           category: node.docType || node.category || node.documentType || node.attachmentType || node.groupName || node.fieldName || node.type || '',
           mimeType: node.mimeType || node.contentType || node.fileType || '',
           section: pathKey,
+          rawKeys: Object.keys(node),
         });
+        // Đã thu thập đối tượng file này rồi, không cần duyệt lặp các URL con bên trong nó
+        return;
       }
 
       for (const [k, v] of Object.entries(node)) {
