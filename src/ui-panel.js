@@ -353,9 +353,12 @@ export function mountLevel1Assistant(CONFIG) {
   const lightbox = document.createElement('div');
   lightbox.id = 's42-lightbox';
   lightbox.innerHTML = `
-    <div style="color:#e2e8f0;font-size:13px;font-weight:600;" id="s42-lightbox-caption"></div>
+    <div style="color:#e2e8f0;font-size:13px;font-weight:600;text-align:center;" id="s42-lightbox-caption"></div>
     <img id="s42-lightbox-img" alt="Zoom ảnh kiểm tra" />
-    <button class="s42-btn" id="s42-lightbox-close" type="button">✕ Đóng ảnh (ESC)</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+      <a class="s42-btn primary" id="s42-lightbox-open" href="#" target="_blank" rel="noopener">🔗 Mở tab mới</a>
+      <button class="s42-btn" id="s42-lightbox-close" type="button">✕ Đóng ảnh (ESC)</button>
+    </div>
   `;
   document.body.appendChild(lightbox);
 
@@ -385,7 +388,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.1</span></div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.2</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -480,7 +483,20 @@ export function mountLevel1Assistant(CONFIG) {
   }
 
   // ===== INLINE MEDIA & DTR VIEWER + GEMINI AI =====
+  let activeBlobUrls = [];
+  let mediaDiagLogs = [];
+
+  function revokeActiveBlobUrls() {
+    for (const u of activeBlobUrls) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch (_) {}
+    }
+    activeBlobUrls = [];
+  }
+
   function closeMediaDrawer() {
+    revokeActiveBlobUrls();
     state.activeMediaCode = null;
     state.activeMediaType = null;
     mediaDrawerEl.style.display = 'none';
@@ -495,7 +511,94 @@ export function mountLevel1Assistant(CONFIG) {
     mediaDrawerEl.style.display = 'flex';
   }
 
+  async function tryFetchBlobUrl(url) {
+    try {
+      const res = await fetch(url, { method: 'GET', credentials: 'include' });
+      if (!res.ok) return { ok: false, status: res.status };
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        const json = await res.json().catch(() => null);
+        const signed =
+          json?.url || json?.presignedUrl || json?.signedUrl || json?.data?.url || json?.data?.presignedUrl || json?.data?.signedUrl;
+        if (typeof signed === 'string' && /^https?:\/\//i.test(signed)) {
+          return { ok: true, directUrl: signed };
+        }
+        return { ok: false, status: 'JSON_NO_URL' };
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return { ok: false, status: 'EMPTY_BLOB' };
+      const objUrl = URL.createObjectURL(blob);
+      activeBlobUrls.push(objUrl);
+      return { ok: true, blobUrl: objUrl };
+    } catch (err) {
+      return { ok: false, status: err.name || 'FETCH_ERR' };
+    }
+  }
+
+  async function hydrateFailedMedia(el, mediaItem) {
+    if (!el || el.dataset.s42Hydrated === '1') return;
+    el.dataset.s42Hydrated = '1';
+
+    const candidates = [mediaItem.url, ...(mediaItem.fallbackUrls || [])].filter(Boolean);
+    const apiBase = CONFIG?.api?.baseUrl || 'https://dealer-portal-api.vinfast.com/api/';
+    if (mediaItem.fileId) {
+      const fid = encodeURIComponent(mediaItem.fileId);
+      candidates.push(
+        `${apiBase}files/${fid}/presigned-url`,
+        `${apiBase}files/${fid}/url`,
+        `${apiBase}files/${fid}/download`,
+        `${apiBase}files/${fid}`
+      );
+    }
+
+    let lastStatus = 'LOAD_ERR';
+    for (const url of candidates) {
+      const r = await tryFetchBlobUrl(url);
+      if (r.ok && (r.blobUrl || r.directUrl)) {
+        el.src = r.blobUrl || r.directUrl;
+        el.dataset.resolvedUrl = r.directUrl || url;
+        return;
+      }
+      lastStatus = r.status;
+    }
+
+    // Ghi nhận thông tin chẩn đoán an toàn (không chứa token/PII)
+    let safeHost = '';
+    try {
+      safeHost = mediaItem.url ? new URL(mediaItem.url).host : 'no-url';
+    } catch (_) {
+      safeHost = 'invalid-url';
+    }
+    mediaDiagLogs.push({
+      source: mediaItem.source,
+      rawSection: mediaItem.rawSection || mediaItem.section,
+      kind: mediaItem.kind,
+      host: safeHost,
+      hasQuery: Boolean(mediaItem.url && mediaItem.url.includes('?')),
+      hasFileId: Boolean(mediaItem.fileId),
+      rawKeys: mediaItem.rawKeys || [],
+      lastStatus,
+    });
+
+    // Thay icon vỡ [?] bằng hộp thông báo sạch + nút mở tab mới
+    const fallbackBox = document.createElement('div');
+    fallbackBox.style.cssText =
+      'height:135px;background:#1e293b;color:#cbd5e1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px;text-align:center;font-size:11px;';
+    fallbackBox.innerHTML = `
+      <div>🔒 Ảnh nội bộ DMS (${esc(String(lastStatus))})</div>
+      ${
+        mediaItem.url
+          ? `<a class="s42-btn" href="${esc(mediaItem.url)}" target="_blank" rel="noopener" style="padding:4px 8px;font-size:11px;">🔗 Mở tab mới</a>`
+          : '<span style="color:#94a3b8;">Xem trực tiếp trên hồ sơ DMS</span>'
+      }
+    `;
+    el.replaceWith(fallbackBox);
+  }
+
   function renderMediaDrawer() {
+    revokeActiveBlobUrls();
+    mediaDiagLogs = [];
+
     const evalRes = findEvalResult(state.activeMediaType, state.activeMediaCode);
     if (!evalRes) return closeMediaDrawer();
 
@@ -518,13 +621,13 @@ export function mountLevel1Assistant(CONFIG) {
           </div>`
         : `<div class="s42-thumb-grid">
             ${mediaItems
-              .map((m) => {
+              .map((m, idx) => {
                 const imgIdx = m.url ? imageItems.findIndex((x) => x.url === m.url) : -1;
                 const checkedAi = imgIdx !== -1 && imgIdx < 6 ? 'checked' : '';
                 if (m.kind === 'image' && m.url) {
                   return `
                     <div class="s42-thumb-card">
-                      <img class="s42-thumb-img s42-zoomable" src="${esc(m.url)}" data-caption="[${esc(m.source)} / ${esc(m.section)}] ${esc(m.name)}" alt="${esc(m.name)}" loading="lazy" />
+                      <img class="s42-thumb-img s42-zoomable s42-media-el" data-midx="${idx}" src="${esc(m.url)}" data-orig-url="${esc(m.url)}" data-caption="[${esc(m.source)} / ${esc(m.section)}] ${esc(m.name)}" alt="${esc(m.name)}" loading="lazy" />
                       <div class="s42-thumb-meta">
                         <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
                           <span class="s42-pill blue">${esc(m.source)}</span>
@@ -540,7 +643,7 @@ export function mountLevel1Assistant(CONFIG) {
                 if (m.kind === 'video' && m.url) {
                   return `
                     <div class="s42-thumb-card">
-                      <video class="s42-thumb-video" src="${esc(m.url)}" controls preload="metadata"></video>
+                      <video class="s42-thumb-video s42-media-el" data-midx="${idx}" src="${esc(m.url)}" controls playsinline preload="metadata"></video>
                       <div class="s42-thumb-meta">
                         <span class="s42-pill yellow">${esc(m.source)} • VIDEO</span>
                         <div style="font-weight:600;word-break:break-word;">${esc(m.section)}</div>
@@ -624,7 +727,7 @@ export function mountLevel1Assistant(CONFIG) {
           <div class="s42-head-title">👁️ Kiểm tra Ảnh / Video (${esc(evalRes.entityType)} ${esc(evalRes.code)} • ${esc(evalRes.licensePlate)})</div>
           <div class="s42-head-sub">CVDV: <strong>${esc(evalRes.cvdvFullName)}</strong> • WO: ${esc(evalRes.workOrderNumber)} • ${summary.images} ảnh, ${summary.videos} video, ${summary.pdfs} PDF (xem trực tiếp, không tải về máy)</div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           ${renderVerdictPill(evalRes.verdict)}
           <button class="s42-btn primary" id="s42-media-copy-zalo" type="button">📋 Copy tin nhắn Zalo CVDV này</button>
           <button class="s42-btn" id="s42-media-close" type="button">← Quay lại danh sách</button>
@@ -638,7 +741,7 @@ export function mountLevel1Assistant(CONFIG) {
               <strong style="font-size:13px;">Thư viện ảnh/video:</strong>
               ${sourceBadges || '<span class="s42-pill red">0 file</span>'}
             </div>
-            <span style="font-size:11.5px;color:#64748b;">Bấm vào ảnh để phóng to</span>
+            <button class="s42-btn" id="s42-btn-copy-media-diag" type="button" style="padding:3px 8px;font-size:11px;">🔍 Copy chẩn đoán link ảnh</button>
           </div>
           ${galleryHtml}
         </div>
@@ -679,13 +782,52 @@ export function mountLevel1Assistant(CONFIG) {
       </div>
     `;
 
+    // Tự động cứu ảnh/video bị chặn cookie/403 bằng fetch(credentials:'include') -> Blob
+    mediaDrawerEl.querySelectorAll('.s42-media-el').forEach((el) => {
+      const m = mediaItems[Number(el.getAttribute('data-midx'))];
+      if (!m) return;
+      el.addEventListener('error', () => hydrateFailedMedia(el, m));
+      if (el.tagName === 'IMG' && el.complete && el.naturalWidth === 0) {
+        hydrateFailedMedia(el, m);
+      }
+    });
+
     // Bind Media Drawer events
     mediaDrawerEl.querySelector('#s42-media-close').addEventListener('click', closeMediaDrawer);
+
+    mediaDrawerEl.querySelector('#s42-btn-copy-media-diag').addEventListener('click', async () => {
+      const sampleMeta = mediaItems.slice(0, 4).map((m) => {
+        let host = 'no-url';
+        let pathPrefix = '';
+        try {
+          if (m.url) {
+            const u = new URL(m.url);
+            host = u.host;
+            pathPrefix = u.pathname.split('/').slice(0, 4).join('/');
+          }
+        } catch (_) {}
+        return {
+          source: m.source,
+          rawSection: m.rawSection || m.section,
+          kind: m.kind,
+          host,
+          pathPrefix,
+          hasQuery: Boolean(m.url && m.url.includes('?')),
+          hasFileId: Boolean(m.fileId),
+          rawKeys: m.rawKeys || [],
+          fallbackCount: (m.fallbackUrls || []).length,
+        };
+      });
+      await copyClipboard(JSON.stringify({ code: evalRes.code, sampleMeta, errors: mediaDiagLogs.slice(0, 4) }, null, 2));
+      toast('Đã copy chẩn đoán link ảnh (đã ẩn PII/token)!');
+    });
 
     mediaDrawerEl.querySelectorAll('.s42-zoomable').forEach((img) => {
       img.addEventListener('click', () => {
         lightbox.querySelector('#s42-lightbox-img').src = img.src;
         lightbox.querySelector('#s42-lightbox-caption').textContent = img.getAttribute('data-caption') || '';
+        const openLink = lightbox.querySelector('#s42-lightbox-open');
+        if (openLink) openLink.href = img.dataset.resolvedUrl || img.getAttribute('data-orig-url') || img.src;
         lightbox.style.display = 'flex';
       });
     });
