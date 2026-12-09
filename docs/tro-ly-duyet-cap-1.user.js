@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.2.0
+// @version      1.2.1
 // @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -4397,19 +4397,19 @@ function mountLevel1Assistant(CONFIG) {
     .s42-pill.yellow { background: #fef5e7; color: #b46908; }
     .s42-pill.green { background: #e7f7ef; color: #0d8a55; }
     .s42-pill.blue { background: #eaf2ff; color: #1464f4; }
-    .s42-zalo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px; }
+    .s42-zalo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 12px; }
     .s42-zalo-box {
       width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, monospace;
       font-size: 12px; line-height: 1.5; padding: 10px; border-radius: 8px;
       border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; resize: vertical;
     }
-    .s42-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .s42-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
     .s42-kpi { background: #fff; border: 1px solid #dce4ef; border-radius: 10px; padding: 10px 12px; }
     .s42-kpi-label { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; }
     .s42-kpi-val { font-size: 20px; font-weight: 700; margin-top: 3px; }
     .s42-status-bar {
       background: #fff; border-top: 1px solid #dce4ef; padding: 7px 16px;
-      font-size: 12px; color: #475569; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      font-size: 12px; color: #475569; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
     }
     .s42-toast {
       position: fixed; right: 24px; bottom: 76px; z-index: 1000002;
@@ -4431,7 +4431,7 @@ function mountLevel1Assistant(CONFIG) {
     }
     .s42-media-col { overflow: auto; padding-right: 4px; }
     .s42-thumb-grid {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px;
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px;
     }
     .s42-thumb-card {
       background: #fff; border: 1px solid #dce4ef; border-radius: 10px; overflow: hidden;
@@ -4463,6 +4463,20 @@ function mountLevel1Assistant(CONFIG) {
     @media (max-width: 900px) {
       .s42-media-split { grid-template-columns: 1fr; overflow: auto; }
       .s42-media-col { overflow: visible; }
+    }
+    @media (max-width: 680px) {
+      #s42001-l1-overlay { padding: 0; }
+      #s42001-l1-modal { width: 100vw; height: 100dvh; border-radius: 0; border: none; }
+      .s42-head { padding: 10px 12px; }
+      .s42-head-title { font-size: 14px; }
+      .s42-head-sub { display: none; }
+      .s42-toolbar { padding: 6px 10px; }
+      .s42-tabs { flex-wrap: nowrap; overflow-x: auto; width: 100%; padding-bottom: 2px; }
+      .s42-tab { white-space: nowrap; font-size: 12px; padding: 6px 10px; }
+      .s42-body { padding: 10px; }
+      .s42-card { padding: 11px 12px; }
+      #s42001-l1-fab { right: 12px; bottom: 14px; padding: 10px 13px; font-size: 12.5px; }
+      .s42-toast { left: 12px; right: 12px; bottom: 70px; text-align: center; }
     }
   `;
   document.head.appendChild(style);
