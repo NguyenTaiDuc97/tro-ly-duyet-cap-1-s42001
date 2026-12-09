@@ -1,91 +1,49 @@
-# Bảng ánh xạ trường dữ liệu DMS (Bước 0 – Khám phá dữ liệu)
+# Bảng ánh xạ trường dữ liệu DMS (Đã xác nhận từ Bước 0 – S42001)
 
-> **Trạng thái:** ⏳ Chờ chạy `dumpSample()` trên phiên DMS đã đăng nhập của XDV S42001 để điền key thật và trình QLV xác nhận trước khi code Rule Engine (Bước 2).
->
-> Nguyên tắc: Trường nào không tồn tại hoặc không đọc được từ API thì ghi **`CẦN XEM TAY`** (tuyệt đối không suy đoán hay bỏ qua).
+> **Trạng thái:** ✅ Đã khám phá & ánh xạ từ dữ liệu thật ngày `2026-12-09` (WC: 943 bản ghi, WT: 166 bản ghi, WO, Asset, WCS – đã ẩn PII).
 
 ---
 
 ## 1. Đề xuất bảo hành (WC) – `warranty/claims` & `warranty/claims/{id}`
 
-| Trường nghiệp vụ cần dùng | Dùng cho Rule | Key thật trên List | Key thật trên Detail | Kiểu dữ liệu / Enum thực tế | Trạng thái xác nhận |
-|---|---|---|---|---|---|
-| ID nội bộ | Chung | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Mã đề xuất WC | Báo cáo, WC-01..15 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Trạng thái đề xuất | Lọc chờ cấp 1, WC-02 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Cấp duyệt hiện tại | Lọc chờ cấp 1 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Số tiền đề xuất (trước/sau VAT) | WC-01, WC-10 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Họ tên đầy đủ CVDV | Báo cáo, Zalo | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| ID / Mã lệnh sửa chữa (WO) | Liên kết WO, WC-10 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Biển số xe | Báo cáo, WC-09 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Số VIN | Báo cáo, WC-03, WC-09, WC-10, WC-12 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Số ODO | WC-09, WC-10 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Ngày hoàn thành sửa chữa | WC-02, WC-09 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Ngày nộp lần đầu / nộp lại | WC-02 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Số lần bị trả về theo cấp | WC-02 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Loại hình bảo hành | WC-03, WC-04, WC-07, WC-08, WC-14 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| FAM No / Chiến dịch | WC-03, WC-08 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Mã CCC (Causal / Condition / Complaint) | WC-06 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Mã phụ tùng chính | WC-05, WC-12, WC-13 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Danh sách phụ tùng (`partLineItems`) | WC-05, WC-10, WC-13, WC-14 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Mã công việc chính & danh sách công (`workOrderLineItems`) | WC-05, WC-10, WC-11, WC-14 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| ID Báo cáo kỹ thuật (BCKT) | WC-06, WC-07 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| File đính kèm (ảnh, video, quyết toán, DTC, BCKT) | WC-07, WC-08 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Lịch sử duyệt (`approvalHistory`: người, cấp, hành động, comment, thời gian) | WC-02, Bài học cấp 2 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Bảng kê WCS chứa WC này | WC-15 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
+| Trường nghiệp vụ | Key thật trên List | Key thật trên Detail | Ghi chú / Enum thực tế |
+|---|---|---|---|
+| ID nội bộ | `id` | `id` | UUID |
+| Mã đề xuất WC | `warrantyClaimNumber` | `warrantyClaimNumber` | `WC-S42001-...` |
+| Trạng thái | `status` | `status` | `PENDING_LEVEL_1_APPROVAL`, `PENDING_LEVEL_2_APPROVAL`, `APPROVED`, `DRAFT`, `CANCELLED` |
+| Cấp duyệt | `approvalSequence` | `approvalHistory[].approvalSequence` | `1`, `2`, `5` |
+| Số tiền đề xuất | `totalRequestedAmountInclTax` | `totalRequestedAmountInclTax`, `totalRequestedAmountExclTax` | Số nguyên (VNĐ) |
+| CVDV (họ tên đầy đủ) | `createdByName` | WO `assignedServiceAdvisorName` → fallback `submittedByName` / `createdByName` | Không viết tắt |
+| WO liên kết | `workOrderNumber` | `workOrderId`, `workOrderNumber` | `S42001-WO-...` |
+| VIN / Biển số / ODO | `vin` | `vin`, `currentOdo` (biển số lấy từ WO `licensePlate`) | `currentOdo` (int) |
+| Loại hình bảo hành | `warrantyType`, `requestType` | `warrantyType`, `requestType`, `typeOfWarranty`, `*Labels.labelVi` | `STANDARD`, `SERVICE_CAMPAIGN`; `CUSTOMER_VEHICLE`, `CONTINUOUS_IMPROVEMENT`, `HV_BATTERY`, `SUSPENSION_COMPONENTS` |
+| FAM No / Chiến dịch | — | `serviceCampaignNo`, `workOrderLineItems[].campaigns[].campaignNumber`, WO `notAppliedProductServiceCampaignItem[]` | Check WC-03 |
+| Mã phụ tùng / công việc chính | — | `mainPart`, `mainPartName`, `mainService`, `mainServiceName` | Check WC-05 |
+| Mã CCC / Lỗi | — | `failureCode1`, `failureCode2`, `failureCode3`, `conditionCode`, `damageVerification` | Check WC-06 |
+| Báo cáo kỹ thuật (DTR) | — | **`dealerTechnicianReportId`**, **`detailTechnicalReport.id`** (`dtrNumber`, `status`) | Gọi `detail-technician-reports/{id}` lấy ảnh/video & DTC |
+| Thời hạn & số lần trả về | `isResubmissionLocked` | `submitedAt`, `returnedAt`, `recordReopen` (`level1ReturnCount`, `level1ReturnLimit`, `resubmitDeadline`), `recordUnlock.isLocked` | Check WC-02 |
+| Hạn bảo hành xe | — | `warrantyStartDate`, `warrantyExpirationDate`, `warrantyExpirationMileage`, WO `isGsm` | Check WC-09 |
+| Bảng kê WCS | `linkedWcsNumber` | `linkedWcsId`, `linkedWcsNumber` (và WCS `lines[].warrantyClaimId`) | Check WC-15 |
+| Hạch toán 50% | — | `partLineItems[].billClassification`, `workOrderLineItems[].billClassification` | Check WC-14 (`C` / `W`) |
+| Lịch sử duyệt | — | `approvalHistory[]` (`action`, `approvalSequence`, `approverName`, `createdAt`, `reason`, `status`, `submittedByName`) | Bài học cấp 2 |
 
 ---
 
 ## 2. Đề xuất cứu hộ (WT) – `warranty/towings` & `warranty/towings/{id}`
 
-| Trường nghiệp vụ cần dùng | Dùng cho Rule | Key thật trên List | Key thật trên Detail | Kiểu dữ liệu / Enum thực tế | Trạng thái xác nhận |
-|---|---|---|---|---|---|
-| ID nội bộ | Chung | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Mã đề xuất WT | Báo cáo, WT-01..12 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Trạng thái & Cấp duyệt | Lọc chờ cấp 1, Bài học cấp 2 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Số tiền đề xuất (trước/sau VAT) | WT-07 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Họ tên đầy đủ CVDV | Báo cáo, Zalo | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| ID / Mã lệnh sửa chữa (WO) | Liên kết WO, WT-05 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Biển số xe / Loại biển (trắng/vàng/GSM) | WT-01, WT-04, WT-10 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Số VIN | WT-01 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Số ODO | WT-05 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Mã RSA (12 ký tự) | WT-01 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Giờ khởi tạo RSA | WT-06, WT-12 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Giờ cứu hộ viên (CHV) tới nơi | WT-06, WT-12 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Km App (RSA App) | WT-02, WT-03 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Km DMS (km tính phí) | WT-02, WT-07 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Vị trí cứu hộ (địa chỉ / tọa độ lat,lng) | WT-02, WT-03, Link Google Maps | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Nguyên nhân cứu hộ | WT-03, WT-04 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Ô "Khách hàng ghi chú" | WT-01 (RSA tạo bù) | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Các khoản chi phí chi tiết (10km đầu, km vượt, kéo, cẩu, con lăn, vé cầu đường/phà, câu bình, phụ phí D/E) | WT-07, WT-08, WT-09 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Ghi chú CPCH | WT-08 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| File đính kèm (ảnh/video theo 9 mục) | WT-05, WT-09, WT-10, WT-11 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-| Lịch sử duyệt (`approvalHistory`) | Bài học cấp 2 | *(chờ dump)* | *(chờ dump)* | | ⏳ Chờ |
-
----
-
-## 3. Dữ liệu liên kết đã xác nhận / cần xác nhận thêm
-
-### 3.1 Lệnh sửa chữa (WO) – `work-orders?search=` & `work-orders/{id}`
-Các trường đã xác nhận từ trước:
-- `workOrderNumber`
-- `assignedServiceAdvisorName`
-- `customerRequest`
-- `currentOdo`
-- `licensePlate`
-- `vin`
-- `serviceEndTime`
-- `invoicedDate`
-- `warrantyStartDate`
-- `warrantyEndDate`
-- `lineItems[]` (`laborName`, `laborCode`, `status`)
-
-### 3.2 Báo cáo kỹ thuật – `detail-technician-reports/{id}`
-- *(Chờ kết quả dump Bước 0 để xác nhận cấu trúc trường DTC, hiện tượng, nguyên nhân, file đính kèm)*
-
-### 3.3 Xe / Tài sản – `assets?search=VIN`
-- Đã biết: `warrantyStartDate`, `batterySerialPin`
-- Cần kiểm tra thêm trong dump Bước 0: `warrantyEndDate`, `famNo` / chiến dịch mở (`campaigns`), cờ xe dịch vụ / GSM / biển vàng.
-
-### 3.4 Bảng kê WCS – `warranty/claim-submissions` & `warranty/claim-submissions/{id}`
-- *(Chờ kết quả dump Bước 0 để xác nhận trường danh sách WC nằm trong từng WCS cho Rule WC-15)*
+| Trường nghiệp vụ | Key thật trên List | Key thật trên Detail | Ghi chú / Enum thực tế |
+|---|---|---|---|
+| ID nội bộ | `id` | `id` | UUID |
+| Mã đề xuất WT | `wtCode` | `wtCode` | `S42001-WT-...` |
+| Trạng thái | `status` | `status` | `PENDING_LEVEL_1_APPROVAL`, `PENDING_LEVEL_2_APPROVAL`, `LEVEL_1_RETURNED`, `LEVEL_2_RETURNED`, `APPROVED`, `DRAFT` |
+| Phương thức | `method` | `method` | `Program`, `Warranty` |
+| CVDV (họ tên đầy đủ) | **`submittedBy`** | `userName`, `updatedByName`, `createdByName` | Merge `submittedBy` từ list vào detail |
+| Mã RSA & giờ tạo RSA | `rsaNumber`, `rsaCreatedDate` | `rsaNumber` (12 ký tự), `rsaCreatedDate` | Check WT-01, WT-06 |
+| Giờ CHV tới nơi | `rescuerArrivalTime` | `rescuerArrivalTime` | Check WT-06 |
+| Biển số / VIN / ODO | `plateNumber`, `vin`, `odoMeter` | `plateNumber`, `plateMatchesAsset`, `vin`, `odoMeter` | Check WT-01, WT-05 |
+| Phạm vi miễn phí GSM / Pin | `isRescueBatteryDead`, `isRescue12VBattery` | `isRescueBatteryDead`, `isRescue12VBattery`, `purposeOfUse` | Check WT-04 |
+| Km tính phí & vị trí | `distanceTraveled` | `distanceTraveled` (string → number), `customerAddress` | Check WT-02, link Google Maps |
+| Các khoản chi phí chi tiết | `rescueCostUnder10km`, `rescueCostOver10km`, `towingCost`, `craneCost`, `rollerCost`, `tollCost`, `peakHourSurcharge`, `nightSurcharge`, `rescueCostHoliday`, `dispatchSurcharge`, `totalProposedAmount` | Giống List | Check WT-06, WT-07, WT-08 |
+| Ghi chú CPCH / nguyên nhân | `causeOfRescue` | `dealerNote`, `dealerResponseToVf`, `causeOfRescue`, `vinfastAgentNote` | Check WT-01, WT-03, WT-08 |
+| File ảnh / video đính kèm | — | **`documents[]`** (`docType`, `fileId`, `fileName`, `mimeType`, **`sourceUrl`**) | `docType`: `vehicleRegistrationImages`, `odoImages`, `faultConditionImages`, `rescueSceneImages`, `vehicleAtWorkshopImages`, `handoverReportImages` |
+| Lịch sử duyệt | `level1ApprovedBy`, `level2ReturnCount` | **`approvalDetails[]`** (`actionBy`, `actionSource`, `actionTimestamp`, `approvalLevel`, `approvalSequence`, `approvedBy`, `newStatus`, `previousStatus`, `remarks`) | Bài học cấp 2 |

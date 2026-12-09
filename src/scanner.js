@@ -81,11 +81,11 @@ export async function scanLevel1Queue(options = {}) {
       try {
         const rawDetail = await client.getClaimSubmissionDetail(wcsId);
         const detail = unwrapDetail(rawDetail).record || {};
-        const claims = pickFirst(detail, ['warrantyClaims', 'claims', 'claimItems', 'items', 'claimIds']) || [];
+        const claims = pickFirst(detail, ['lines', 'warrantyClaims', 'claims', 'claimItems', 'items', 'claimIds']) || [];
         if (Array.isArray(claims)) {
           for (const c of claims) {
-            const cId = typeof c === 'object' ? getRecordId(c) : c;
-            const cCode = typeof c === 'object' ? pickFirst(c, ['claimNumber', 'code', 'number']) : null;
+            const cId = typeof c === 'object' ? (c.warrantyClaimId || getRecordId(c)) : c;
+            const cCode = typeof c === 'object' ? pickFirst(c, ['warrantyClaimNumber', 'claimNumber', 'code', 'number']) : null;
             if (cId) wcToWcsMap.set(String(cId), wcsNumber);
             if (cCode) wcToWcsMap.set(String(cCode), wcsNumber);
           }
@@ -132,7 +132,7 @@ export async function scanLevel1Queue(options = {}) {
     try {
       const res = await client.getAssetsByVin(key);
       const list = extractList(res).items;
-      const asset = list.find((a) => String(a.vin || '').toUpperCase() === key) || list[0] || null;
+      const asset = list.find((a) => String(a.vinNumber || a.vin || '').toUpperCase() === key) || list[0] || null;
       assetCache.set(key, asset);
       return asset;
     } catch (_) {
@@ -170,7 +170,15 @@ export async function scanLevel1Queue(options = {}) {
 
     const woId = pickFirst(rawDetail, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
     const woNumber = pickFirst(rawDetail, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']);
-    const techReportId = pickFirst(rawDetail, ['detailTechnicianReportId', 'technicianReportId', 'techReportId', 'bcktId']);
+    // Key thật từ Bước 0: dealerTechnicianReportId & detailTechnicalReport.id
+    const techReportId = pickFirst(rawDetail, [
+      'dealerTechnicianReportId',
+      'detailTechnicalReport.id',
+      'detailTechnicianReportId',
+      'technicianReportId',
+      'techReportId',
+      'bcktId',
+    ]);
     const rawVin = pickFirst(rawDetail, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']);
 
     const [wo, techReport] = await Promise.all([
@@ -180,8 +188,12 @@ export async function scanLevel1Queue(options = {}) {
     const vin = rawVin || pickFirst(wo, ['vin']);
     const asset = await fetchAssetSafe(vin);
 
-    const code = pickFirst(rawDetail, ['claimNumber', 'code', 'number']);
-    const wcsCode = (id && wcToWcsMap.get(String(id))) || (code && wcToWcsMap.get(String(code))) || null;
+    const code = pickFirst(rawDetail, ['warrantyClaimNumber', 'claimNumber', 'code', 'number']);
+    const wcsCode =
+      pickFirst(rawDetail, ['linkedWcsNumber']) ||
+      (id && wcToWcsMap.get(String(id))) ||
+      (code && wcToWcsMap.get(String(code))) ||
+      null;
 
     const normalized = normalizeWcRecord(rawDetail, { workOrder: wo, asset, technicianReport: techReport, wcsCode });
     // Bổ sung ảnh/video quét sâu từ cả WC & DTR để WC-07/WC-08 không bỏ sót ô upload riêng
@@ -192,8 +204,10 @@ export async function scanLevel1Queue(options = {}) {
     if (deepMedia.length > normalized.attachments.length) {
       normalized.attachments = deepMedia.map((m) => ({
         name: m.name,
+        docType: m.docType || '',
         category: `${m.source} ${m.section}`,
         mimeType: m.mimeType,
+        fileId: m.fileId || null,
         url: m.url,
       }));
     }
@@ -225,13 +239,15 @@ export async function scanLevel1Queue(options = {}) {
     const vin = rawVin || pickFirst(wo, ['vin']);
     const asset = await fetchAssetSafe(vin);
 
-    const normalized = normalizeWtRecord(rawDetail, { workOrder: wo, asset });
+    const normalized = normalizeWtRecord(rawDetail, { workOrder: wo, asset, listItem: item });
     const deepMedia = extractMediaItems(rawDetail, 'WT');
     if (deepMedia.length > normalized.attachments.length) {
       normalized.attachments = deepMedia.map((m) => ({
         name: m.name,
+        docType: m.docType || '',
         category: m.section,
         mimeType: m.mimeType,
+        fileId: m.fileId || null,
         url: m.url,
       }));
     }

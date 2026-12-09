@@ -104,6 +104,18 @@ export const QUICK_PHOTO_DEFECTS = Object.freeze({
   ],
 });
 
+export const WT_DOC_TYPE_LABELS = Object.freeze({
+  vehicleRegistrationImages: '(1) Giấy tờ / Đăng ký xe',
+  rsaIncidentImages: '(2) Ảnh sự vụ RSA',
+  googleMapsImages: '(3) Ảnh km Google Maps',
+  odoImages: '(4) Ảnh ODO',
+  faultConditionImages: '(5) Ảnh/video hiện trạng lỗi',
+  rescueSceneImages: '(6) Ảnh/video thực hiện cứu hộ',
+  vehicleAtWorkshopImages: '(7) Ảnh xe về tới xưởng (nhận diện XDV)',
+  handoverReportImages: '(8) Biên bản giao nhận',
+  additionalCostImages: '(9) Ảnh công việc phát sinh chi phí',
+});
+
 export function detectMediaKind(url, mimeType = '', name = '') {
   const mime = String(mimeType || '').toLowerCase();
   const target = `${name || ''} ${url || ''}`;
@@ -113,30 +125,43 @@ export function detectMediaKind(url, mimeType = '', name = '') {
   return 'file';
 }
 
+function formatSectionLabel(rawCategory, pathKey) {
+  const cat = String(rawCategory || '').trim();
+  if (cat && WT_DOC_TYPE_LABELS[cat]) return WT_DOC_TYPE_LABELS[cat];
+  return cat || String(pathKey || 'Đính kèm chung').trim();
+}
+
 /**
  * Quét đệ quy toàn bộ ảnh/video/file trong 1 object JSON (WC, WT hoặc DTR)
- * để không bỏ sót bất kỳ ô upload riêng nào trong DTR/DMS.
+ * Hỗ trợ đầy đủ tên trường thật của VinFast DMS: sourceUrl, documentUrl, fileUrl, url, docType, fileId...
  */
 export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
   if (!rawObject || typeof rawObject !== 'object') return [];
 
   const found = [];
-  const seenUrls = new Set();
+  const seenKeys = new Set();
 
-  function addItem({ url, name, category, mimeType, section }) {
+  function addItem({ url, fileId, name, category, mimeType, section }) {
     const cleanUrl = String(url || '').trim();
-    if (!cleanUrl) return;
-    if (seenUrls.has(cleanUrl)) return;
-    seenUrls.add(cleanUrl);
+    const cleanFileId = String(fileId || '').trim();
+    if (!cleanUrl && !cleanFileId) return;
 
-    const fileName = String(name || cleanUrl.split('/').pop().split('?')[0] || 'file').trim();
+    const dedupeKey = cleanUrl || `fileId:${cleanFileId}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+
+    const fileName = String(
+      name || (cleanUrl ? cleanUrl.split('/').pop().split('?')[0] : '') || cleanFileId || 'file'
+    ).trim();
     const kind = detectMediaKind(cleanUrl, mimeType, fileName);
 
     found.push({
       id: `${sourceLabel}_${found.length + 1}`,
       source: sourceLabel,
-      section: String(category || section || 'Đính kèm chung').trim(),
+      docType: String(category || '').trim(),
+      section: formatSectionLabel(category, section),
       name: fileName,
+      fileId: cleanFileId || null,
       mimeType: String(mimeType || ''),
       kind,
       url: cleanUrl,
@@ -147,7 +172,13 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
     if (!node || depth > maxDepth) return;
 
     if (typeof node === 'string') {
-      if (URL_RE.test(node) && (IMAGE_EXT_RE.test(node) || VIDEO_EXT_RE.test(node) || PDF_EXT_RE.test(node) || /(file|image|video|photo|media|attach|doc|upload|s3|cdn|storage)/i.test(pathKey))) {
+      if (
+        URL_RE.test(node) &&
+        (IMAGE_EXT_RE.test(node) ||
+          VIDEO_EXT_RE.test(node) ||
+          PDF_EXT_RE.test(node) ||
+          /(file|image|video|photo|media|attach|doc|upload|source|s3|cdn|storage)/i.test(pathKey))
+      ) {
         addItem({ url: node, section: pathKey });
       }
       return;
@@ -162,12 +193,30 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
 
     if (typeof node === 'object') {
       const candidateUrl =
-        node.url || node.fileUrl || node.downloadUrl || node.signedUrl || node.mediaUrl || node.imageUrl || node.videoUrl || node.src || node.link;
-      if (typeof candidateUrl === 'string' && URL_RE.test(candidateUrl)) {
+        node.sourceUrl ||
+        node.documentUrl ||
+        node.url ||
+        node.fileUrl ||
+        node.downloadUrl ||
+        node.signedUrl ||
+        node.presignedUrl ||
+        node.previewUrl ||
+        node.mediaUrl ||
+        node.imageUrl ||
+        node.videoUrl ||
+        node.src ||
+        node.link ||
+        (typeof node.filePath === 'string' && URL_RE.test(node.filePath) ? node.filePath : null);
+
+      const candidateFileId = node.fileId || (node.docType && node.id ? node.id : null);
+      const hasFileMeta = Boolean(candidateUrl || (candidateFileId && (node.fileName || node.mimeType || node.docType)));
+
+      if (hasFileMeta) {
         addItem({
-          url: candidateUrl,
+          url: typeof candidateUrl === 'string' ? candidateUrl : '',
+          fileId: candidateFileId,
           name: node.fileName || node.originalName || node.name || node.title || '',
-          category: node.category || node.documentType || node.attachmentType || node.groupName || node.fieldName || node.type || '',
+          category: node.docType || node.category || node.documentType || node.attachmentType || node.groupName || node.fieldName || node.type || '',
           mimeType: node.mimeType || node.contentType || node.fileType || '',
           section: pathKey,
         });
@@ -175,7 +224,7 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
 
       for (const [k, v] of Object.entries(node)) {
         if (!v || typeof v === 'number' || typeof v === 'boolean') continue;
-        if (k === 'approvalHistory' || k === 'partLineItems' || k === 'workOrderLineItems') continue;
+        if (k === 'approvalHistory' || k === 'approvalDetails' || k === 'partLineItems' || k === 'workOrderLineItems') continue;
         const nextPath = pathKey ? `${pathKey}.${k}` : k;
         walk(v, nextPath, depth + 1);
       }
@@ -196,8 +245,9 @@ export function collectClaimMedia(evalResult) {
   const seen = new Set();
   const pushUnique = (list) => {
     for (const it of list) {
-      if (seen.has(it.url)) continue;
-      seen.add(it.url);
+      const k = it.url || (it.fileId ? `fileId:${it.fileId}` : it.id);
+      if (seen.has(k)) continue;
+      seen.add(k);
       items.push(it);
     }
   };

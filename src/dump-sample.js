@@ -672,17 +672,27 @@ export async function dumpSample(options = {}) {
     }
   }
 
-  // 2. Báo cáo kỹ thuật liên kết
-  const sampleTechReportId = findFirstField(wc._rawDetailsForLinking || [], [
+  // 2. Báo cáo kỹ thuật (DTR) liên kết
+  let sampleTechReportId = findFirstField(wc._rawDetailsForLinking || [], [
+    'dealerTechnicianReportId',
     'detailTechnicianReportId',
+    'detailTechnicalReportId',
     'technicianReportId',
     'techReportId',
     'technicalReportId',
     'bcktId',
   ]);
+  if (!sampleTechReportId) {
+    for (const d of wc._rawDetailsForLinking || []) {
+      if (d?.detailTechnicalReport?.id) {
+        sampleTechReportId = d.detailTechnicalReport.id;
+        break;
+      }
+    }
+  }
   if (sampleTechReportId) {
     try {
-      log('Đang kiểm tra 1 mẫu Báo cáo kỹ thuật liên kết...');
+      log(`Đang kiểm tra 1 mẫu Báo cáo kỹ thuật DTR (${sampleTechReportId})...`);
       const raw = await client.getTechnicianReportDetail(sampleTechReportId);
       const unwrapped = unwrapDetail(raw);
       linked.technicianReport = {
@@ -694,7 +704,7 @@ export async function dumpSample(options = {}) {
       errors.push({ step: 'linked_technicianReport', message: err.message, status: err.status || null });
     }
   } else {
-    linked.technicianReport = { note: 'Chưa thấy key technicianReportId rõ ràng trong 3 WC mẫu – sẽ đối chiếu lại trên detailSchema của WC.' };
+    linked.technicianReport = { note: 'Chưa thấy key dealerTechnicianReportId trong 3 WC mẫu.' };
   }
 
   // 3. Asset theo VIN

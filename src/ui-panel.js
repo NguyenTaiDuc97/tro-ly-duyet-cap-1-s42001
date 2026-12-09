@@ -505,7 +505,7 @@ export function mountLevel1Assistant(CONFIG) {
     const aiReport = state.aiReportsByCode[evalRes.code] || null;
     const commentNow = buildDmsReturnComment(evalRes);
 
-    const imageItems = mediaItems.filter((m) => m.kind === 'image');
+    const imageItems = mediaItems.filter((m) => m.kind === 'image' && Boolean(m.url));
     const sourceBadges = Object.entries(summary.bySource)
       .map(([src, cnt]) => `<span class="s42-pill blue">${esc(src)}: ${cnt} file</span>`)
       .join(' ');
@@ -513,15 +513,15 @@ export function mountLevel1Assistant(CONFIG) {
     const galleryHtml =
       mediaItems.length === 0
         ? `<div class="s42-card" style="color:#c62828;">
-            Không đọc thấy link ảnh/video nào trong JSON của ${esc(evalRes.code)}${evalRes.entityType === 'WC' ? ' và DTR' : ''}.
-            Hãy kiểm tra trực tiếp trên DMS hoặc chạy <strong>Bước 0 dumpSample()</strong> trong tab Cấu hình để kiểm tra tên trường ảnh của DMS.
+            Không đọc thấy file ảnh/video nào trong JSON của ${esc(evalRes.code)}${evalRes.entityType === 'WC' ? ' và DTR' : ''}.
+            Hãy kiểm tra trực tiếp trên DMS hoặc chạy <strong>Bước 0 dumpSample()</strong> trong tab Cấu hình.
           </div>`
         : `<div class="s42-thumb-grid">
             ${mediaItems
-              .map((m, i) => {
-                const imgIdx = imageItems.findIndex((x) => x.url === m.url);
+              .map((m) => {
+                const imgIdx = m.url ? imageItems.findIndex((x) => x.url === m.url) : -1;
                 const checkedAi = imgIdx !== -1 && imgIdx < 6 ? 'checked' : '';
-                if (m.kind === 'image') {
+                if (m.kind === 'image' && m.url) {
                   return `
                     <div class="s42-thumb-card">
                       <img class="s42-thumb-img s42-zoomable" src="${esc(m.url)}" data-caption="[${esc(m.source)} / ${esc(m.section)}] ${esc(m.name)}" alt="${esc(m.name)}" loading="lazy" />
@@ -537,7 +537,7 @@ export function mountLevel1Assistant(CONFIG) {
                       </div>
                     </div>`;
                 }
-                if (m.kind === 'video') {
+                if (m.kind === 'video' && m.url) {
                   return `
                     <div class="s42-thumb-card">
                       <video class="s42-thumb-video" src="${esc(m.url)}" controls preload="metadata"></video>
@@ -551,11 +551,15 @@ export function mountLevel1Assistant(CONFIG) {
                 return `
                   <div class="s42-thumb-card" style="padding:10px;justify-content:space-between;">
                     <div>
-                      <span class="s42-pill blue">${esc(m.source)} • ${esc(m.kind.toUpperCase())}</span>
+                      <span class="s42-pill ${m.kind === 'video' ? 'yellow' : 'blue'}">${esc(m.source)} • ${esc(m.kind.toUpperCase())}</span>
                       <div style="font-weight:600;margin-top:6px;word-break:break-word;">${esc(m.section)}</div>
                       <div style="font-size:11px;color:#64748b;margin-top:2px;word-break:break-all;">${esc(m.name)}</div>
                     </div>
-                    <a class="s42-btn" style="margin-top:8px;justify-content:center;" href="${esc(m.url)}" target="_blank" rel="noopener">Mở file trên tab mới</a>
+                    ${
+                      m.url
+                        ? `<a class="s42-btn" style="margin-top:8px;justify-content:center;" href="${esc(m.url)}" target="_blank" rel="noopener">Mở file trên tab mới</a>`
+                        : `<div style="font-size:10.5px;color:#64748b;margin-top:8px;">Đã có file trên DMS (mở trực tiếp trong hồ sơ DMS để xem ảnh gốc)</div>`
+                    }
                   </div>`;
               })
               .join('')}

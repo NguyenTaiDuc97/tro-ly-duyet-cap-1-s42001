@@ -146,3 +146,44 @@ test('runGeminiImageInspection sends selected images to Gemini and returns advis
   assert.equal(res.dtcPhotoHasVinAndDate, false);
   assert.equal(res.warnings[0].severity, SEVERITY.YELLOW);
 });
+
+test('extractMediaItems reads real VinFast DMS WT documents[] (sourceUrl, docType, fileId)', () => {
+  const realWtShape = {
+    id: 'wt-1',
+    wtCode: 'S42001-WT-26-12-0001',
+    documents: [
+      {
+        id: 'd1',
+        fileId: 'f1',
+        docType: 'odoImages',
+        fileName: 'odo.jpg',
+        mimeType: 'image/jpeg',
+        sourceUrl: 'https://cdn.vinfast.com/wt/odo.jpg',
+      },
+      {
+        id: 'd2',
+        fileId: 'f2',
+        docType: 'handoverReportImages',
+        fileName: 'bbgn.jpg',
+        mimeType: 'image/jpeg',
+        sourceUrl: null,
+      },
+      {
+        id: 'd3',
+        fileId: 'f3',
+        docType: 'rescueSceneImages',
+        fileName: 'cuu_ho.mp4',
+        mimeType: 'video/mp4',
+        sourceUrl: 'https://cdn.vinfast.com/wt/cuu_ho.mp4',
+      },
+    ],
+  };
+
+  const items = extractMediaItems(realWtShape, 'WT');
+  assert.equal(items.length, 3);
+  assert.equal(items[0].docType, 'odoImages');
+  assert.match(items[0].section, /Ảnh ODO/);
+  assert.equal(items[1].fileId, 'f2');
+  assert.equal(items[1].url, '');
+  assert.equal(items[2].kind, 'video');
+});
