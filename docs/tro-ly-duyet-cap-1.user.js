@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.2.1
+// @version      1.3.0
 // @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -1238,17 +1238,27 @@ async function dumpSample(options = {}) {
     }
   }
 
-  // 2. Báo cáo kỹ thuật liên kết
-  const sampleTechReportId = findFirstField(wc._rawDetailsForLinking || [], [
+  // 2. Báo cáo kỹ thuật (DTR) liên kết
+  let sampleTechReportId = findFirstField(wc._rawDetailsForLinking || [], [
+    'dealerTechnicianReportId',
     'detailTechnicianReportId',
+    'detailTechnicalReportId',
     'technicianReportId',
     'techReportId',
     'technicalReportId',
     'bcktId',
   ]);
+  if (!sampleTechReportId) {
+    for (const d of wc._rawDetailsForLinking || []) {
+      if (d?.detailTechnicalReport?.id) {
+        sampleTechReportId = d.detailTechnicalReport.id;
+        break;
+      }
+    }
+  }
   if (sampleTechReportId) {
     try {
-      log('Đang kiểm tra 1 mẫu Báo cáo kỹ thuật liên kết...');
+      log(`Đang kiểm tra 1 mẫu Báo cáo kỹ thuật DTR (${sampleTechReportId})...`);
       const raw = await client.getTechnicianReportDetail(sampleTechReportId);
       const unwrapped = unwrapDetail(raw);
       linked.technicianReport = {
@@ -1260,7 +1270,7 @@ async function dumpSample(options = {}) {
       errors.push({ step: 'linked_technicianReport', message: err.message, status: err.status || null });
     }
   } else {
-    linked.technicianReport = { note: 'Chưa thấy key technicianReportId rõ ràng trong 3 WC mẫu – sẽ đối chiếu lại trên detailSchema của WC.' };
+    linked.technicianReport = { note: 'Chưa thấy key dealerTechnicianReportId trong 3 WC mẫu.' };
   }
 
   // 3. Asset theo VIN
@@ -1337,10 +1347,12 @@ async function dumpSample(options = {}) {
 
 // === src/normalize.js ===
 /**
- * Bộ chuẩn hóa dữ liệu DMS linh hoạt (WC, WT, WO, Asset, BCKT, WCS).
+ * Bộ chuẩn hóa dữ liệu DMS (đã ánh xạ theo JSON thực tế của VinFast S42001 từ Bước 0 dumpSample).
  *
  * Nguyên tắc:
- * - Đọc nhiều biến thể tên key của DMS (camelCase / snake_case / nested).
+ * - Ưu tiên chính xác các key thật của VinFast DMS (warrantyClaimNumber, dealerTechnicianReportId,
+ *   detailTechnicalReport.id, wtCode, rsaNumber, rsaCreatedDate, rescuerArrivalTime, distanceTraveled,
+ *   documents[].sourceUrl, approvalDetails[], ...), vẫn giữ fallback linh hoạt.
  * - Không bao giờ viết tắt họ tên CVDV.
  * - Trường không đọc được trả về null để Rule Engine ghi rõ "KHÔNG ĐỌC ĐƯỢC – cần kiểm tra tay".
  */
@@ -1378,7 +1390,6 @@ function toDateOrNull(val) {
     return Number.isNaN(d.getTime()) ? null : d;
   }
   const s = String(val).trim();
-  // Hỗ trợ DD/MM/YYYY [HH:mm]
   const dmy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
   if (dmy) {
     const [, dd, mm, yyyy, hh = '00', mi = '00'] = dmy;
@@ -1390,68 +1401,85 @@ function toDateOrNull(val) {
 }
 
 /**
- * Chuẩn hóa lịch sử duyệt (approvalHistory).
+ * Chuẩn hóa lịch sử duyệt:
+ * - WC dùng `approvalHistory[]` ({ action, approvalSequence, approverName, createdAt, reason, status, submittedByName })
+ * - WT dùng `approvalDetails[]` ({ actionBy, actionSource, actionTimestamp, approvalLevel, approvalSequence, approvedBy, newStatus, previousStatus, remarks })
  */
 function normalizeApprovalHistory(rawRecord) {
   const arr =
     pickFirst(rawRecord, [
       'approvalHistory',
+      'approvalDetails',
       'approvalHistories',
       'approval_history',
       'histories',
       'history',
-      'logs',
     ]) || [];
   if (!Array.isArray(arr)) return [];
 
   return arr.map((h) => ({
-    actor: pickFirst(h, ['approverName', 'actorName', 'userName', 'createdByName', 'user.fullName', 'approver', 'createdBy']) || null,
-    level: pickFirst(h, ['approvalLevel', 'level', 'step', 'stage', 'tier', 'role']) ?? null,
-    action: String(pickFirst(h, ['action', 'decision', 'status', 'type', 'event']) || '').trim(),
-    comment: String(pickFirst(h, ['comment', 'note', 'reason', 'remark', 'rejectReason', 'returnReason']) || '').trim(),
-    timestamp: toDateOrNull(pickFirst(h, ['createdAt', 'actionDate', 'timestamp', 'updatedAt', 'approvedAt', 'date'])),
+    actor:
+      pickFirst(h, ['approverName', 'approvedBy', 'actionBy', 'submittedByName', 'actorName', 'userName', 'createdByName']) ||
+      null,
+    level: pickFirst(h, ['approvalLevel', 'approvalSequence', 'level', 'step', 'stage', 'tier']) ?? null,
+    action: String(pickFirst(h, ['action', 'newStatus', 'status', 'decision', 'type']) || '').trim(),
+    status: String(pickFirst(h, ['newStatus', 'status']) || '').trim(),
+    previousStatus: pickFirst(h, ['previousStatus']) || null,
+    comment: String(pickFirst(h, ['reason', 'remarks', 'comment', 'note', 'rejectReason', 'returnReason']) || '').trim(),
+    timestamp: toDateOrNull(pickFirst(h, ['actionTimestamp', 'createdAt', 'updatedAt', 'actionDate', 'timestamp'])),
     raw: h,
   }));
 }
 
 /**
  * Kiểm tra xem 1 bản ghi WC/WT có đang ở trạng thái CHỜ DUYỆT CẤP 1 hay không.
+ * Enum thật trên VinFast DMS: "PENDING_LEVEL_1_APPROVAL" (cấp 2 là "PENDING_LEVEL_2_APPROVAL").
  */
 function isPendingLevel1(rawRecord) {
   if (!rawRecord || typeof rawRecord !== 'object') return false;
 
-  const statusParts = [
-    pickFirst(rawRecord, ['status', 'claimStatus', 'towingStatus', 'approvalStatus', 'state']),
-    pickFirst(rawRecord, ['subStatus', 'currentStep', 'currentStage', 'approvalStep']),
-  ]
-    .filter((v) => v !== null && v !== undefined)
-    .map((v) => String(v).trim());
+  const primaryStatus = String(
+    pickFirst(rawRecord, ['status', 'claimStatus', 'towingStatus', 'approvalStatus', 'state']) || ''
+  ).trim();
+  const upper = primaryStatus.toUpperCase();
+
+  // Khớp trực tiếp enum thật của VinFast DMS
+  if (upper === 'PENDING_LEVEL_1_APPROVAL') return true;
+  if (
+    upper === 'PENDING_LEVEL_2_APPROVAL' ||
+    upper === 'PENDING_LEVEL_3_APPROVAL' ||
+    upper === 'APPROVED' ||
+    upper === 'DRAFT' ||
+    upper === 'CANCELLED' ||
+    upper === 'CLOSED' ||
+    upper === 'LEVEL_1_RETURNED' ||
+    upper === 'LEVEL_2_RETURNED'
+  ) {
+    return false;
+  }
 
   const levelVal = pickFirst(rawRecord, ['currentApprovalLevel', 'approvalLevel', 'currentLevel', 'level', 'tier']);
-  const joined = statusParts.join(' ').toLowerCase();
+  const joined = primaryStatus.toLowerCase();
 
-  // Loại trừ rõ ràng các trạng thái đã duyệt / bị hủy / bị khóa / chờ cấp 2
-  if (/(approved|completed|paid|settled|closed|cancelled|canceled|locked|draft|nháp|đã duyệt|hoàn thành|đã hủy|khóa)/i.test(joined)) {
+  if (/(approved|completed|paid|settled|closed|cancelled|canceled|locked|draft|returned|rejected|nháp|đã duyệt|hoàn thành|đã hủy|khóa)/i.test(joined)) {
     return false;
   }
-  if (/(level_?2|tier_?2|cap_?2|cấp 2|vinfast_review|vf_pending|ho_review|pending_vf|waiting_vf|pending_level_?2)/i.test(joined)) {
+  if (/(level_?2|tier_?2|cap_?2|cấp 2|vinfast_review|vf_pending|ho_review|pending_vf|waiting_vf)/i.test(joined)) {
     return false;
   }
-  if (levelVal !== null && /^(2|l2|tier_?2|level_?2|vf|ho)$/i.test(String(levelVal).trim())) {
+  if (levelVal !== null && /^(2|3|l2|tier_?2|level_?2|vf|ho)$/i.test(String(levelVal).trim())) {
     return false;
   }
 
-  // Khớp rõ chờ duyệt cấp 1 / dealer approval
   if (
-    /(pending.*(1|l1|tier_?1|level_?1|dealer|cap_?1)|waiting.*(1|l1|dealer|approval)|dealer_review|dealer_pending|cap_?1|cấp 1|chờ duyệt cấp 1|chờ gđdv|chờ qldv|submitted|in_review|pending_approval|waiting_approval)/i.test(
+    /(pending.*(1|l1|tier_?1|level_?1|dealer|cap_?1)|waiting.*(1|l1|dealer|approval)|dealer_review|dealer_pending|cap_?1|cấp 1|chờ duyệt cấp 1|pending_approval|waiting_approval)/i.test(
       joined
     )
   ) {
     return true;
   }
 
-  // Nếu status là pending/waiting và level là 1 hoặc chưa gắn cấp 2
-  if (/(pending|waiting|chờ duyệt|chờ)/i.test(joined)) {
+  if (/(pending|waiting|chờ duyệt)/i.test(joined)) {
     if (levelVal === null || /^(1|l1|tier_?1|level_?1|dealer)$/i.test(String(levelVal).trim())) {
       return true;
     }
@@ -1461,17 +1489,16 @@ function isPendingLevel1(rawRecord) {
 }
 
 /**
- * Chuẩn hóa danh sách file đính kèm trên WC / WT / BCKT.
+ * Chuẩn hóa danh sách file đính kèm trên WC / WT / DTR.
  */
 function normalizeAttachments(rawRecord, techReport = null) {
   const buckets = [
+    pickFirst(rawRecord, ['documents']),
     pickFirst(rawRecord, ['attachments']),
     pickFirst(rawRecord, ['files']),
-    pickFirst(rawRecord, ['documents']),
     pickFirst(rawRecord, ['images']),
     pickFirst(rawRecord, ['media']),
-    pickFirst(rawRecord, ['evidences']),
-    techReport ? pickFirst(techReport, ['attachments', 'files', 'images', 'documents']) : null,
+    techReport ? pickFirst(techReport, ['documents', 'attachments', 'files', 'images', 'media']) : null,
   ];
 
   const list = [];
@@ -1480,13 +1507,15 @@ function normalizeAttachments(rawRecord, techReport = null) {
       for (const item of b) {
         if (!item) continue;
         if (typeof item === 'string') {
-          list.push({ name: item.split('/').pop().split('?')[0], category: '', mimeType: '', url: item });
+          list.push({ name: item.split('/').pop().split('?')[0], docType: '', category: '', mimeType: '', url: item });
         } else if (typeof item === 'object') {
           list.push({
             name: String(pickFirst(item, ['fileName', 'name', 'originalName', 'title', 'label']) || ''),
-            category: String(pickFirst(item, ['category', 'documentType', 'type', 'group', 'attachmentType', 'tag', 'fieldName']) || ''),
+            docType: String(pickFirst(item, ['docType', 'documentType', 'category', 'type', 'attachmentType']) || ''),
+            category: String(pickFirst(item, ['docType', 'category', 'documentType', 'type', 'group', 'fieldName']) || ''),
             mimeType: String(pickFirst(item, ['mimeType', 'contentType', 'fileType']) || ''),
-            url: String(pickFirst(item, ['url', 'fileUrl', 'downloadUrl', 'path', 'link']) || ''),
+            fileId: pickFirst(item, ['fileId', 'id']) || null,
+            url: String(pickFirst(item, ['sourceUrl', 'documentUrl', 'url', 'fileUrl', 'downloadUrl', 'path', 'link']) || ''),
           });
         }
       }
@@ -1496,130 +1525,168 @@ function normalizeAttachments(rawRecord, techReport = null) {
 }
 
 /**
- * Chuẩn hóa 1 Đề xuất bảo hành (WC) kết hợp dữ liệu WO, BCKT, Asset, WCS.
+ * Chuẩn hóa 1 Đề xuất bảo hành (WC) theo đúng schema thật của VinFast DMS S42001.
  */
 function normalizeWcRecord(rawWc, context = {}) {
   const wo = context.workOrder || rawWc.workOrder || null;
   const asset = context.asset || rawWc.asset || rawWc.vehicle || null;
-  const techReport = context.technicianReport || rawWc.technicianReport || rawWc.detailTechnicianReport || null;
+  const techReport = context.technicianReport || rawWc.technicianReport || null;
 
   const id = pickFirst(rawWc, ['id', '_id', 'claimId']);
-  const code = pickFirst(rawWc, ['claimNumber', 'warrantyClaimNumber', 'code', 'number']) || (id ? String(id) : MISSING_DATA_LABEL);
-  const workOrderId = pickFirst(rawWc, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
+  const code =
+    pickFirst(rawWc, ['warrantyClaimNumber', 'claimNumber', 'code', 'number']) ||
+    (id ? String(id) : MISSING_DATA_LABEL);
+  const workOrderId = pickFirst(rawWc, ['workOrderId', 'woId', 'workOrder.id']);
   const workOrderNumber =
     pickFirst(wo, ['workOrderNumber', 'number', 'code']) ||
     pickFirst(rawWc, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']) ||
     MISSING_DATA_LABEL;
 
+  // Giữ nguyên họ tên đầy đủ CVDV (không bao giờ viết tắt)
   const cvdvFullName =
     pickFirst(wo, ['assignedServiceAdvisorName', 'serviceAdvisorName', 'advisorName']) ||
     pickFirst(rawWc, [
       'assignedServiceAdvisorName',
-      'serviceAdvisorName',
-      'advisorName',
+      'submittedByName',
       'createdByName',
-      'serviceAdvisor.fullName',
-      'createdBy.fullName',
+      'responsibleUserName',
+      'serviceAdvisorName',
+      'updatedByName',
     ]) ||
     MISSING_DATA_LABEL;
 
   const vin =
-    pickFirst(rawWc, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']) ||
+    pickFirst(rawWc, ['vin', 'vehicleVin']) ||
     pickFirst(wo, ['vin']) ||
-    pickFirst(asset, ['vin']) ||
+    pickFirst(asset, ['vinNumber', 'vin']) ||
     MISSING_DATA_LABEL;
 
   const licensePlate =
-    pickFirst(rawWc, ['licensePlate', 'plateNumber', 'vehicle.licensePlate', 'asset.licensePlate']) ||
     pickFirst(wo, ['licensePlate']) ||
+    pickFirst(rawWc, ['licensePlate', 'plateNumber']) ||
     pickFirst(asset, ['licensePlate']) ||
     MISSING_DATA_LABEL;
 
   const totalAmount = toNumberOrNull(
     pickFirst(rawWc, [
+      'totalRequestedAmountInclTax',
+      'totalRequestedAmountExclTax',
       'totalAmount',
       'totalClaimAmount',
       'claimAmount',
       'grandTotal',
-      'totalPrice',
       'amount',
-      'totalBeforeTax',
-      'totalAfterTax',
     ])
   );
+  const totalAmountExclTax = toNumberOrNull(pickFirst(rawWc, ['totalRequestedAmountExclTax']));
 
-  const claimType = String(
-    pickFirst(rawWc, ['warrantyType', 'claimType', 'claimTypeName', 'type', 'repairType', 'warrantyCategory']) || ''
-  ).trim();
+  const warrantyType = String(pickFirst(rawWc, ['warrantyType', 'claimType', 'type']) || '').trim();
+  const requestType = String(pickFirst(rawWc, ['requestType', 'typeOfWarranty']) || '').trim();
+  const warrantyTypeLabelVi = String(pickFirst(rawWc, ['warrantyTypeLabels.labelVi', 'requestTypeLabels.labelVi']) || '').trim();
+  const claimType = [warrantyType, requestType, warrantyTypeLabelVi].filter(Boolean).join(' / ');
 
-  const famNo = pickFirst(rawWc, ['famNo', 'famNumber', 'campaignCode', 'campaignNo', 'recallCode']) ||
-    pickFirst(asset, ['famNo', 'famNumber', 'activeCampaignCode']) || null;
+  const workOrderLineItems = pickFirst(rawWc, ['workOrderLineItems', 'laborLineItems', 'labors']) || [];
+  const partLineItems = pickFirst(rawWc, ['partLineItems', 'parts', 'claimParts']) || [];
 
-  const openCampaigns =
-    pickFirst(asset, ['openCampaigns', 'campaigns', 'activeCampaigns', 'recalls']) ||
-    pickFirst(rawWc, ['openCampaigns', 'campaigns']) ||
-    [];
+  // Tìm FAM / Campaign No trên WC hoặc trên line items hoặc trên WO
+  const lineCampaigns = [];
+  if (Array.isArray(workOrderLineItems)) {
+    for (const li of workOrderLineItems) {
+      if (Array.isArray(li?.campaigns)) {
+        for (const c of li.campaigns) lineCampaigns.push(c);
+      }
+    }
+  }
+  const famNo =
+    pickFirst(rawWc, ['serviceCampaignNo', 'famNo', 'famNumber', 'campaignCode', 'campaignNo']) ||
+    (lineCampaigns[0]?.campaignNumber || null) ||
+    pickFirst(asset, ['famNo', 'activeCampaignCode']) ||
+    null;
 
-  const approvalHistory = normalizeApprovalHistory(rawWc);
-  const partLineItems =
-    pickFirst(rawWc, ['partLineItems', 'parts', 'claimParts', 'partItems']) || [];
-  const workOrderLineItems =
-    pickFirst(rawWc, ['workOrderLineItems', 'laborLineItems', 'labors', 'jobs', 'lineItems']) || [];
+  const woNotAppliedCampaigns = Array.isArray(wo?.notAppliedProductServiceCampaignItem)
+    ? wo.notAppliedProductServiceCampaignItem
+    : [];
+  const openCampaigns = [
+    ...lineCampaigns,
+    ...(Array.isArray(rawWc.openCampaigns) ? rawWc.openCampaigns : []),
+    ...(Array.isArray(asset?.openCampaigns) ? asset.openCampaigns : []),
+    ...woNotAppliedCampaigns.map((idStr) => ({ pscId: idStr, notAppliedOnWo: true })),
+  ];
 
-  const mainPartCode = pickFirst(rawWc, ['mainPartCode', 'causalPartCode', 'primaryPartCode', 'mainPart.code', 'causalPart.partCode']);
-  const mainLaborCode = pickFirst(rawWc, ['mainLaborCode', 'primaryLaborCode', 'mainJobCode', 'mainOperationCode']);
-  const cccCode = pickFirst(rawWc, ['cccCode', 'ccc', 'causalCode', 'conditionCode', 'complaintCode', 'symptomCode']);
+  const mainPartCode =
+    pickFirst(rawWc, ['mainPartName', 'mainPart', 'mainPartCode', 'causalPartCode', 'primaryPartCode']) || null;
+  const mainLaborCode =
+    pickFirst(rawWc, ['mainServiceName', 'mainService', 'mainLaborCode', 'primaryLaborCode']) || null;
 
-  const odoWc = toNumberOrNull(pickFirst(rawWc, ['odo', 'currentOdo', 'mileage', 'odometer']));
+  const cccParts = [
+    pickFirst(rawWc, ['failureCode1']),
+    pickFirst(rawWc, ['failureCode2']),
+    pickFirst(rawWc, ['failureCode3']),
+    pickFirst(rawWc, ['conditionCode']),
+  ].filter(Boolean);
+  const cccCode =
+    cccParts.length > 0
+      ? cccParts.join('-')
+      : pickFirst(rawWc, ['cccCode', 'ccc', 'causalCode', 'symptomCode']) || null;
+
+  const odoWc = toNumberOrNull(pickFirst(rawWc, ['currentOdo', 'odo', 'mileage']));
   const odoWo = toNumberOrNull(pickFirst(wo, ['currentOdo', 'odo', 'mileage']));
   const previousOdo = toNumberOrNull(
-    pickFirst(asset, ['previousOdo', 'lastOdo', 'lastServiceOdo']) ?? context.previousOdo
+    pickFirst(wo, ['lastMaintenanceMileage']) ?? pickFirst(asset, ['previousOdo', 'lastOdo']) ?? context.previousOdo
   );
 
   const serviceEndTime = toDateOrNull(
-    pickFirst(wo, ['serviceEndTime', 'completedAt', 'invoicedDate']) ||
-    pickFirst(rawWc, ['serviceEndTime', 'repairCompletedDate', 'workOrderCompletedAt', 'completedDate'])
+    pickFirst(wo, ['serviceEndTime', 'invoicedDate', 'readyForInvoicingTime']) ||
+    pickFirst(rawWc, ['serviceEndTime', 'repairCompletedDate', 'repairOrderOpenedAt'])
   );
 
   const submittedAt = toDateOrNull(
-    pickFirst(rawWc, ['submittedAt', 'submittedDate', 'createdAt', 'claimDate'])
+    pickFirst(rawWc, ['submitedAt', 'submittedAt', 'submittedDate', 'createdAt'])
   );
+  const returnedAt = toDateOrNull(pickFirst(rawWc, ['returnedAt']));
 
   const warrantyStartDate = toDateOrNull(
-    pickFirst(wo, ['warrantyStartDate']) || pickFirst(asset, ['warrantyStartDate']) || pickFirst(rawWc, ['warrantyStartDate'])
+    pickFirst(rawWc, ['warrantyStartDate']) || pickFirst(wo, ['warrantyStartDate']) || pickFirst(asset, ['warrantyStartDate'])
   );
   const warrantyEndDate = toDateOrNull(
-    pickFirst(wo, ['warrantyEndDate']) || pickFirst(asset, ['warrantyEndDate']) || pickFirst(rawWc, ['warrantyEndDate'])
+    pickFirst(rawWc, ['warrantyExpirationDate', 'warrantyEndDate']) ||
+    pickFirst(wo, ['warrantyEndDate']) ||
+    pickFirst(asset, ['warrantyEndDate'])
   );
+  const warrantyExpirationMileage = toNumberOrNull(pickFirst(rawWc, ['warrantyExpirationMileage']));
 
-  const attachments = normalizeAttachments(rawWc, techReport);
-  const technicianReportId = pickFirst(rawWc, [
-    'detailTechnicianReportId',
-    'technicianReportId',
-    'techReportId',
-    'technicalReportId',
-    'bcktId',
-  ]);
+  // Key DTR thật trên VinFast DMS: dealerTechnicianReportId & detailTechnicalReport.id
+  const technicianReportId =
+    pickFirst(rawWc, [
+      'dealerTechnicianReportId',
+      'detailTechnicalReport.id',
+      'detailTechnicianReportId',
+      'technicianReportId',
+      'techReportId',
+    ]) || null;
+  const dtrNumber = pickFirst(rawWc, ['detailTechnicalReport.dtrNumber']) || null;
 
   const wcsCode =
-    pickFirst(rawWc, ['claimSubmissionNumber', 'submissionNumber', 'wcsNumber', 'wcsCode', 'claimSubmission.submissionNumber']) ||
+    pickFirst(rawWc, ['linkedWcsNumber', 'claimSubmissionNumber', 'submissionNumber', 'wcsNumber']) ||
     context.wcsCode ||
     null;
 
   const customerRequest = String(
-    pickFirst(wo, ['customerRequest', 'symptom', 'description']) ||
-    pickFirst(rawWc, ['customerRequest', 'symptom', 'failureDescription', 'description']) ||
+    pickFirst(wo, ['customerRequest']) ||
+    pickFirst(rawWc, ['damageVerification', 'customerRequest', 'dealerResponseToVf', 'description']) ||
     ''
   ).trim();
 
   const dtcCodes =
-    pickFirst(techReport, ['dtcCodes', 'dtcs', 'faultCodes']) ||
+    pickFirst(techReport, ['dtcCodes', 'dtcs', 'faultCodes', 'dtcCode']) ||
     pickFirst(rawWc, ['dtcCodes', 'dtcs', 'faultCodes']) ||
     [];
 
+  const isGsm = Boolean(wo?.isGsm);
   const vehicleUsageText = [
-    pickFirst(asset, ['usageType', 'vehicleUsage', 'customerType', 'fleetType', 'plateColor', 'ownerType']),
-    pickFirst(rawWc, ['usageType', 'plateColor', 'customerType']),
+    isGsm ? 'GSM' : '',
+    pickFirst(wo, ['usage']),
+    pickFirst(asset, ['usage', 'usageType']),
     licensePlate,
   ]
     .filter(Boolean)
@@ -1629,16 +1696,19 @@ function normalizeWcRecord(rawWc, context = {}) {
     entityType: 'WC',
     id,
     code,
-    status: String(pickFirst(rawWc, ['status', 'claimStatus', 'approvalStatus', 'state']) || ''),
+    status: String(pickFirst(rawWc, ['status', 'claimStatus']) || ''),
     workOrderId,
     workOrderNumber,
     cvdvFullName,
     vin,
     licensePlate,
     totalAmount,
+    totalAmountExclTax,
+    warrantyType,
+    requestType,
     claimType,
     famNo,
-    openCampaigns: Array.isArray(openCampaigns) ? openCampaigns : [],
+    openCampaigns,
     mainPartCode,
     mainLaborCode,
     cccCode,
@@ -1650,77 +1720,86 @@ function normalizeWcRecord(rawWc, context = {}) {
     previousOdo,
     serviceEndTime,
     submittedAt,
+    returnedAt,
+    recordReopen: rawWc.recordReopen || null,
+    recordUnlock: rawWc.recordUnlock || null,
+    isResubmissionLocked: Boolean(rawWc.isResubmissionLocked || rawWc.recordUnlock?.isLocked),
+    isAudit: Boolean(rawWc.isAudit),
     warrantyStartDate,
     warrantyEndDate,
+    warrantyExpirationMileage,
     technicianReportId,
+    dtrNumber,
     hasTechnicianReport: Boolean(techReport || technicianReportId),
     techReport,
-    attachments,
-    approvalHistory,
+    attachments: normalizeAttachments(rawWc, techReport),
+    approvalHistory: normalizeApprovalHistory(rawWc),
     wcsCode,
     customerRequest,
     dtcCodes: Array.isArray(dtcCodes) ? dtcCodes : dtcCodes ? [String(dtcCodes)] : [],
+    isGsm,
     vehicleUsageText,
     raw: rawWc,
   };
 }
 
 /**
- * Chuẩn hóa 1 Đề xuất cứu hộ (WT) kết hợp dữ liệu WO & Asset.
+ * Chuẩn hóa 1 Đề xuất cứu hộ (WT) theo đúng schema thật của VinFast DMS S42001.
  */
 function normalizeWtRecord(rawWt, context = {}) {
+  const listItem = context.listItem || {};
   const wo = context.workOrder || rawWt.workOrder || null;
   const asset = context.asset || rawWt.asset || rawWt.vehicle || null;
 
-  const id = pickFirst(rawWt, ['id', '_id', 'towingId']);
-  const code = pickFirst(rawWt, ['towingNumber', 'claimNumber', 'code', 'number']) || (id ? String(id) : MISSING_DATA_LABEL);
-  const workOrderId = pickFirst(rawWt, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
+  const id = pickFirst(rawWt, ['id', '_id', 'towingId']) || pickFirst(listItem, ['id']);
+  const code =
+    pickFirst(rawWt, ['wtCode', 'towingNumber', 'claimNumber', 'code', 'number']) ||
+    pickFirst(listItem, ['wtCode']) ||
+    (id ? String(id) : MISSING_DATA_LABEL);
+  const workOrderId = pickFirst(rawWt, ['workOrderId', 'woId', 'workOrder.id']);
   const workOrderNumber =
     pickFirst(wo, ['workOrderNumber', 'number', 'code']) ||
-    pickFirst(rawWt, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']) ||
+    pickFirst(rawWt, ['workOrderNumber', 'woNumber']) ||
     MISSING_DATA_LABEL;
 
+  // Giữ nguyên họ tên đầy đủ CVDV (trên list WT là submittedBy, trên detail là userName / updatedByName)
   const cvdvFullName =
-    pickFirst(wo, ['assignedServiceAdvisorName', 'serviceAdvisorName', 'advisorName']) ||
-    pickFirst(rawWt, [
-      'assignedServiceAdvisorName',
-      'serviceAdvisorName',
-      'advisorName',
-      'createdByName',
-      'serviceAdvisor.fullName',
-      'createdBy.fullName',
-    ]) ||
+    pickFirst(wo, ['assignedServiceAdvisorName']) ||
+    pickFirst(listItem, ['submittedBy']) ||
+    pickFirst(rawWt, ['submittedBy', 'assignedServiceAdvisorName', 'userName', 'createdByName', 'updatedByName']) ||
     MISSING_DATA_LABEL;
 
   const vin =
-    pickFirst(rawWt, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']) ||
+    pickFirst(rawWt, ['vin', 'vehicleVin']) ||
     pickFirst(wo, ['vin']) ||
-    pickFirst(asset, ['vin']) ||
+    pickFirst(asset, ['vinNumber', 'vin']) ||
     MISSING_DATA_LABEL;
 
   const licensePlate =
-    pickFirst(rawWt, ['licensePlate', 'plateNumber', 'vehicle.licensePlate', 'asset.licensePlate']) ||
+    pickFirst(rawWt, ['plateNumber', 'licensePlate']) ||
     pickFirst(wo, ['licensePlate']) ||
-    pickFirst(asset, ['licensePlate']) ||
     MISSING_DATA_LABEL;
 
-  const rsaCode = String(pickFirst(rawWt, ['rsaCode', 'rsaNumber', 'rsaCaseNumber', 'rsaId', 'caseCode']) || '').trim() || null;
+  const plateMatchesAsset = rawWt.plateMatchesAsset !== undefined ? Boolean(rawWt.plateMatchesAsset) : null;
+
+  const rsaCode =
+    String(pickFirst(rawWt, ['rsaNumber', 'rsaCode', 'rsaCaseNumber', 'caseCode']) || '').trim() || null;
   const rsaCreatedAt = toDateOrNull(
-    pickFirst(rawWt, ['rsaCreatedAt', 'rsaCreatedTime', 'rsaStartTime', 'requestTime', 'incidentTime', 'createdRsaAt'])
+    pickFirst(rawWt, ['rsaCreatedDate', 'rsaCreatedAt', 'rsaCreatedTime', 'rsaStartTime'])
   );
   const chvArrivedAt = toDateOrNull(
-    pickFirst(rawWt, ['arrivedAt', 'arrivalTime', 'chvArrivedAt', 'rescuerArrivedAt', 'reachedAt', 'approachTime'])
+    pickFirst(rawWt, ['rescuerArrivalTime', 'arrivedAt', 'arrivalTime', 'chvArrivedAt'])
   );
 
-  const kmApp = toNumberOrNull(pickFirst(rawWt, ['kmApp', 'appKm', 'rsaKm', 'rsaDistance', 'appDistance']));
+  const kmApp = toNumberOrNull(pickFirst(rawWt, ['kmApp', 'appKm', 'rsaKm', 'rsaDistance']));
   const kmDms = toNumberOrNull(
-    pickFirst(rawWt, ['kmDms', 'dmsKm', 'distance', 'towingDistance', 'billableKm', 'chargedKm', 'totalKm', 'km'])
+    pickFirst(rawWt, ['distanceTraveled', 'kmDms', 'dmsKm', 'distance', 'towingDistance', 'billableKm', 'km'])
   );
 
-  const locationLat = pickFirst(rawWt, ['latitude', 'lat', 'pickupLat', 'location.lat', 'incidentLat']);
-  const locationLng = pickFirst(rawWt, ['longitude', 'lng', 'lon', 'pickupLng', 'location.lng', 'incidentLng']);
+  const locationLat = pickFirst(rawWt, ['latitude', 'lat', 'pickupLat']);
+  const locationLng = pickFirst(rawWt, ['longitude', 'lng', 'lon', 'pickupLng']);
   const locationAddress = String(
-    pickFirst(rawWt, ['location', 'pickupLocation', 'pickupAddress', 'incidentAddress', 'rsaLocation', 'address']) || ''
+    pickFirst(rawWt, ['customerAddress', 'location', 'pickupLocation', 'pickupAddress', 'incidentAddress', 'address']) || ''
   ).trim();
   const locationForMaps =
     locationLat !== null && locationLng !== null
@@ -1728,41 +1807,55 @@ function normalizeWtRecord(rawWt, context = {}) {
       : locationAddress || null;
 
   const totalAmount = toNumberOrNull(
-    pickFirst(rawWt, ['totalAmountBeforeTax', 'subTotal', 'totalAmount', 'totalCost', 'towingAmount', 'amount', 'grandTotal'])
+    pickFirst(rawWt, ['totalProposedAmount', 'totalAmountBeforeTax', 'subTotal', 'totalAmount', 'totalCost', 'amount'])
   );
 
-  const pullFee = toNumberOrNull(pickFirst(rawWt, ['pullFee', 'winchFee', 'pullingCost', 'basementPullFee', 'keoXeFee'])) || 0;
-  const craneFee = toNumberOrNull(pickFirst(rawWt, ['craneFee', 'craneCost', 'cauXeFee'])) || 0;
-  const rollerFee = toNumberOrNull(pickFirst(rawWt, ['rollerFee', 'rollerCost', 'dollyFee', 'conLanFee'])) || 0;
+  const rescueCostUnder10km = toNumberOrNull(pickFirst(rawWt, ['rescueCostUnder10km'])) || 0;
+  const rescueCostOver10km = toNumberOrNull(pickFirst(rawWt, ['rescueCostOver10km'])) || 0;
+  const pullFee = toNumberOrNull(pickFirst(rawWt, ['towingCost', 'pullFee', 'winchFee', 'pullingCost'])) || 0;
+  const craneFee = toNumberOrNull(pickFirst(rawWt, ['craneCost', 'craneFee'])) || 0;
+  const rollerFee = toNumberOrNull(pickFirst(rawWt, ['rollerCost', 'rollerFee', 'dollyFee'])) || 0;
   const rollerCount =
-    toNumberOrNull(pickFirst(rawWt, ['rollerCount', 'rollerQty', 'dollyCount', 'conLanQty'])) ??
+    toNumberOrNull(pickFirst(rawWt, ['rollerCount', 'rollerQty', 'dollyCount'])) ??
     (rollerFee > 0 ? Math.round(rollerFee / 100000) : 0);
-  const tollFee = toNumberOrNull(pickFirst(rawWt, ['tollFee', 'ferryFee', 'tollAndFerryFee', 'bridgeFee', 'veCauDuongFee'])) || 0;
+  const tollFee = toNumberOrNull(pickFirst(rawWt, ['tollCost', 'tollFee', 'ferryFee'])) || 0;
   const batteryJumpFee = toNumberOrNull(pickFirst(rawWt, ['jumpStartFee', 'batteryJumpFee', 'cauBinhFee'])) || 0;
 
+  const peakHourSurcharge = toNumberOrNull(pickFirst(rawWt, ['peakHourSurcharge'])) || 0;
+  const nightSurcharge = toNumberOrNull(pickFirst(rawWt, ['nightSurcharge'])) || 0;
+  const rescueCostHoliday = toNumberOrNull(pickFirst(rawWt, ['rescueCostHoliday'])) || 0;
+  const dispatchSurcharge = toNumberOrNull(pickFirst(rawWt, ['dispatchSurcharge'])) || 0;
+
   const costNote = String(
-    pickFirst(rawWt, ['costNote', 'cpchNote', 'feeNote', 'priceNote', 'towingNote', 'note', 'remark']) || ''
+    pickFirst(rawWt, ['dealerNote', 'dealerResponseToVf', 'costNote', 'cpchNote', 'note']) || ''
   ).trim();
   const towingReason = String(
-    pickFirst(rawWt, ['towingReason', 'rescueReason', 'reason', 'cause', 'incidentReason']) || ''
+    pickFirst(rawWt, ['causeOfRescue', 'towingReason', 'rescueReason', 'reason']) || ''
   ).trim();
   const customerNote = String(
-    pickFirst(rawWt, ['customerNote', 'customerRemark', 'khachHangGhiChu', 'noteFromCustomer']) || ''
+    pickFirst(rawWt, ['vinfastAgentNote', 'customerNote', 'customerRemark']) || ''
   ).trim();
 
-  const odoWt = toNumberOrNull(pickFirst(rawWt, ['odo', 'currentOdo', 'mileage', 'odometer']));
+  const odoWt = toNumberOrNull(pickFirst(rawWt, ['odoMeter', 'odo', 'currentOdo', 'mileage']));
   const odoWo = toNumberOrNull(pickFirst(wo, ['currentOdo', 'odo', 'mileage']));
   const previousOdo = toNumberOrNull(
-    pickFirst(asset, ['previousOdo', 'lastOdo', 'lastServiceOdo']) ?? context.previousOdo
+    pickFirst(wo, ['lastMaintenanceMileage']) ?? pickFirst(asset, ['previousOdo', 'lastOdo']) ?? context.previousOdo
   );
 
-  const submittedAt = toDateOrNull(pickFirst(rawWt, ['submittedAt', 'createdAt', 'claimDate']));
-  const attachments = normalizeAttachments(rawWt);
-  const approvalHistory = normalizeApprovalHistory(rawWt);
+  const submittedAt = toDateOrNull(pickFirst(rawWt, ['submitAt', 'submittedAt', 'createdAt']));
+  const warrantyStartDate = toDateOrNull(pickFirst(rawWt, ['warrantyStartDate']));
+  const warrantyEndDate = toDateOrNull(pickFirst(rawWt, ['warrantyExpirationDate', 'warrantyEndDate']));
+  const warrantyExpirationMileage = toNumberOrNull(pickFirst(rawWt, ['warrantyExpirationMileage']));
+
+  const isRescueBatteryDead = Boolean(rawWt.isRescueBatteryDead);
+  const isRescue12VBattery = Boolean(rawWt.isRescue12VBattery);
+  const purposeOfUse = String(pickFirst(rawWt, ['purposeOfUse']) || '').trim();
+  const isGsm = Boolean(wo?.isGsm) || /gsm|taxi|kinh doanh|dịch vụ|c/i.test(purposeOfUse);
 
   const vehicleUsageText = [
-    pickFirst(asset, ['usageType', 'vehicleUsage', 'customerType', 'fleetType', 'plateColor', 'ownerType']),
-    pickFirst(rawWt, ['usageType', 'plateColor', 'customerType']),
+    wo?.isGsm ? 'GSM' : '',
+    purposeOfUse,
+    pickFirst(wo, ['usage']),
     licensePlate,
   ]
     .filter(Boolean)
@@ -1772,12 +1865,14 @@ function normalizeWtRecord(rawWt, context = {}) {
     entityType: 'WT',
     id,
     code,
-    status: String(pickFirst(rawWt, ['status', 'towingStatus', 'approvalStatus', 'state']) || ''),
+    status: String(pickFirst(rawWt, ['status', 'towingStatus']) || ''),
+    method: String(pickFirst(rawWt, ['method']) || ''),
     workOrderId,
     workOrderNumber,
     cvdvFullName,
     vin,
     licensePlate,
+    plateMatchesAsset,
     rsaCode,
     rsaCreatedAt,
     chvArrivedAt,
@@ -1786,21 +1881,38 @@ function normalizeWtRecord(rawWt, context = {}) {
     locationAddress,
     locationForMaps,
     totalAmount,
+    rescueCostUnder10km,
+    rescueCostOver10km,
     pullFee,
     craneFee,
     rollerFee,
     rollerCount,
     tollFee,
     batteryJumpFee,
+    peakHourSurcharge,
+    nightSurcharge,
+    rescueCostHoliday,
+    dispatchSurcharge,
     costNote,
     towingReason,
     customerNote,
+    solutionRescue: String(pickFirst(rawWt, ['solutionRescue']) || '').trim(),
+    isRescueBatteryDead,
+    isRescue12VBattery,
+    purposeOfUse,
+    isGsm,
     odoWt,
     odoWo,
     previousOdo,
     submittedAt,
-    attachments,
-    approvalHistory,
+    warrantyStartDate,
+    warrantyEndDate,
+    warrantyExpirationMileage,
+    isSubmissionLocked: Boolean(rawWt.isSubmissionLocked || rawWt.recordUnlock?.isLocked),
+    recordReopen: rawWt.recordReopen || null,
+    recordUnlock: rawWt.recordUnlock || null,
+    attachments: normalizeAttachments(rawWt),
+    approvalHistory: normalizeApprovalHistory(rawWt),
     vehicleUsageText,
     raw: rawWt,
   };
@@ -1909,6 +2021,17 @@ const QUICK_PHOTO_DEFECTS = Object.freeze({
     },
   ],
 });
+const WT_DOC_TYPE_LABELS = Object.freeze({
+  vehicleRegistrationImages: '(1) Giấy tờ / Đăng ký xe',
+  rsaIncidentImages: '(2) Ảnh sự vụ RSA',
+  googleMapsImages: '(3) Ảnh km Google Maps',
+  odoImages: '(4) Ảnh ODO',
+  faultConditionImages: '(5) Ảnh/video hiện trạng lỗi',
+  rescueSceneImages: '(6) Ảnh/video thực hiện cứu hộ',
+  vehicleAtWorkshopImages: '(7) Ảnh xe về tới xưởng (nhận diện XDV)',
+  handoverReportImages: '(8) Biên bản giao nhận',
+  additionalCostImages: '(9) Ảnh công việc phát sinh chi phí',
+});
 function detectMediaKind(url, mimeType = '', name = '') {
   const mime = String(mimeType || '').toLowerCase();
   const target = `${name || ''} ${url || ''}`;
@@ -1918,30 +2041,43 @@ function detectMediaKind(url, mimeType = '', name = '') {
   return 'file';
 }
 
+function formatSectionLabel(rawCategory, pathKey) {
+  const cat = String(rawCategory || '').trim();
+  if (cat && WT_DOC_TYPE_LABELS[cat]) return WT_DOC_TYPE_LABELS[cat];
+  return cat || String(pathKey || 'Đính kèm chung').trim();
+}
+
 /**
  * Quét đệ quy toàn bộ ảnh/video/file trong 1 object JSON (WC, WT hoặc DTR)
- * để không bỏ sót bất kỳ ô upload riêng nào trong DTR/DMS.
+ * Hỗ trợ đầy đủ tên trường thật của VinFast DMS: sourceUrl, documentUrl, fileUrl, url, docType, fileId...
  */
 function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
   if (!rawObject || typeof rawObject !== 'object') return [];
 
   const found = [];
-  const seenUrls = new Set();
+  const seenKeys = new Set();
 
-  function addItem({ url, name, category, mimeType, section }) {
+  function addItem({ url, fileId, name, category, mimeType, section }) {
     const cleanUrl = String(url || '').trim();
-    if (!cleanUrl) return;
-    if (seenUrls.has(cleanUrl)) return;
-    seenUrls.add(cleanUrl);
+    const cleanFileId = String(fileId || '').trim();
+    if (!cleanUrl && !cleanFileId) return;
 
-    const fileName = String(name || cleanUrl.split('/').pop().split('?')[0] || 'file').trim();
+    const dedupeKey = cleanUrl || `fileId:${cleanFileId}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+
+    const fileName = String(
+      name || (cleanUrl ? cleanUrl.split('/').pop().split('?')[0] : '') || cleanFileId || 'file'
+    ).trim();
     const kind = detectMediaKind(cleanUrl, mimeType, fileName);
 
     found.push({
       id: `${sourceLabel}_${found.length + 1}`,
       source: sourceLabel,
-      section: String(category || section || 'Đính kèm chung').trim(),
+      docType: String(category || '').trim(),
+      section: formatSectionLabel(category, section),
       name: fileName,
+      fileId: cleanFileId || null,
       mimeType: String(mimeType || ''),
       kind,
       url: cleanUrl,
@@ -1952,7 +2088,13 @@ function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
     if (!node || depth > maxDepth) return;
 
     if (typeof node === 'string') {
-      if (URL_RE.test(node) && (IMAGE_EXT_RE.test(node) || VIDEO_EXT_RE.test(node) || PDF_EXT_RE.test(node) || /(file|image|video|photo|media|attach|doc|upload|s3|cdn|storage)/i.test(pathKey))) {
+      if (
+        URL_RE.test(node) &&
+        (IMAGE_EXT_RE.test(node) ||
+          VIDEO_EXT_RE.test(node) ||
+          PDF_EXT_RE.test(node) ||
+          /(file|image|video|photo|media|attach|doc|upload|source|s3|cdn|storage)/i.test(pathKey))
+      ) {
         addItem({ url: node, section: pathKey });
       }
       return;
@@ -1967,12 +2109,30 @@ function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
 
     if (typeof node === 'object') {
       const candidateUrl =
-        node.url || node.fileUrl || node.downloadUrl || node.signedUrl || node.mediaUrl || node.imageUrl || node.videoUrl || node.src || node.link;
-      if (typeof candidateUrl === 'string' && URL_RE.test(candidateUrl)) {
+        node.sourceUrl ||
+        node.documentUrl ||
+        node.url ||
+        node.fileUrl ||
+        node.downloadUrl ||
+        node.signedUrl ||
+        node.presignedUrl ||
+        node.previewUrl ||
+        node.mediaUrl ||
+        node.imageUrl ||
+        node.videoUrl ||
+        node.src ||
+        node.link ||
+        (typeof node.filePath === 'string' && URL_RE.test(node.filePath) ? node.filePath : null);
+
+      const candidateFileId = node.fileId || (node.docType && node.id ? node.id : null);
+      const hasFileMeta = Boolean(candidateUrl || (candidateFileId && (node.fileName || node.mimeType || node.docType)));
+
+      if (hasFileMeta) {
         addItem({
-          url: candidateUrl,
+          url: typeof candidateUrl === 'string' ? candidateUrl : '',
+          fileId: candidateFileId,
           name: node.fileName || node.originalName || node.name || node.title || '',
-          category: node.category || node.documentType || node.attachmentType || node.groupName || node.fieldName || node.type || '',
+          category: node.docType || node.category || node.documentType || node.attachmentType || node.groupName || node.fieldName || node.type || '',
           mimeType: node.mimeType || node.contentType || node.fileType || '',
           section: pathKey,
         });
@@ -1980,7 +2140,7 @@ function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
 
       for (const [k, v] of Object.entries(node)) {
         if (!v || typeof v === 'number' || typeof v === 'boolean') continue;
-        if (k === 'approvalHistory' || k === 'partLineItems' || k === 'workOrderLineItems') continue;
+        if (k === 'approvalHistory' || k === 'approvalDetails' || k === 'partLineItems' || k === 'workOrderLineItems') continue;
         const nextPath = pathKey ? `${pathKey}.${k}` : k;
         walk(v, nextPath, depth + 1);
       }
@@ -2001,8 +2161,9 @@ function collectClaimMedia(evalResult) {
   const seen = new Set();
   const pushUnique = (list) => {
     for (const it of list) {
-      if (seen.has(it.url)) continue;
-      seen.add(it.url);
+      const k = it.url || (it.fileId ? `fileId:${it.fileId}` : it.id);
+      if (seen.has(k)) continue;
+      seen.add(k);
       items.push(it);
     }
   };
@@ -2428,13 +2589,17 @@ function calcWcDeadline(
 }
 
 function isCampaignType(claimType) {
-  return /(chiến dịch|chien_?dich|campaign|recall|cải tiến|cai_?tien|service_?campaign|fam)/i.test(String(claimType || ''));
+  return /(chiến dịch|chien_?dich|campaign|recall|cải tiến|cai_?tien|service_?campaign|continuous_?improvement|con_?improve|fam)/i.test(
+    String(claimType || '')
+  );
 }
 
 function isOtherWarrantyType(claimType) {
   if (!claimType) return false;
   if (isCampaignType(claimType)) return false;
-  return /(bảo hành khác|bao_?hanh_?khac|other|normal|standard|regular|warranty)/i.test(String(claimType));
+  return /(bảo hành khác|bao_?hanh_?khac|other|normal|standard|cust_?veh|customer_?vehicle|regular|warranty)/i.test(
+    String(claimType)
+  );
 }
 
 function isSupport50Type(claimType) {
@@ -2442,7 +2607,7 @@ function isSupport50Type(claimType) {
 }
 
 function hasAttachmentMatching(attachments, regex) {
-  return (attachments || []).some((a) => regex.test(`${a.name || ''} ${a.category || ''} ${a.url || ''}`));
+  return (attachments || []).some((a) => regex.test(`${a.name || ''} ${a.docType || ''} ${a.category || ''} ${a.url || ''}`));
 }
 
 /**
@@ -2464,20 +2629,35 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
     add('WC-01', SEVERITY.INFO, `${authority.label} (< ${authority.threshold.toLocaleString('vi-VN')}đ).`);
   }
 
-  // WC-02: Thời hạn 7 ngày / 3 ngày & số lần trả về
+  // WC-02: Thời hạn 7 ngày / 3 ngày & số lần trả về (ưu tiên dữ liệu trực tiếp từ recordReopen của DMS)
   const returnEvents = (wc.approvalHistory || []).filter((h) =>
-    /(return|reject|trả về|từ chối|rework)/i.test(`${h.action} ${h.comment}`)
+    /(return|reject|trả về|từ chối|rework)/i.test(`${h.action} ${h.status || ''} ${h.comment}`)
   );
-  const lastReturnedAt = returnEvents.length > 0 ? returnEvents[returnEvents.length - 1].timestamp : null;
+  const lastReturnedAt = wc.returnedAt || (returnEvents.length > 0 ? returnEvents[returnEvents.length - 1].timestamp : null);
+  const rejectCount =
+    wc.recordReopen && typeof wc.recordReopen.level1ReturnCount === 'number'
+      ? Math.max(wc.recordReopen.level1ReturnCount, returnEvents.length)
+      : returnEvents.length;
+
   const deadline = calcWcDeadline(
     {
       serviceEndTime: wc.serviceEndTime,
       lastReturnedAt,
       referenceDate: context.now || new Date(),
-      rejectCountAtCurrentLevel: returnEvents.length,
+      rejectCountAtCurrentLevel: rejectCount,
     },
     config
   );
+
+  if (wc.isResubmissionLocked) {
+    add(
+      'WC-02',
+      SEVERITY.RED,
+      'Đề xuất đang bị KHÓA nộp lại trên DMS (isResubmissionLocked).',
+      'Kiểm tra yêu cầu mở khóa (recordUnlock) trước khi xử lý.',
+      'Đề xuất đang bị khóa nộp lại trên DMS.'
+    );
+  }
 
   if (deadline.remainingDays === null) {
     add('WC-02', SEVERITY.YELLOW, `Ngày hoàn thành LSC / ngày trả về: ${MISSING_DATA_LABEL}.`, 'Kiểm tra hạn nộp 7 ngày (lần đầu) hoặc 3 ngày (nộp lại) trên DMS.');
@@ -2509,15 +2689,26 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
   }
 
   // WC-03: Đúng loại hình bảo hành (bài học càng chữ I)
-  const hasCampaignContext = Boolean(wc.famNo) || (Array.isArray(wc.openCampaigns) && wc.openCampaigns.length > 0);
-  if (hasCampaignContext && !isCampaignType(wc.claimType)) {
-    const campaignLabel = wc.famNo || (wc.openCampaigns[0]?.code || wc.openCampaigns[0]?.name || 'chiến dịch mở');
+  const directCampaigns = (wc.openCampaigns || []).filter((c) => !c.notAppliedOnWo);
+  const woUnappliedCampaigns = (wc.openCampaigns || []).filter((c) => c.notAppliedOnWo);
+  const hasDirectCampaign = Boolean(wc.famNo) || directCampaigns.length > 0;
+
+  if (hasDirectCampaign && !isCampaignType(wc.claimType)) {
+    const campaignLabel =
+      wc.famNo || directCampaigns[0]?.campaignNumber || directCampaigns[0]?.code || directCampaigns[0]?.name || 'chiến dịch mở';
     add(
       'WC-03',
       SEVERITY.RED,
       `Xe có chiến dịch / FAM No (${campaignLabel}) nhưng chọn loại hình "${wc.claimType || MISSING_DATA_LABEL}" thay vì loại hình chiến dịch.`,
       'Đổi loại hình bảo hành sang Bảo hành chiến dịch và làm BCKT theo đúng bản tin chiến dịch.',
       `Xe thuộc chiến dịch (${campaignLabel}) nhưng chọn sai loại hình bảo hành → đổi sang loại hình Chiến dịch và bổ sung BCKT theo bản tin.`
+    );
+  } else if (woUnappliedCampaigns.length > 0 && !isCampaignType(wc.claimType)) {
+    add(
+      'WC-03',
+      SEVERITY.YELLOW,
+      `Xe có ${woUnappliedCampaigns.length} chiến dịch chưa áp dụng trên WO (notAppliedProductServiceCampaignItem).`,
+      'Đối chiếu xem hư hỏng trên WC này có thuộc chiến dịch đang mở không; nếu có bắt buộc chọn loại hình Chiến dịch.'
     );
   } else if (!wc.claimType) {
     add('WC-03', SEVERITY.YELLOW, `Loại hình bảo hành: ${MISSING_DATA_LABEL}.`, 'Kiểm tra loại hình bảo hành và đối chiếu FAM No / chiến dịch của VIN.');
@@ -2657,13 +2848,29 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
     add('WC-09', SEVERITY.YELLOW, `Thời hạn bảo hành (warrantyStartDate/EndDate): ${MISSING_DATA_LABEL}.`, 'Kiểm tra tay hạn bảo hành & giới hạn km trên hồ sơ xe.');
   }
 
+  const activeOdoForWarranty = wc.odoWc ?? wc.odoWo;
+  if (
+    activeOdoForWarranty !== null &&
+    wc.warrantyExpirationMileage !== null &&
+    wc.warrantyExpirationMileage > 0 &&
+    activeOdoForWarranty > wc.warrantyExpirationMileage
+  ) {
+    add(
+      'WC-09',
+      SEVERITY.RED,
+      `Số ODO (${activeOdoForWarranty.toLocaleString('vi-VN')} km) vượt giới hạn bảo hành (${wc.warrantyExpirationMileage.toLocaleString('vi-VN')} km).`,
+      'Kiểm tra lại điều kiện bảo hành theo km của xe/phụ tùng.',
+      `Xe vượt giới hạn km bảo hành (${activeOdoForWarranty} > ${wc.warrantyExpirationMileage} km).`
+    );
+  }
+
   const commercialKeywords = config?.wc?.commercialVehicleIndicators || ['gsm', 'xanh sm', 'biển vàng', 'taxi', 'dịch vụ'];
   const usageLower = String(wc.vehicleUsageText || '').toLowerCase();
-  if (commercialKeywords.some((kw) => usageLower.includes(kw))) {
+  if (wc.isGsm || commercialKeywords.some((kw) => usageLower.includes(kw))) {
     add(
       'WC-09',
       SEVERITY.YELLOW,
-      'Phát hiện dấu hiệu xe dịch vụ (GSM / biển vàng / kinh doanh).',
+      'Phát hiện xe dịch vụ (GSM / biển vàng / kinh doanh).',
       'Đối chiếu điều kiện bảo hành riêng dành cho xe dịch vụ trước khi duyệt.'
     );
   }
@@ -2736,12 +2943,16 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
     add('WC-13', SEVERITY.INFO, 'Phụ tùng thường: lưu kho tối thiểu 60 ngày kể từ ngày đề xuất được duyệt.');
   }
 
-  // WC-14: Hỗ trợ 50%
+  // WC-14: Hỗ trợ 50% (kiểm tra billClassification thật của DMS: phụ tùng 'C', công 'W')
   if (isSupport50Type(wc.claimType)) {
-    const badParts = (wc.partLineItems || []).filter((p) => p.billingType && String(p.billingType).toUpperCase() !== 'C');
-    const badLabors = (wc.workOrderLineItems || []).filter(
-      (l) => (l.billingType && String(l.billingType).toUpperCase() !== 'W') || (l.laborName && !/all labors/i.test(l.laborName))
-    );
+    const badParts = (wc.partLineItems || []).filter((p) => {
+      const bc = p.billClassification || p.billingType;
+      return bc && String(bc).toUpperCase() !== 'C';
+    });
+    const badLabors = (wc.workOrderLineItems || []).filter((l) => {
+      const bc = l.billClassification || l.billingType;
+      return (bc && String(bc).toUpperCase() !== 'W') || (l.laborName && !/all labors/i.test(l.laborName));
+    });
     if (badParts.length > 0 || badLabors.length > 0) {
       add(
         'WC-14',
@@ -3018,6 +3229,15 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       `Kiểm tra lại mã RSA "${wt.rsaCode}" (chuẩn 12 ký tự, khớp VIN/biển số).`
     );
   }
+  if (wt.plateMatchesAsset === false) {
+    add(
+      'WT-01',
+      SEVERITY.RED,
+      'Biển số xe trên WT KHÔNG khớp hồ sơ xe trên hệ thống (plateMatchesAsset = false).',
+      'Kiểm tra và chỉnh lại biển số / VIN khớp đúng hồ sơ xe.',
+      'Biển số xe trên WT không khớp hồ sơ xe (VIN) → kiểm tra và sửa lại.'
+    );
+  }
   if (/tạo bù|tao_?bu|backfill/i.test(`${wt.costNote} ${wt.towingReason} ${wt.customerNote}`)) {
     if (!/rsa tạo bù/i.test(wt.customerNote || '')) {
       add(
@@ -3078,10 +3298,14 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
     );
   }
 
-  // WT-04: Phạm vi miễn phí (GSM / biển vàng)
+  // WT-04: Phạm vi miễn phí (GSM / biển vàng) – tận dụng boolean thật isRescueBatteryDead & isRescue12VBattery
   const commercialKeywords = config?.wc?.commercialVehicleIndicators || ['gsm', 'xanh sm', 'biển vàng', 'taxi', 'doanh nghiệp'];
-  const isCommercial = commercialKeywords.some((kw) => String(wt.vehicleUsageText || '').toLowerCase().includes(kw));
-  const isBatteryOrJumpCause = /(hết pin|het_?pin|kích bình|kich_?binh|câu bình|12v)/i.test(`${wt.towingReason} ${wt.costNote}`);
+  const isCommercial =
+    Boolean(wt.isGsm) || commercialKeywords.some((kw) => String(wt.vehicleUsageText || '').toLowerCase().includes(kw));
+  const isBatteryOrJumpCause =
+    Boolean(wt.isRescueBatteryDead) ||
+    Boolean(wt.isRescue12VBattery) ||
+    /(hết pin|het_?pin|kích bình|kich_?binh|câu bình|12v)/i.test(`${wt.towingReason} ${wt.costNote}`);
   if (isCommercial && isBatteryOrJumpCause) {
     add(
       'WT-04',
@@ -3121,6 +3345,12 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
     actualMinutes = Math.round((wt.chvArrivedAt.getTime() - wt.rsaCreatedAt.getTime()) / 60000);
   }
 
+  const claimedSurcharges = [];
+  if (wt.dispatchSurcharge > 0) claimedSurcharges.push('điều phối');
+  if (wt.peakHourSurcharge > 0) claimedSurcharges.push('cao điểm');
+  if (wt.nightSurcharge > 0) claimedSurcharges.push('ban đêm');
+  if (wt.rescueCostHoliday > 0) claimedSurcharges.push('ngày lễ');
+
   let arrivalPassed = true;
   if (actualMinutes === null || allowedMinutes === null) {
     add(
@@ -3133,12 +3363,13 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
     const hasDelayProof = Boolean(context.hasCustomerDelayProof);
     if (!hasDelayProof) {
       arrivalPassed = false;
+      const surchargeNote = claimedSurcharges.length > 0 ? ` (đang tính phụ phí: ${claimedSurcharges.join(', ')})` : '';
       add(
         'WT-06',
         SEVERITY.RED,
-        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km) và chưa có bằng chứng khách đồng ý lùi giờ.`,
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km)${surchargeNote} và chưa có bằng chứng khách đồng ý lùi giờ.`,
         'Bỏ toàn bộ phụ phí điều phối (E = 1) và phụ phí cao điểm/đêm/lễ (D = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.',
-        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép → bỏ toàn bộ phụ phí điều phối (E = 1) và cao điểm/đêm/lễ (D = 1).`
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép → bỏ toàn bộ phụ phí (${claimedSurcharges.length > 0 ? claimedSurcharges.join(', ') : 'điều phối/cao điểm/đêm/lễ'}).`
       );
     } else {
       add('WT-06', SEVERITY.GREEN, `Khách hẹn lùi giờ có bằng chứng (${actualMinutes}p vs ${allowedMinutes}p).`);
@@ -3205,7 +3436,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
     add(
       'WT-08',
       SEVERITY.RED,
-      'Thiếu ghi chú CPCH theo mẫu chuẩn.',
+      'Thiếu ghi chú CPCH theo mẫu chuẩn (dealerNote).',
       `Điền ghi chú theo mẫu: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`,
       `Bổ sung ghi chú CPCH theo mẫu chuẩn (${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}).`
     );
@@ -3232,8 +3463,9 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
     );
   }
 
-  // WT-10 & WT-11: 9 mục ảnh/video & Biên bản giao nhận 3 chữ ký
-  const fileCount = (wt.attachments || []).length;
+  // WT-10 & WT-11: Kiểm tra tự động từng ô docType thật của VinFast DMS + checklist 9 mục ảnh/video
+  const attachments = wt.attachments || [];
+  const fileCount = attachments.length;
   const checkedPhotoIds = Array.isArray(context.checkedPhotoIds) ? context.checkedPhotoIds : [];
   if (fileCount === 0) {
     add(
@@ -3243,13 +3475,36 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       'Bổ sung đủ 9 mục ảnh/video và biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).',
       'Bổ sung đầy đủ 9 mục ảnh/video cứu hộ và biên bản giao nhận đủ 3 chữ ký.'
     );
-  } else if (checkedPhotoIds.length < 9) {
-    add(
-      'WT-10',
-      SEVERITY.YELLOW,
-      `Đọc được ${fileCount} file đính kèm (đã tick ${checkedPhotoIds.length}/9 mục ảnh/video bắt buộc & 3 chữ ký biên bản giao nhận).`,
-      'Mở xem ảnh xác nhận rõ nét, đúng ODO (không phải Trip), biên bản đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).'
-    );
+  } else {
+    const presentDocTypes = new Set(attachments.map((a) => a.docType).filter(Boolean));
+    if (presentDocTypes.size > 0) {
+      const coreSlots = [
+        ['vehicleRegistrationImages', 'Giấy tờ / Đăng ký xe'],
+        ['odoImages', 'Ảnh ODO'],
+        ['faultConditionImages', 'Ảnh/video hiện trạng lỗi'],
+        ['rescueSceneImages', 'Ảnh/video thực hiện cứu hộ'],
+        ['vehicleAtWorkshopImages', 'Ảnh xe về tới xưởng (nhận diện XDV)'],
+        ['handoverReportImages', 'Biên bản giao nhận (đủ 3 chữ ký)'],
+      ];
+      const missingSlots = coreSlots.filter(([k]) => !presentDocTypes.has(k)).map(([, label]) => label);
+      if (missingSlots.length > 0) {
+        add(
+          'WT-10',
+          SEVERITY.RED,
+          `Thiếu ảnh/video ở ${missingSlots.length} mục bắt buộc trên DMS: ${missingSlots.join(', ')}.`,
+          `Bổ sung ảnh/video cho các mục còn thiếu: ${missingSlots.join(', ')}.`,
+          `Bổ sung ảnh/video còn thiếu: ${missingSlots.join(', ')}.`
+        );
+      }
+    }
+    if (checkedPhotoIds.length < 9) {
+      add(
+        'WT-10',
+        SEVERITY.YELLOW,
+        `Đọc được ${fileCount} file đính kèm (đã tick ${checkedPhotoIds.length}/9 mục ảnh/video bắt buộc & 3 chữ ký biên bản giao nhận).`,
+        'Mở xem ảnh xác nhận rõ nét, đúng ODO (không phải Trip), biên bản đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).'
+      );
+    }
   }
 
   const hasRed = findings.some((f) => f.severity === SEVERITY.RED);
@@ -3908,11 +4163,11 @@ async function scanLevel1Queue(options = {}) {
       try {
         const rawDetail = await client.getClaimSubmissionDetail(wcsId);
         const detail = unwrapDetail(rawDetail).record || {};
-        const claims = pickFirst(detail, ['warrantyClaims', 'claims', 'claimItems', 'items', 'claimIds']) || [];
+        const claims = pickFirst(detail, ['lines', 'warrantyClaims', 'claims', 'claimItems', 'items', 'claimIds']) || [];
         if (Array.isArray(claims)) {
           for (const c of claims) {
-            const cId = typeof c === 'object' ? getRecordId(c) : c;
-            const cCode = typeof c === 'object' ? pickFirst(c, ['claimNumber', 'code', 'number']) : null;
+            const cId = typeof c === 'object' ? (c.warrantyClaimId || getRecordId(c)) : c;
+            const cCode = typeof c === 'object' ? pickFirst(c, ['warrantyClaimNumber', 'claimNumber', 'code', 'number']) : null;
             if (cId) wcToWcsMap.set(String(cId), wcsNumber);
             if (cCode) wcToWcsMap.set(String(cCode), wcsNumber);
           }
@@ -3959,7 +4214,7 @@ async function scanLevel1Queue(options = {}) {
     try {
       const res = await client.getAssetsByVin(key);
       const list = extractList(res).items;
-      const asset = list.find((a) => String(a.vin || '').toUpperCase() === key) || list[0] || null;
+      const asset = list.find((a) => String(a.vinNumber || a.vin || '').toUpperCase() === key) || list[0] || null;
       assetCache.set(key, asset);
       return asset;
     } catch (_) {
@@ -3997,7 +4252,15 @@ async function scanLevel1Queue(options = {}) {
 
     const woId = pickFirst(rawDetail, ['workOrderId', 'woId', 'workOrder.id', 'work_order_id']);
     const woNumber = pickFirst(rawDetail, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']);
-    const techReportId = pickFirst(rawDetail, ['detailTechnicianReportId', 'technicianReportId', 'techReportId', 'bcktId']);
+    // Key thật từ Bước 0: dealerTechnicianReportId & detailTechnicalReport.id
+    const techReportId = pickFirst(rawDetail, [
+      'dealerTechnicianReportId',
+      'detailTechnicalReport.id',
+      'detailTechnicianReportId',
+      'technicianReportId',
+      'techReportId',
+      'bcktId',
+    ]);
     const rawVin = pickFirst(rawDetail, ['vin', 'vehicleVin', 'asset.vin', 'vehicle.vin']);
 
     const [wo, techReport] = await Promise.all([
@@ -4007,8 +4270,12 @@ async function scanLevel1Queue(options = {}) {
     const vin = rawVin || pickFirst(wo, ['vin']);
     const asset = await fetchAssetSafe(vin);
 
-    const code = pickFirst(rawDetail, ['claimNumber', 'code', 'number']);
-    const wcsCode = (id && wcToWcsMap.get(String(id))) || (code && wcToWcsMap.get(String(code))) || null;
+    const code = pickFirst(rawDetail, ['warrantyClaimNumber', 'claimNumber', 'code', 'number']);
+    const wcsCode =
+      pickFirst(rawDetail, ['linkedWcsNumber']) ||
+      (id && wcToWcsMap.get(String(id))) ||
+      (code && wcToWcsMap.get(String(code))) ||
+      null;
 
     const normalized = normalizeWcRecord(rawDetail, { workOrder: wo, asset, technicianReport: techReport, wcsCode });
     // Bổ sung ảnh/video quét sâu từ cả WC & DTR để WC-07/WC-08 không bỏ sót ô upload riêng
@@ -4019,8 +4286,10 @@ async function scanLevel1Queue(options = {}) {
     if (deepMedia.length > normalized.attachments.length) {
       normalized.attachments = deepMedia.map((m) => ({
         name: m.name,
+        docType: m.docType || '',
         category: `${m.source} ${m.section}`,
         mimeType: m.mimeType,
+        fileId: m.fileId || null,
         url: m.url,
       }));
     }
@@ -4052,13 +4321,15 @@ async function scanLevel1Queue(options = {}) {
     const vin = rawVin || pickFirst(wo, ['vin']);
     const asset = await fetchAssetSafe(vin);
 
-    const normalized = normalizeWtRecord(rawDetail, { workOrder: wo, asset });
+    const normalized = normalizeWtRecord(rawDetail, { workOrder: wo, asset, listItem: item });
     const deepMedia = extractMediaItems(rawDetail, 'WT');
     if (deepMedia.length > normalized.attachments.length) {
       normalized.attachments = deepMedia.map((m) => ({
         name: m.name,
+        docType: m.docType || '',
         category: m.section,
         mimeType: m.mimeType,
+        fileId: m.fileId || null,
         url: m.url,
       }));
     }
@@ -4647,7 +4918,7 @@ function mountLevel1Assistant(CONFIG) {
     const aiReport = state.aiReportsByCode[evalRes.code] || null;
     const commentNow = buildDmsReturnComment(evalRes);
 
-    const imageItems = mediaItems.filter((m) => m.kind === 'image');
+    const imageItems = mediaItems.filter((m) => m.kind === 'image' && Boolean(m.url));
     const sourceBadges = Object.entries(summary.bySource)
       .map(([src, cnt]) => `<span class="s42-pill blue">${esc(src)}: ${cnt} file</span>`)
       .join(' ');
@@ -4655,15 +4926,15 @@ function mountLevel1Assistant(CONFIG) {
     const galleryHtml =
       mediaItems.length === 0
         ? `<div class="s42-card" style="color:#c62828;">
-            Không đọc thấy link ảnh/video nào trong JSON của ${esc(evalRes.code)}${evalRes.entityType === 'WC' ? ' và DTR' : ''}.
-            Hãy kiểm tra trực tiếp trên DMS hoặc chạy <strong>Bước 0 dumpSample()</strong> trong tab Cấu hình để kiểm tra tên trường ảnh của DMS.
+            Không đọc thấy file ảnh/video nào trong JSON của ${esc(evalRes.code)}${evalRes.entityType === 'WC' ? ' và DTR' : ''}.
+            Hãy kiểm tra trực tiếp trên DMS hoặc chạy <strong>Bước 0 dumpSample()</strong> trong tab Cấu hình.
           </div>`
         : `<div class="s42-thumb-grid">
             ${mediaItems
-              .map((m, i) => {
-                const imgIdx = imageItems.findIndex((x) => x.url === m.url);
+              .map((m) => {
+                const imgIdx = m.url ? imageItems.findIndex((x) => x.url === m.url) : -1;
                 const checkedAi = imgIdx !== -1 && imgIdx < 6 ? 'checked' : '';
-                if (m.kind === 'image') {
+                if (m.kind === 'image' && m.url) {
                   return `
                     <div class="s42-thumb-card">
                       <img class="s42-thumb-img s42-zoomable" src="${esc(m.url)}" data-caption="[${esc(m.source)} / ${esc(m.section)}] ${esc(m.name)}" alt="${esc(m.name)}" loading="lazy" />
@@ -4679,7 +4950,7 @@ function mountLevel1Assistant(CONFIG) {
                       </div>
                     </div>`;
                 }
-                if (m.kind === 'video') {
+                if (m.kind === 'video' && m.url) {
                   return `
                     <div class="s42-thumb-card">
                       <video class="s42-thumb-video" src="${esc(m.url)}" controls preload="metadata"></video>
@@ -4693,11 +4964,15 @@ function mountLevel1Assistant(CONFIG) {
                 return `
                   <div class="s42-thumb-card" style="padding:10px;justify-content:space-between;">
                     <div>
-                      <span class="s42-pill blue">${esc(m.source)} • ${esc(m.kind.toUpperCase())}</span>
+                      <span class="s42-pill ${m.kind === 'video' ? 'yellow' : 'blue'}">${esc(m.source)} • ${esc(m.kind.toUpperCase())}</span>
                       <div style="font-weight:600;margin-top:6px;word-break:break-word;">${esc(m.section)}</div>
                       <div style="font-size:11px;color:#64748b;margin-top:2px;word-break:break-all;">${esc(m.name)}</div>
                     </div>
-                    <a class="s42-btn" style="margin-top:8px;justify-content:center;" href="${esc(m.url)}" target="_blank" rel="noopener">Mở file trên tab mới</a>
+                    ${
+                      m.url
+                        ? `<a class="s42-btn" style="margin-top:8px;justify-content:center;" href="${esc(m.url)}" target="_blank" rel="noopener">Mở file trên tab mới</a>`
+                        : `<div style="font-size:10.5px;color:#64748b;margin-top:8px;">Đã có file trên DMS (mở trực tiếp trong hồ sơ DMS để xem ảnh gốc)</div>`
+                    }
                   </div>`;
               })
               .join('')}

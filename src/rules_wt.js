@@ -233,6 +233,15 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       `Kiểm tra lại mã RSA "${wt.rsaCode}" (chuẩn 12 ký tự, khớp VIN/biển số).`
     );
   }
+  if (wt.plateMatchesAsset === false) {
+    add(
+      'WT-01',
+      SEVERITY.RED,
+      'Biển số xe trên WT KHÔNG khớp hồ sơ xe trên hệ thống (plateMatchesAsset = false).',
+      'Kiểm tra và chỉnh lại biển số / VIN khớp đúng hồ sơ xe.',
+      'Biển số xe trên WT không khớp hồ sơ xe (VIN) → kiểm tra và sửa lại.'
+    );
+  }
   if (/tạo bù|tao_?bu|backfill/i.test(`${wt.costNote} ${wt.towingReason} ${wt.customerNote}`)) {
     if (!/rsa tạo bù/i.test(wt.customerNote || '')) {
       add(
@@ -293,10 +302,14 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
     );
   }
 
-  // WT-04: Phạm vi miễn phí (GSM / biển vàng)
+  // WT-04: Phạm vi miễn phí (GSM / biển vàng) – tận dụng boolean thật isRescueBatteryDead & isRescue12VBattery
   const commercialKeywords = config?.wc?.commercialVehicleIndicators || ['gsm', 'xanh sm', 'biển vàng', 'taxi', 'doanh nghiệp'];
-  const isCommercial = commercialKeywords.some((kw) => String(wt.vehicleUsageText || '').toLowerCase().includes(kw));
-  const isBatteryOrJumpCause = /(hết pin|het_?pin|kích bình|kich_?binh|câu bình|12v)/i.test(`${wt.towingReason} ${wt.costNote}`);
+  const isCommercial =
+    Boolean(wt.isGsm) || commercialKeywords.some((kw) => String(wt.vehicleUsageText || '').toLowerCase().includes(kw));
+  const isBatteryOrJumpCause =
+    Boolean(wt.isRescueBatteryDead) ||
+    Boolean(wt.isRescue12VBattery) ||
+    /(hết pin|het_?pin|kích bình|kich_?binh|câu bình|12v)/i.test(`${wt.towingReason} ${wt.costNote}`);
   if (isCommercial && isBatteryOrJumpCause) {
     add(
       'WT-04',
@@ -336,6 +349,12 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
     actualMinutes = Math.round((wt.chvArrivedAt.getTime() - wt.rsaCreatedAt.getTime()) / 60000);
   }
 
+  const claimedSurcharges = [];
+  if (wt.dispatchSurcharge > 0) claimedSurcharges.push('điều phối');
+  if (wt.peakHourSurcharge > 0) claimedSurcharges.push('cao điểm');
+  if (wt.nightSurcharge > 0) claimedSurcharges.push('ban đêm');
+  if (wt.rescueCostHoliday > 0) claimedSurcharges.push('ngày lễ');
+
   let arrivalPassed = true;
   if (actualMinutes === null || allowedMinutes === null) {
     add(
@@ -348,12 +367,13 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
     const hasDelayProof = Boolean(context.hasCustomerDelayProof);
     if (!hasDelayProof) {
       arrivalPassed = false;
+      const surchargeNote = claimedSurcharges.length > 0 ? ` (đang tính phụ phí: ${claimedSurcharges.join(', ')})` : '';
       add(
         'WT-06',
         SEVERITY.RED,
-        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km) và chưa có bằng chứng khách đồng ý lùi giờ.`,
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km)${surchargeNote} và chưa có bằng chứng khách đồng ý lùi giờ.`,
         'Bỏ toàn bộ phụ phí điều phối (E = 1) và phụ phí cao điểm/đêm/lễ (D = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.',
-        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép → bỏ toàn bộ phụ phí điều phối (E = 1) và cao điểm/đêm/lễ (D = 1).`
+        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép → bỏ toàn bộ phụ phí (${claimedSurcharges.length > 0 ? claimedSurcharges.join(', ') : 'điều phối/cao điểm/đêm/lễ'}).`
       );
     } else {
       add('WT-06', SEVERITY.GREEN, `Khách hẹn lùi giờ có bằng chứng (${actualMinutes}p vs ${allowedMinutes}p).`);
@@ -420,7 +440,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
     add(
       'WT-08',
       SEVERITY.RED,
-      'Thiếu ghi chú CPCH theo mẫu chuẩn.',
+      'Thiếu ghi chú CPCH theo mẫu chuẩn (dealerNote).',
       `Điền ghi chú theo mẫu: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`,
       `Bổ sung ghi chú CPCH theo mẫu chuẩn (${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}).`
     );
@@ -447,8 +467,9 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
     );
   }
 
-  // WT-10 & WT-11: 9 mục ảnh/video & Biên bản giao nhận 3 chữ ký
-  const fileCount = (wt.attachments || []).length;
+  // WT-10 & WT-11: Kiểm tra tự động từng ô docType thật của VinFast DMS + checklist 9 mục ảnh/video
+  const attachments = wt.attachments || [];
+  const fileCount = attachments.length;
   const checkedPhotoIds = Array.isArray(context.checkedPhotoIds) ? context.checkedPhotoIds : [];
   if (fileCount === 0) {
     add(
@@ -458,13 +479,36 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       'Bổ sung đủ 9 mục ảnh/video và biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).',
       'Bổ sung đầy đủ 9 mục ảnh/video cứu hộ và biên bản giao nhận đủ 3 chữ ký.'
     );
-  } else if (checkedPhotoIds.length < 9) {
-    add(
-      'WT-10',
-      SEVERITY.YELLOW,
-      `Đọc được ${fileCount} file đính kèm (đã tick ${checkedPhotoIds.length}/9 mục ảnh/video bắt buộc & 3 chữ ký biên bản giao nhận).`,
-      'Mở xem ảnh xác nhận rõ nét, đúng ODO (không phải Trip), biên bản đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).'
-    );
+  } else {
+    const presentDocTypes = new Set(attachments.map((a) => a.docType).filter(Boolean));
+    if (presentDocTypes.size > 0) {
+      const coreSlots = [
+        ['vehicleRegistrationImages', 'Giấy tờ / Đăng ký xe'],
+        ['odoImages', 'Ảnh ODO'],
+        ['faultConditionImages', 'Ảnh/video hiện trạng lỗi'],
+        ['rescueSceneImages', 'Ảnh/video thực hiện cứu hộ'],
+        ['vehicleAtWorkshopImages', 'Ảnh xe về tới xưởng (nhận diện XDV)'],
+        ['handoverReportImages', 'Biên bản giao nhận (đủ 3 chữ ký)'],
+      ];
+      const missingSlots = coreSlots.filter(([k]) => !presentDocTypes.has(k)).map(([, label]) => label);
+      if (missingSlots.length > 0) {
+        add(
+          'WT-10',
+          SEVERITY.RED,
+          `Thiếu ảnh/video ở ${missingSlots.length} mục bắt buộc trên DMS: ${missingSlots.join(', ')}.`,
+          `Bổ sung ảnh/video cho các mục còn thiếu: ${missingSlots.join(', ')}.`,
+          `Bổ sung ảnh/video còn thiếu: ${missingSlots.join(', ')}.`
+        );
+      }
+    }
+    if (checkedPhotoIds.length < 9) {
+      add(
+        'WT-10',
+        SEVERITY.YELLOW,
+        `Đọc được ${fileCount} file đính kèm (đã tick ${checkedPhotoIds.length}/9 mục ảnh/video bắt buộc & 3 chữ ký biên bản giao nhận).`,
+        'Mở xem ảnh xác nhận rõ nét, đúng ODO (không phải Trip), biên bản đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).'
+      );
+    }
   }
 
   const hasRed = findings.some((f) => f.severity === SEVERITY.RED);

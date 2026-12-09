@@ -88,13 +88,17 @@ export function calcWcDeadline(
 }
 
 function isCampaignType(claimType) {
-  return /(chiến dịch|chien_?dich|campaign|recall|cải tiến|cai_?tien|service_?campaign|fam)/i.test(String(claimType || ''));
+  return /(chiến dịch|chien_?dich|campaign|recall|cải tiến|cai_?tien|service_?campaign|continuous_?improvement|con_?improve|fam)/i.test(
+    String(claimType || '')
+  );
 }
 
 function isOtherWarrantyType(claimType) {
   if (!claimType) return false;
   if (isCampaignType(claimType)) return false;
-  return /(bảo hành khác|bao_?hanh_?khac|other|normal|standard|regular|warranty)/i.test(String(claimType));
+  return /(bảo hành khác|bao_?hanh_?khac|other|normal|standard|cust_?veh|customer_?vehicle|regular|warranty)/i.test(
+    String(claimType)
+  );
 }
 
 function isSupport50Type(claimType) {
@@ -102,7 +106,7 @@ function isSupport50Type(claimType) {
 }
 
 function hasAttachmentMatching(attachments, regex) {
-  return (attachments || []).some((a) => regex.test(`${a.name || ''} ${a.category || ''} ${a.url || ''}`));
+  return (attachments || []).some((a) => regex.test(`${a.name || ''} ${a.docType || ''} ${a.category || ''} ${a.url || ''}`));
 }
 
 /**
@@ -124,20 +128,35 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
     add('WC-01', SEVERITY.INFO, `${authority.label} (< ${authority.threshold.toLocaleString('vi-VN')}đ).`);
   }
 
-  // WC-02: Thời hạn 7 ngày / 3 ngày & số lần trả về
+  // WC-02: Thời hạn 7 ngày / 3 ngày & số lần trả về (ưu tiên dữ liệu trực tiếp từ recordReopen của DMS)
   const returnEvents = (wc.approvalHistory || []).filter((h) =>
-    /(return|reject|trả về|từ chối|rework)/i.test(`${h.action} ${h.comment}`)
+    /(return|reject|trả về|từ chối|rework)/i.test(`${h.action} ${h.status || ''} ${h.comment}`)
   );
-  const lastReturnedAt = returnEvents.length > 0 ? returnEvents[returnEvents.length - 1].timestamp : null;
+  const lastReturnedAt = wc.returnedAt || (returnEvents.length > 0 ? returnEvents[returnEvents.length - 1].timestamp : null);
+  const rejectCount =
+    wc.recordReopen && typeof wc.recordReopen.level1ReturnCount === 'number'
+      ? Math.max(wc.recordReopen.level1ReturnCount, returnEvents.length)
+      : returnEvents.length;
+
   const deadline = calcWcDeadline(
     {
       serviceEndTime: wc.serviceEndTime,
       lastReturnedAt,
       referenceDate: context.now || new Date(),
-      rejectCountAtCurrentLevel: returnEvents.length,
+      rejectCountAtCurrentLevel: rejectCount,
     },
     config
   );
+
+  if (wc.isResubmissionLocked) {
+    add(
+      'WC-02',
+      SEVERITY.RED,
+      'Đề xuất đang bị KHÓA nộp lại trên DMS (isResubmissionLocked).',
+      'Kiểm tra yêu cầu mở khóa (recordUnlock) trước khi xử lý.',
+      'Đề xuất đang bị khóa nộp lại trên DMS.'
+    );
+  }
 
   if (deadline.remainingDays === null) {
     add('WC-02', SEVERITY.YELLOW, `Ngày hoàn thành LSC / ngày trả về: ${MISSING_DATA_LABEL}.`, 'Kiểm tra hạn nộp 7 ngày (lần đầu) hoặc 3 ngày (nộp lại) trên DMS.');
@@ -169,15 +188,26 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
   }
 
   // WC-03: Đúng loại hình bảo hành (bài học càng chữ I)
-  const hasCampaignContext = Boolean(wc.famNo) || (Array.isArray(wc.openCampaigns) && wc.openCampaigns.length > 0);
-  if (hasCampaignContext && !isCampaignType(wc.claimType)) {
-    const campaignLabel = wc.famNo || (wc.openCampaigns[0]?.code || wc.openCampaigns[0]?.name || 'chiến dịch mở');
+  const directCampaigns = (wc.openCampaigns || []).filter((c) => !c.notAppliedOnWo);
+  const woUnappliedCampaigns = (wc.openCampaigns || []).filter((c) => c.notAppliedOnWo);
+  const hasDirectCampaign = Boolean(wc.famNo) || directCampaigns.length > 0;
+
+  if (hasDirectCampaign && !isCampaignType(wc.claimType)) {
+    const campaignLabel =
+      wc.famNo || directCampaigns[0]?.campaignNumber || directCampaigns[0]?.code || directCampaigns[0]?.name || 'chiến dịch mở';
     add(
       'WC-03',
       SEVERITY.RED,
       `Xe có chiến dịch / FAM No (${campaignLabel}) nhưng chọn loại hình "${wc.claimType || MISSING_DATA_LABEL}" thay vì loại hình chiến dịch.`,
       'Đổi loại hình bảo hành sang Bảo hành chiến dịch và làm BCKT theo đúng bản tin chiến dịch.',
       `Xe thuộc chiến dịch (${campaignLabel}) nhưng chọn sai loại hình bảo hành → đổi sang loại hình Chiến dịch và bổ sung BCKT theo bản tin.`
+    );
+  } else if (woUnappliedCampaigns.length > 0 && !isCampaignType(wc.claimType)) {
+    add(
+      'WC-03',
+      SEVERITY.YELLOW,
+      `Xe có ${woUnappliedCampaigns.length} chiến dịch chưa áp dụng trên WO (notAppliedProductServiceCampaignItem).`,
+      'Đối chiếu xem hư hỏng trên WC này có thuộc chiến dịch đang mở không; nếu có bắt buộc chọn loại hình Chiến dịch.'
     );
   } else if (!wc.claimType) {
     add('WC-03', SEVERITY.YELLOW, `Loại hình bảo hành: ${MISSING_DATA_LABEL}.`, 'Kiểm tra loại hình bảo hành và đối chiếu FAM No / chiến dịch của VIN.');
@@ -317,13 +347,29 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
     add('WC-09', SEVERITY.YELLOW, `Thời hạn bảo hành (warrantyStartDate/EndDate): ${MISSING_DATA_LABEL}.`, 'Kiểm tra tay hạn bảo hành & giới hạn km trên hồ sơ xe.');
   }
 
+  const activeOdoForWarranty = wc.odoWc ?? wc.odoWo;
+  if (
+    activeOdoForWarranty !== null &&
+    wc.warrantyExpirationMileage !== null &&
+    wc.warrantyExpirationMileage > 0 &&
+    activeOdoForWarranty > wc.warrantyExpirationMileage
+  ) {
+    add(
+      'WC-09',
+      SEVERITY.RED,
+      `Số ODO (${activeOdoForWarranty.toLocaleString('vi-VN')} km) vượt giới hạn bảo hành (${wc.warrantyExpirationMileage.toLocaleString('vi-VN')} km).`,
+      'Kiểm tra lại điều kiện bảo hành theo km của xe/phụ tùng.',
+      `Xe vượt giới hạn km bảo hành (${activeOdoForWarranty} > ${wc.warrantyExpirationMileage} km).`
+    );
+  }
+
   const commercialKeywords = config?.wc?.commercialVehicleIndicators || ['gsm', 'xanh sm', 'biển vàng', 'taxi', 'dịch vụ'];
   const usageLower = String(wc.vehicleUsageText || '').toLowerCase();
-  if (commercialKeywords.some((kw) => usageLower.includes(kw))) {
+  if (wc.isGsm || commercialKeywords.some((kw) => usageLower.includes(kw))) {
     add(
       'WC-09',
       SEVERITY.YELLOW,
-      'Phát hiện dấu hiệu xe dịch vụ (GSM / biển vàng / kinh doanh).',
+      'Phát hiện xe dịch vụ (GSM / biển vàng / kinh doanh).',
       'Đối chiếu điều kiện bảo hành riêng dành cho xe dịch vụ trước khi duyệt.'
     );
   }
@@ -396,12 +442,16 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
     add('WC-13', SEVERITY.INFO, 'Phụ tùng thường: lưu kho tối thiểu 60 ngày kể từ ngày đề xuất được duyệt.');
   }
 
-  // WC-14: Hỗ trợ 50%
+  // WC-14: Hỗ trợ 50% (kiểm tra billClassification thật của DMS: phụ tùng 'C', công 'W')
   if (isSupport50Type(wc.claimType)) {
-    const badParts = (wc.partLineItems || []).filter((p) => p.billingType && String(p.billingType).toUpperCase() !== 'C');
-    const badLabors = (wc.workOrderLineItems || []).filter(
-      (l) => (l.billingType && String(l.billingType).toUpperCase() !== 'W') || (l.laborName && !/all labors/i.test(l.laborName))
-    );
+    const badParts = (wc.partLineItems || []).filter((p) => {
+      const bc = p.billClassification || p.billingType;
+      return bc && String(bc).toUpperCase() !== 'C';
+    });
+    const badLabors = (wc.workOrderLineItems || []).filter((l) => {
+      const bc = l.billClassification || l.billingType;
+      return (bc && String(bc).toUpperCase() !== 'W') || (l.laborName && !/all labors/i.test(l.laborName));
+    });
     if (badParts.length > 0 || badLabors.length > 0) {
       add(
         'WC-14',
