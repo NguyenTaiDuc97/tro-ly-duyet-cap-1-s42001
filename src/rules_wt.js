@@ -439,10 +439,9 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
   if (!wt.costNote) {
     add(
       'WT-08',
-      SEVERITY.RED,
-      'Thiếu ghi chú CPCH theo mẫu chuẩn (dealerNote).',
-      `Điền ghi chú theo mẫu: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`,
-      `Bổ sung ghi chú CPCH theo mẫu chuẩn (${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}).`
+      SEVERITY.YELLOW,
+      'Ô ghi chú đại lý (dealerNote) đang trống – kiểm tra xem đã ghi công thức CPCH theo mẫu chuẩn chưa.',
+      `Mẫu chuẩn: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`
     );
   }
   if (/con lăn/i.test(wt.costNote) && wt.rollerCount === 0 && wt.rollerFee === 0) {

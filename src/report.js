@@ -74,7 +74,11 @@ export function groupMessagesByCvdv(evalResults, options = {}) {
     const deadlineText = earliestDeadline ? formatDateVi(earliestDeadline) : 'hôm nay / sớm nhất';
 
     const lines = [];
-    lines.push(`Anh/chị ${cvdvFullName} ơi, có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+    if (cvdvFullName === MISSING_DATA_LABEL) {
+      lines.push(`⚠️ [Chưa rõ tên CVDV – kiểm tra người tạo trên DMS], có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+    } else {
+      lines.push(`Anh/chị ${cvdvFullName} ơi, có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+    }
 
     for (const it of items) {
       const platePart = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? ` (${it.licensePlate})` : '';

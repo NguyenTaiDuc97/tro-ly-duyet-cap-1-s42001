@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.3.0
+// @version      1.3.1
 // @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -1762,11 +1762,20 @@ function normalizeWtRecord(rawWt, context = {}) {
     pickFirst(rawWt, ['workOrderNumber', 'woNumber']) ||
     MISSING_DATA_LABEL;
 
-  // Giữ nguyên họ tên đầy đủ CVDV (trên list WT là submittedBy, trên detail là userName / updatedByName)
+  // Tìm người nộp từ approvalDetails[] (actionBy khi chuyển sang PENDING_LEVEL_1_APPROVAL hoặc bước đầu)
+  const approvalDetailsArr = Array.isArray(rawWt.approvalDetails) ? rawWt.approvalDetails : [];
+  const submitStep =
+    approvalDetailsArr.find((a) => a && a.newStatus === 'PENDING_LEVEL_1_APPROVAL' && a.actionBy && a.actionSource !== 'System') ||
+    approvalDetailsArr.find((a) => a && a.actionBy && a.actionSource !== 'System');
+  const submitterFromHistory = submitStep ? submitStep.actionBy : null;
+
+  // Giữ nguyên họ tên đầy đủ CVDV (trên list WT là submittedBy, trên detail là approvalDetails.actionBy / userName / updatedByName)
   const cvdvFullName =
     pickFirst(wo, ['assignedServiceAdvisorName']) ||
     pickFirst(listItem, ['submittedBy']) ||
-    pickFirst(rawWt, ['submittedBy', 'assignedServiceAdvisorName', 'userName', 'createdByName', 'updatedByName']) ||
+    pickFirst(rawWt, ['submittedBy', 'assignedServiceAdvisorName', 'createdByName']) ||
+    submitterFromHistory ||
+    pickFirst(rawWt, ['userName', 'updatedByName']) ||
     MISSING_DATA_LABEL;
 
   const vin =
@@ -3435,10 +3444,9 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
   if (!wt.costNote) {
     add(
       'WT-08',
-      SEVERITY.RED,
-      'Thiếu ghi chú CPCH theo mẫu chuẩn (dealerNote).',
-      `Điền ghi chú theo mẫu: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`,
-      `Bổ sung ghi chú CPCH theo mẫu chuẩn (${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}).`
+      SEVERITY.YELLOW,
+      'Ô ghi chú đại lý (dealerNote) đang trống – kiểm tra xem đã ghi công thức CPCH theo mẫu chuẩn chưa.',
+      `Mẫu chuẩn: ${cpchResult.noteFormula || 'CPCH = 850k (10km đầu) + ...'}.`
     );
   }
   if (/con lăn/i.test(wt.costNote) && wt.rollerCount === 0 && wt.rollerFee === 0) {
@@ -3609,7 +3617,11 @@ function groupMessagesByCvdv(evalResults, options = {}) {
     const deadlineText = earliestDeadline ? formatDateVi(earliestDeadline) : 'hôm nay / sớm nhất';
 
     const lines = [];
-    lines.push(`Anh/chị ${cvdvFullName} ơi, có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+    if (cvdvFullName === MISSING_DATA_LABEL) {
+      lines.push(`⚠️ [Chưa rõ tên CVDV – kiểm tra người tạo trên DMS], có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+    } else {
+      lines.push(`Anh/chị ${cvdvFullName} ơi, có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+    }
 
     for (const it of items) {
       const platePart = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? ` (${it.licensePlate})` : '';
@@ -4798,7 +4810,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – XDV VinFast S42001</div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.1</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
