@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.3.6
+// @version      1.3.7
 // @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh & PDF, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -2058,6 +2058,9 @@ const DTR_SECTION_LABELS = Object.freeze({
   finalResultFiles: 'Ảnh / Video kết quả sau sửa chữa (DTR)',
   reusablePartImageFiles: 'Ảnh phụ tùng tái sử dụng (DTR)',
   vehicleRegistrationFiles: 'Ảnh giấy tờ / Đăng ký xe (DTR)',
+  accidentOrFloodFiles: 'Ảnh xác minh không tai nạn / ngập nước (DTR)',
+  damageDetailFiles: 'Ảnh chi tiết hư hỏng (DTR)',
+  damageOverviewFiles: 'Ảnh / Video tổng quan hư hỏng (DTR)',
   settlementFiles: 'Quyết toán / Biên bản (DTR)',
 });
 function detectMediaKind(url, mimeType = '', name = '') {
@@ -5088,7 +5091,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.6</span></div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.7</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -5287,8 +5290,6 @@ function mountLevel1Assistant(CONFIG) {
 
   function buildMediaCandidateUrls(mediaItem, evalRes) {
     const apiBase = CONFIG?.api?.baseUrl || 'https://dealer-portal-api.vinfast.com/api/';
-    const apiOrigin = new URL(apiBase).origin;
-    const dtrId = evalRes?.record?.technicianReportId || evalRes?.record?.techReport?.id || null;
     const entries = [];
     const seen = new Set();
     const push = (label, url) => {
@@ -5300,42 +5301,12 @@ function mountLevel1Assistant(CONFIG) {
     if (mediaItem.url) push('direct_url', mediaItem.url);
     for (const u of mediaItem.fallbackUrls || []) push('fallback_url', u);
 
-    if (mediaItem.rawFileUrl) {
-      const raw = String(mediaItem.rawFileUrl).trim();
-      const slash = raw.startsWith('/') ? raw : `/${raw}`;
-      push('rel_api_origin', `${apiOrigin}${slash}`);
-      push('rel_api_base', `${apiBase}${raw.replace(/^\/+/, '')}`);
-      push('rel_portal_origin', `${window.location.origin}${slash}`);
-    }
-
+    // Endpoint chính thức đã xác minh thực tế trên VinFast DMS S42001: GET /api/files/{fileId}/url
     const fidRaw = mediaItem.fileId;
     if (fidRaw) {
       const fid = encodeURIComponent(fidRaw);
-      const patternDefs = [
-        ['files/{id}/presigned-url', `${apiBase}files/${fid}/presigned-url`],
-        ['files/{id}/signed-url', `${apiBase}files/${fid}/signed-url`],
-        ['files/{id}/url', `${apiBase}files/${fid}/url`],
-        ['files/{id}/download', `${apiBase}files/${fid}/download`],
-        ['files/{id}', `${apiBase}files/${fid}`],
-        ['storage/files/{id}', `${apiBase}storage/files/${fid}`],
-        ['storage/presigned-url?fileId', `${apiBase}storage/presigned-url?fileId=${fid}`],
-        ['media/{id}', `${apiBase}media/${fid}`],
-        ['attachments/{id}', `${apiBase}attachments/${fid}`],
-      ];
-      if (mediaItem.source === 'DTR' && dtrId) {
-        const encDtr = encodeURIComponent(dtrId);
-        patternDefs.push(
-          ['dtr/{dtrId}/files/{id}', `${apiBase}detail-technician-reports/${encDtr}/files/${fid}`],
-          ['dtr/files/{id}', `${apiBase}detail-technician-reports/files/${fid}`]
-        );
-      }
-
-      // Ưu tiên endpoint đã thành công trước đó để chỉ tốn 1 request GET
-      if (cachedWinningFilePattern) {
-        const hit = patternDefs.find(([lbl]) => lbl === cachedWinningFilePattern);
-        if (hit) push(hit[0], hit[1]);
-      }
-      for (const [lbl, u] of patternDefs) push(lbl, u);
+      push('files/{id}/url', `${apiBase}files/${fid}/url`);
+      push('files/{id}', `${apiBase}files/${fid}`);
     }
 
     return entries;
@@ -5348,7 +5319,12 @@ function mountLevel1Assistant(CONFIG) {
     const candidates = buildMediaCandidateUrls(mediaItem, evalRes);
     const tried = [];
     for (const c of candidates) {
-      const r = await tryFetchBlobUrl(c.url);
+      let r = await tryFetchBlobUrl(c.url);
+      // Nếu vừa dính 401 thoáng qua do xoay vòng token phiên, thử lại đúng 1 lần sau 400ms
+      if (!r.ok && r.status === 401) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        r = await tryFetchBlobUrl(c.url);
+      }
       if (r.ok && (r.blobUrl || r.directUrl)) {
         if (c.label !== 'direct_url' && c.label !== 'fallback_url') {
           cachedWinningFilePattern = c.label;
@@ -5358,8 +5334,12 @@ function mountLevel1Assistant(CONFIG) {
         return { ok: true, blobUrl: r.blobUrl || null, directUrl: r.directUrl || null, tried };
       }
       tried.push(`${c.label}:${r.status}`);
+      // Dừng ngay nếu 401 hết phiên đăng nhập DMS, tránh gọi tiếp gây lỗi hàng loạt
+      if (r.status === 401) {
+        return { ok: false, authExpired: true, lastStatus: '401', tried };
+      }
     }
-    return { ok: false, lastStatus: tried.length > 0 ? tried[tried.length - 1] : 'NO_URL', tried };
+    return { ok: false, authExpired: false, lastStatus: tried.length > 0 ? tried[tried.length - 1] : 'NO_URL', tried };
   }
 
   function renderMediaDrawer() {
@@ -5664,14 +5644,16 @@ function mountLevel1Assistant(CONFIG) {
         kind: m.kind,
         rawFileUrlShape: m.rawFileUrlShape || 'none',
         hasFileId: Boolean(m.fileId),
-        tried: r.tried.slice(0, 8),
+        tried: r.tried.slice(0, 6),
       });
       slotEl.style.background = '#1e293b';
       slotEl.style.color = '#cbd5e1';
-      slotEl.innerHTML = `
-        <div>🔒 Chưa đọc được file DTR</div>
-        <div style="font-size:10px;color:#94a3b8;">Bấm "🔍 Copy chẩn đoán link ảnh" bên trên</div>
-      `;
+      slotEl.innerHTML = r.authExpired
+        ? `<div>🔒 Phiên DMS hết hạn (401)</div>
+           <div style="font-size:10px;color:#94a3b8;">Tải lại trang DMS rồi mở lại</div>`
+        : `<div>🔒 Chưa đọc được file DTR (${esc(String(r.lastStatus || 'ERR'))})</div>
+           <div style="font-size:10px;color:#94a3b8;">Bấm "🔍 Copy chẩn đoán link ảnh" bên trên</div>`;
+      return r;
     }
 
     // Tự động cứu ảnh/video có sẵn URL bị chặn cookie/403
@@ -5684,25 +5666,30 @@ function mountLevel1Assistant(CONFIG) {
       }
     });
 
-    // Tự động hydrate các file DTR/WT có fileId / rawFileUrl (chạy lần lượt 1 cái đầu để cache endpoint thắng, rồi chạy song song)
+    // Tự động lấy link ảnh/video/PDF DTR qua GET /api/files/{fileId}/url (nhóm 3 request/lượt để êm phiên DMS)
     const pendingSlots = Array.from(mediaDrawerEl.querySelectorAll('.s42-media-slot'))
       .map((slotEl) => {
         const idx = Number(slotEl.getAttribute('data-slot-midx'));
         const m = mediaItems[idx];
-        return m && !m.url && (m.fileId || m.rawFileUrl) ? { slotEl, m, idx } : null;
+        return m && !m.url && m.fileId ? { slotEl, m, idx } : null;
       })
       .filter(Boolean);
 
     if (pendingSlots.length > 0) {
       (async () => {
-        // Hydrate file đầu tiên trước để tìm và cache endpoint đúng của DMS
-        const first = pendingSlots[0];
-        await hydratePlaceholderSlot(first.slotEl, first.m, first.idx);
-        // Sau đó hydrate các file còn lại theo nhóm 4
-        const rest = pendingSlots.slice(1);
-        for (let i = 0; i < rest.length; i += 4) {
+        for (let i = 0; i < pendingSlots.length; i += 3) {
           if (mediaDrawerEl.style.display === 'none') break;
-          await Promise.all(rest.slice(i, i + 4).map((x) => hydratePlaceholderSlot(x.slotEl, x.m, x.idx)));
+          const batch = pendingSlots.slice(i, i + 3);
+          const outcomes = await Promise.all(batch.map((x) => hydratePlaceholderSlot(x.slotEl, x.m, x.idx)));
+          if (outcomes.some((o) => o && o.authExpired)) {
+            // Đánh dấu luôn các ô còn lại thay vì gọi thêm 401
+            for (const rem of pendingSlots.slice(i + 3)) {
+              rem.slotEl.style.background = '#1e293b';
+              rem.slotEl.style.color = '#cbd5e1';
+              rem.slotEl.innerHTML = '<div>🔒 Phiên DMS hết hạn (401)</div><div style="font-size:10px;color:#94a3b8;">Tải lại trang DMS rồi mở lại</div>';
+            }
+            break;
+          }
         }
       })();
     }
