@@ -5,6 +5,7 @@ import {
   applyManualMediaDefects,
   collectClaimMedia,
   extractMediaItems,
+  fetchMediaBlobSmart,
   parseGeminiInspectionResponse,
   runGeminiImageInspection,
 } from '../src/media.js';
@@ -285,4 +286,38 @@ test('extractMediaItems reads real DTR files (fileId + relative/null fileUrl) an
   ]);
   assert.equal(res.dtcPhotoHasVinAndDate, true);
 });
+
+test('fetchMediaBlobSmart uses credentials: omit on external S3 URLs and falls back to GM_xmlhttpRequest when CORS blocks fetch', async () => {
+  const origFetch = globalThis.fetch;
+  const origGm = globalThis.GM_xmlhttpRequest;
+  let fetchCredentialsSeen = null;
+  let gmCalled = false;
+
+  try {
+    globalThis.fetch = async (_url, opts) => {
+      fetchCredentialsSeen = opts?.credentials;
+      throw new TypeError('CORS blocked');
+    };
+    globalThis.GM_xmlhttpRequest = (cfg) => {
+      gmCalled = true;
+      assert.equal(cfg.method, 'GET');
+      assert.equal(cfg.anonymous, true);
+      cfg.onload({
+        status: 200,
+        responseHeaders: 'content-type: image/jpeg\r\n',
+        response: new Blob(['fake-jpg-bytes'], { type: 'image/jpeg' }),
+      });
+    };
+
+    const blob = await fetchMediaBlobSmart('https://vf-storage.s3.ap-southeast-1.amazonaws.com/dtr/odo.jpg?X-Amz-Signature=abc');
+    assert.equal(fetchCredentialsSeen, 'omit');
+    assert.equal(gmCalled, true);
+    assert.ok(blob.size > 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origGm === undefined) delete globalThis.GM_xmlhttpRequest;
+    else globalThis.GM_xmlhttpRequest = origGm;
+  }
+});
+
 
