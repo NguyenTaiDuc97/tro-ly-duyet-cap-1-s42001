@@ -12,7 +12,7 @@
  */
 
 import { SEVERITY, VERDICT } from './config.js';
-import { evaluateWtClaim } from './rules_wt.js';
+import { evaluateWtClaim, formatDateTimeVi, formatDurationVi } from './rules_wt.js';
 import {
   buildDmsReturnComment,
   buildOver5mTable,
@@ -388,7 +388,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.2</span></div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.3</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -1130,10 +1130,20 @@ export function mountLevel1Assistant(CONFIG) {
           )
           .join('');
 
+        const rsaDt = formatDateTimeVi(r.record?.rsaCreatedAt);
+        const chvDt = formatDateTimeVi(r.record?.chvArrivedAt);
+        const timeInfoHtml =
+          rsaDt || chvDt
+            ? `<div style="font-size:10.5px;color:#475569;margin-top:3px;line-height:1.35;">
+                 ⏱️ RSA: ${esc(rsaDt || '--')}<br/>
+                 🚐 CHV: ${esc(chvDt || '--')}${r.actualMinutes !== null && r.actualMinutes !== undefined ? ` <strong>(${esc(formatDurationVi(r.actualMinutes))})</strong>` : ''}
+               </div>`
+            : '';
+
         return `
           <tr>
             <td>${idx + 1}</td>
-            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)} • RSA: ${esc(r.record?.rsaCode || '--')}</div></td>
+            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)} • RSA: ${esc(r.record?.rsaCode || '--')}</div>${timeInfoHtml}</td>
             <td><strong>${esc(r.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(r.vin)}</div></td>
             <td><strong>${esc(r.cvdvFullName)}</strong></td>
             <td style="min-width:170px;">
