@@ -391,7 +391,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.4</span></div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.5</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -514,88 +514,138 @@ export function mountLevel1Assistant(CONFIG) {
     mediaDrawerEl.style.display = 'flex';
   }
 
+  let cachedWinningFilePattern = null;
+
+  function extractUrlFromJsonPayload(json, depth = 0) {
+    if (!json || depth > 4) return null;
+    if (typeof json === 'string' && /^https?:\/\//i.test(json.trim())) return json.trim();
+    if (Array.isArray(json)) {
+      for (const el of json) {
+        const hit = extractUrlFromJsonPayload(el, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (typeof json === 'object') {
+      const priorityKeys = ['presignedUrl', 'signedUrl', 'previewUrl', 'downloadUrl', 'fileUrl', 'url', 'signed_url', 'presigned_url'];
+      for (const k of priorityKeys) {
+        if (typeof json[k] === 'string' && /^https?:\/\//i.test(json[k].trim())) return json[k].trim();
+      }
+      for (const k of ['data', 'result', 'file', 'item']) {
+        if (json[k]) {
+          const hit = extractUrlFromJsonPayload(json[k], depth + 1);
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  }
+
   async function tryFetchBlobUrl(url) {
     try {
       const res = await fetch(url, { method: 'GET', credentials: 'include' });
       if (!res.ok) return { ok: false, status: res.status };
       const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (ct.includes('application/json')) {
-        const json = await res.json().catch(() => null);
-        const signed =
-          json?.url || json?.presignedUrl || json?.signedUrl || json?.data?.url || json?.data?.presignedUrl || json?.data?.signedUrl;
-        if (typeof signed === 'string' && /^https?:\/\//i.test(signed)) {
-          return { ok: true, directUrl: signed };
+      if (ct.includes('application/json') || ct.includes('text/plain')) {
+        const text = await res.text().catch(() => '');
+        if (/^https?:\/\//i.test(text.trim())) {
+          return { ok: true, directUrl: text.trim() };
         }
+        try {
+          const json = JSON.parse(text);
+          const signed = extractUrlFromJsonPayload(json);
+          if (signed) return { ok: true, directUrl: signed };
+        } catch (_) {}
         return { ok: false, status: 'JSON_NO_URL' };
+      }
+      if (ct.includes('text/html')) {
+        return { ok: false, status: 'HTML_FALLBACK' };
       }
       const blob = await res.blob();
       if (!blob || blob.size === 0) return { ok: false, status: 'EMPTY_BLOB' };
       const objUrl = URL.createObjectURL(blob);
       activeBlobUrls.push(objUrl);
-      return { ok: true, blobUrl: objUrl };
+      return { ok: true, blobUrl: objUrl, mimeType: blob.type || ct };
     } catch (err) {
       return { ok: false, status: err.name || 'FETCH_ERR' };
     }
   }
 
-  async function hydrateFailedMedia(el, mediaItem) {
-    if (!el || el.dataset.s42Hydrated === '1') return;
-    el.dataset.s42Hydrated = '1';
-
-    const candidates = [mediaItem.url, ...(mediaItem.fallbackUrls || [])].filter(Boolean);
+  function buildMediaCandidateUrls(mediaItem, evalRes) {
     const apiBase = CONFIG?.api?.baseUrl || 'https://dealer-portal-api.vinfast.com/api/';
-    if (mediaItem.fileId) {
-      const fid = encodeURIComponent(mediaItem.fileId);
-      candidates.push(
-        `${apiBase}files/${fid}/presigned-url`,
-        `${apiBase}files/${fid}/url`,
-        `${apiBase}files/${fid}/download`,
-        `${apiBase}files/${fid}`
-      );
+    const apiOrigin = new URL(apiBase).origin;
+    const dtrId = evalRes?.record?.technicianReportId || evalRes?.record?.techReport?.id || null;
+    const entries = [];
+    const seen = new Set();
+    const push = (label, url) => {
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      entries.push({ label, url });
+    };
+
+    if (mediaItem.url) push('direct_url', mediaItem.url);
+    for (const u of mediaItem.fallbackUrls || []) push('fallback_url', u);
+
+    if (mediaItem.rawFileUrl) {
+      const raw = String(mediaItem.rawFileUrl).trim();
+      const slash = raw.startsWith('/') ? raw : `/${raw}`;
+      push('rel_api_origin', `${apiOrigin}${slash}`);
+      push('rel_api_base', `${apiBase}${raw.replace(/^\/+/, '')}`);
+      push('rel_portal_origin', `${window.location.origin}${slash}`);
     }
 
-    let lastStatus = 'LOAD_ERR';
-    for (const url of candidates) {
-      const r = await tryFetchBlobUrl(url);
+    const fidRaw = mediaItem.fileId;
+    if (fidRaw) {
+      const fid = encodeURIComponent(fidRaw);
+      const patternDefs = [
+        ['files/{id}/presigned-url', `${apiBase}files/${fid}/presigned-url`],
+        ['files/{id}/signed-url', `${apiBase}files/${fid}/signed-url`],
+        ['files/{id}/url', `${apiBase}files/${fid}/url`],
+        ['files/{id}/download', `${apiBase}files/${fid}/download`],
+        ['files/{id}', `${apiBase}files/${fid}`],
+        ['storage/files/{id}', `${apiBase}storage/files/${fid}`],
+        ['storage/presigned-url?fileId', `${apiBase}storage/presigned-url?fileId=${fid}`],
+        ['media/{id}', `${apiBase}media/${fid}`],
+        ['attachments/{id}', `${apiBase}attachments/${fid}`],
+      ];
+      if (mediaItem.source === 'DTR' && dtrId) {
+        const encDtr = encodeURIComponent(dtrId);
+        patternDefs.push(
+          ['dtr/{dtrId}/files/{id}', `${apiBase}detail-technician-reports/${encDtr}/files/${fid}`],
+          ['dtr/files/{id}', `${apiBase}detail-technician-reports/files/${fid}`]
+        );
+      }
+
+      // Ưu tiên endpoint đã thành công trước đó để chỉ tốn 1 request GET
+      if (cachedWinningFilePattern) {
+        const hit = patternDefs.find(([lbl]) => lbl === cachedWinningFilePattern);
+        if (hit) push(hit[0], hit[1]);
+      }
+      for (const [lbl, u] of patternDefs) push(lbl, u);
+    }
+
+    return entries;
+  }
+
+  async function resolveMediaSource(mediaItem, evalRes) {
+    if (mediaItem.resolvedBlobUrl || mediaItem.resolvedUrl) {
+      return { ok: true, blobUrl: mediaItem.resolvedBlobUrl || null, directUrl: mediaItem.resolvedUrl || null, tried: [] };
+    }
+    const candidates = buildMediaCandidateUrls(mediaItem, evalRes);
+    const tried = [];
+    for (const c of candidates) {
+      const r = await tryFetchBlobUrl(c.url);
       if (r.ok && (r.blobUrl || r.directUrl)) {
-        el.src = r.blobUrl || r.directUrl;
-        el.dataset.resolvedUrl = r.directUrl || url;
-        return;
+        if (c.label !== 'direct_url' && c.label !== 'fallback_url') {
+          cachedWinningFilePattern = c.label;
+        }
+        if (r.blobUrl) mediaItem.resolvedBlobUrl = r.blobUrl;
+        if (r.directUrl) mediaItem.resolvedUrl = r.directUrl;
+        return { ok: true, blobUrl: r.blobUrl || null, directUrl: r.directUrl || null, tried };
       }
-      lastStatus = r.status;
+      tried.push(`${c.label}:${r.status}`);
     }
-
-    // Ghi nhận thông tin chẩn đoán an toàn (không chứa token/PII)
-    let safeHost = '';
-    try {
-      safeHost = mediaItem.url ? new URL(mediaItem.url).host : 'no-url';
-    } catch (_) {
-      safeHost = 'invalid-url';
-    }
-    mediaDiagLogs.push({
-      source: mediaItem.source,
-      rawSection: mediaItem.rawSection || mediaItem.section,
-      kind: mediaItem.kind,
-      host: safeHost,
-      hasQuery: Boolean(mediaItem.url && mediaItem.url.includes('?')),
-      hasFileId: Boolean(mediaItem.fileId),
-      rawKeys: mediaItem.rawKeys || [],
-      lastStatus,
-    });
-
-    // Thay icon vỡ [?] bằng hộp thông báo sạch + nút mở tab mới
-    const fallbackBox = document.createElement('div');
-    fallbackBox.style.cssText =
-      'height:135px;background:#1e293b;color:#cbd5e1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px;text-align:center;font-size:11px;';
-    fallbackBox.innerHTML = `
-      <div>🔒 Ảnh nội bộ DMS (${esc(String(lastStatus))})</div>
-      ${
-        mediaItem.url
-          ? `<a class="s42-btn" href="${esc(mediaItem.url)}" target="_blank" rel="noopener" style="padding:4px 8px;font-size:11px;">🔗 Mở tab mới</a>`
-          : '<span style="color:#94a3b8;">Xem trực tiếp trên hồ sơ DMS</span>'
-      }
-    `;
-    el.replaceWith(fallbackBox);
+    return { ok: false, lastStatus: tried.length > 0 ? tried[tried.length - 1] : 'NO_URL', tried };
   }
 
   function renderMediaDrawer() {
@@ -611,7 +661,12 @@ export function mountLevel1Assistant(CONFIG) {
     const aiReport = state.aiReportsByCode[evalRes.code] || null;
     const commentNow = buildDmsReturnComment(evalRes);
 
-    const imageItems = mediaItems.filter((m) => m.kind === 'image' && Boolean(m.url));
+    const aiCandidateIndices = mediaItems
+      .map((m, idx) => ((m.kind === 'image' || m.kind === 'pdf') ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const readyAiCount = () =>
+      mediaItems.filter((m) => (m.kind === 'image' || m.kind === 'pdf') && Boolean(m.resolvedBlobUrl || m.resolvedUrl || m.url)).length;
+
     const sourceBadges = Object.entries(summary.bySource)
       .map(([src, cnt]) => `<span class="s42-pill blue">${esc(src)}: ${cnt} file</span>`)
       .join(' ');
@@ -625,18 +680,23 @@ export function mountLevel1Assistant(CONFIG) {
         : `<div class="s42-thumb-grid">
             ${mediaItems
               .map((m, idx) => {
-                const imgIdx = m.url ? imageItems.findIndex((x) => x.url === m.url) : -1;
-                const checkedAi = imgIdx !== -1 && imgIdx < 6 ? 'checked' : '';
+                const aiPos = aiCandidateIndices.indexOf(idx);
+                const checkedAi = aiPos !== -1 && aiPos < 6 ? 'checked' : '';
+                const aiChkHtml =
+                  m.kind === 'image' || m.kind === 'pdf'
+                    ? `<label style="cursor:pointer;font-size:10.5px;color:#475569;" title="Chọn gửi ảnh/PDF này cho AI soi">
+                         <input type="checkbox" class="s42-ai-pick-img" data-midx="${idx}" ${checkedAi} /> AI soi
+                       </label>`
+                    : '';
+
                 if (m.kind === 'image' && m.url) {
                   return `
-                    <div class="s42-thumb-card">
+                    <div class="s42-thumb-card" data-card-midx="${idx}">
                       <img class="s42-thumb-img s42-zoomable s42-media-el" data-midx="${idx}" src="${esc(m.url)}" data-orig-url="${esc(m.url)}" data-caption="[${esc(m.source)} / ${esc(m.section)}] ${esc(m.name)}" alt="${esc(m.name)}" loading="lazy" />
                       <div class="s42-thumb-meta">
                         <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
                           <span class="s42-pill blue">${esc(m.source)}</span>
-                          <label style="cursor:pointer;font-size:10.5px;color:#475569;" title="Chọn gửi ảnh này cho AI soi">
-                            <input type="checkbox" class="s42-ai-pick-img" data-url="${esc(m.url)}" ${checkedAi} /> AI soi
-                          </label>
+                          ${aiChkHtml}
                         </div>
                         <div style="font-weight:600;word-break:break-word;">${esc(m.section)}</div>
                         <div style="color:#64748b;word-break:break-all;">${esc(m.name)}</div>
@@ -645,7 +705,7 @@ export function mountLevel1Assistant(CONFIG) {
                 }
                 if (m.kind === 'video' && m.url) {
                   return `
-                    <div class="s42-thumb-card">
+                    <div class="s42-thumb-card" data-card-midx="${idx}">
                       <video class="s42-thumb-video s42-media-el" data-midx="${idx}" src="${esc(m.url)}" controls playsinline preload="metadata"></video>
                       <div class="s42-thumb-meta">
                         <span class="s42-pill yellow">${esc(m.source)} • VIDEO</span>
@@ -654,18 +714,26 @@ export function mountLevel1Assistant(CONFIG) {
                       </div>
                     </div>`;
                 }
+                const needsHydrate = !m.url && Boolean(m.fileId || m.rawFileUrl);
                 return `
-                  <div class="s42-thumb-card" style="padding:10px;justify-content:space-between;">
-                    <div>
-                      <span class="s42-pill ${m.kind === 'video' ? 'yellow' : 'blue'}">${esc(m.source)} • ${esc(m.kind.toUpperCase())}</span>
-                      <div style="font-weight:600;margin-top:6px;word-break:break-word;">${esc(m.section)}</div>
-                      <div style="font-size:11px;color:#64748b;margin-top:2px;word-break:break-all;">${esc(m.name)}</div>
+                  <div class="s42-thumb-card" data-card-midx="${idx}">
+                    <div class="s42-media-slot" data-slot-midx="${idx}" style="height:125px;background:#f1f5f9;color:#475569;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px;text-align:center;font-size:11px;">
+                      ${
+                        needsHydrate
+                          ? '<div>⏳ Đang lấy ảnh/file từ DMS...</div>'
+                          : m.url
+                          ? `<a class="s42-btn" href="${esc(m.url)}" target="_blank" rel="noopener">📄 Mở ${esc(m.kind.toUpperCase())}</a>`
+                          : '<div>Đã có file trên DMS</div>'
+                      }
                     </div>
-                    ${
-                      m.url
-                        ? `<a class="s42-btn" style="margin-top:8px;justify-content:center;" href="${esc(m.url)}" target="_blank" rel="noopener">Mở file trên tab mới</a>`
-                        : `<div style="font-size:10.5px;color:#64748b;margin-top:8px;">Đã có file trên DMS (mở trực tiếp trong hồ sơ DMS để xem ảnh gốc)</div>`
-                    }
+                    <div class="s42-thumb-meta">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                        <span class="s42-pill ${m.kind === 'video' ? 'yellow' : 'blue'}">${esc(m.source)} • ${esc(m.kind.toUpperCase())}</span>
+                        ${aiChkHtml}
+                      </div>
+                      <div style="font-weight:600;word-break:break-word;">${esc(m.section)}</div>
+                      <div style="color:#64748b;word-break:break-all;">${esc(m.name)}</div>
+                    </div>
                   </div>`;
               })
               .join('')}
@@ -709,7 +777,7 @@ export function mountLevel1Assistant(CONFIG) {
           </div>
           ${
             aiReport.warnings.length === 0
-              ? '<div style="color:#0d8a55;">AI chưa phát hiện bất thường rõ rệt trong các ảnh đã soi (anh vẫn cần tự xác nhận trước khi duyệt).</div>'
+              ? '<div style="color:#0d8a55;">AI chưa phát hiện bất thường rõ rệt trong các ảnh/PDF đã soi (anh vẫn cần tự xác nhận trước khi duyệt).</div>'
               : aiReport.warnings
                   .map(
                     (w) => `
@@ -753,10 +821,10 @@ export function mountLevel1Assistant(CONFIG) {
           <div class="s42-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
-                <strong style="font-size:13px;">🤖 AI soi ảnh (Gemini – chỉ gợi ý 🟡)</strong>
-                <div style="font-size:11px;color:#64748b;">Soi ODO/Trip, chữ ký biên bản, DTC có VIN &amp; ngày giờ (tối đa 6 ảnh đã tick)</div>
+                <strong style="font-size:13px;">🤖 AI soi ảnh &amp; PDF (Gemini – chỉ gợi ý 🟡)</strong>
+                <div style="font-size:11px;color:#64748b;">Soi ODO/Trip, chữ ký biên bản, báo cáo DTC PDF có VIN &amp; ngày giờ (tối đa 6 file đã tick)</div>
               </div>
-              <button class="s42-btn warn" id="s42-btn-run-ai" type="button" ${imageItems.length === 0 ? 'disabled' : ''}>🤖 AI soi ảnh</button>
+              <button class="s42-btn warn" id="s42-btn-run-ai" type="button" ${aiCandidateIndices.length === 0 ? 'disabled' : ''}>🤖 AI soi ảnh</button>
             </div>
             <div id="s42-ai-status" style="font-size:11.5px;color:#475569;margin-top:6px;">
               ${state.geminiApiKey ? `Đang dùng model: <code>${esc(state.geminiModel)}</code>` : 'Chưa nhập Gemini API Key → bấm nút để chuyển sang tab Cấu hình nhập key.'}
@@ -785,15 +853,147 @@ export function mountLevel1Assistant(CONFIG) {
       </div>
     `;
 
-    // Tự động cứu ảnh/video bị chặn cookie/403 bằng fetch(credentials:'include') -> Blob
+    const aiBtn = mediaDrawerEl.querySelector('#s42-btn-run-ai');
+    const aiStatusEl = mediaDrawerEl.querySelector('#s42-ai-status');
+
+    function bindLightboxImg(img) {
+      if (!img || img.dataset.s42ZoomBound === '1') return;
+      img.dataset.s42ZoomBound = '1';
+      img.addEventListener('click', () => {
+        lightbox.querySelector('#s42-lightbox-img').src = img.src;
+        lightbox.querySelector('#s42-lightbox-caption').textContent = img.getAttribute('data-caption') || '';
+        const openLink = lightbox.querySelector('#s42-lightbox-open');
+        if (openLink) openLink.href = img.dataset.resolvedUrl || img.getAttribute('data-orig-url') || img.src;
+        lightbox.style.display = 'flex';
+      });
+    }
+
+    function updateAiReadinessStatus() {
+      const ready = readyAiCount();
+      if (aiBtn) aiBtn.disabled = aiCandidateIndices.length === 0;
+      if (aiStatusEl && state.geminiApiKey && !aiReport) {
+        aiStatusEl.innerHTML = `Đang dùng model: <code>${esc(state.geminiModel)}</code> • Sẵn sàng soi: <strong>${ready}/${aiCandidateIndices.length}</strong> ảnh/PDF.`;
+      }
+    }
+
+    async function hydrateMediaElement(el, m) {
+      if (!el || el.dataset.s42Hydrated === '1') return;
+      el.dataset.s42Hydrated = '1';
+      const r = await resolveMediaSource(m, evalRes);
+      if (r.ok && (r.blobUrl || r.directUrl)) {
+        el.src = r.blobUrl || r.directUrl;
+        el.dataset.resolvedUrl = r.directUrl || m.url || r.blobUrl;
+        updateAiReadinessStatus();
+        return;
+      }
+      mediaDiagLogs.push({
+        source: m.source,
+        rawSection: m.rawSection || m.section,
+        kind: m.kind,
+        rawFileUrlShape: m.rawFileUrlShape || 'none',
+        hasFileId: Boolean(m.fileId),
+        tried: r.tried.slice(0, 6),
+      });
+      const fallbackBox = document.createElement('div');
+      fallbackBox.style.cssText =
+        'height:135px;background:#1e293b;color:#cbd5e1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px;text-align:center;font-size:11px;';
+      fallbackBox.innerHTML = `
+        <div>🔒 Ảnh nội bộ DMS</div>
+        ${
+          m.url
+            ? `<a class="s42-btn" href="${esc(m.url)}" target="_blank" rel="noopener" style="padding:4px 8px;font-size:11px;">🔗 Mở tab mới</a>`
+            : '<span style="color:#94a3b8;">Bấm "🔍 Copy chẩn đoán link ảnh" gửi dev nối link</span>'
+        }
+      `;
+      el.replaceWith(fallbackBox);
+    }
+
+    async function hydratePlaceholderSlot(slotEl, m, idx) {
+      if (!slotEl || slotEl.dataset.s42Hydrated === '1') return;
+      slotEl.dataset.s42Hydrated = '1';
+      const r = await resolveMediaSource(m, evalRes);
+      if (r.ok && (r.blobUrl || r.directUrl)) {
+        const srcUrl = r.blobUrl || r.directUrl;
+        if (m.kind === 'image') {
+          const img = document.createElement('img');
+          img.className = 's42-thumb-img s42-zoomable';
+          img.src = srcUrl;
+          img.alt = m.name;
+          img.dataset.origUrl = r.directUrl || srcUrl;
+          img.dataset.resolvedUrl = r.directUrl || srcUrl;
+          img.setAttribute('data-caption', `[${m.source} / ${m.section}] ${m.name}`);
+          slotEl.replaceWith(img);
+          bindLightboxImg(img);
+        } else if (m.kind === 'video') {
+          const vid = document.createElement('video');
+          vid.className = 's42-thumb-video';
+          vid.src = srcUrl;
+          vid.controls = true;
+          vid.playsInline = true;
+          vid.preload = 'metadata';
+          slotEl.replaceWith(vid);
+        } else {
+          slotEl.style.background = '#ecfdf5';
+          slotEl.style.color = '#065f46';
+          slotEl.innerHTML = `
+            <div>✅ Đã tải ${esc(m.kind.toUpperCase())} ${m.kind === 'pdf' ? '(AI đọc được)' : ''}</div>
+            <a class="s42-btn" href="${esc(r.directUrl || srcUrl)}" target="_blank" rel="noopener" style="padding:4px 8px;font-size:11px;">🔗 Mở ${esc(m.kind.toUpperCase())}</a>
+          `;
+        }
+        updateAiReadinessStatus();
+        return;
+      }
+
+      mediaDiagLogs.push({
+        source: m.source,
+        rawSection: m.rawSection || m.section,
+        kind: m.kind,
+        rawFileUrlShape: m.rawFileUrlShape || 'none',
+        hasFileId: Boolean(m.fileId),
+        tried: r.tried.slice(0, 8),
+      });
+      slotEl.style.background = '#1e293b';
+      slotEl.style.color = '#cbd5e1';
+      slotEl.innerHTML = `
+        <div>🔒 Chưa đọc được file DTR</div>
+        <div style="font-size:10px;color:#94a3b8;">Bấm "🔍 Copy chẩn đoán link ảnh" bên trên</div>
+      `;
+    }
+
+    // Tự động cứu ảnh/video có sẵn URL bị chặn cookie/403
     mediaDrawerEl.querySelectorAll('.s42-media-el').forEach((el) => {
       const m = mediaItems[Number(el.getAttribute('data-midx'))];
       if (!m) return;
-      el.addEventListener('error', () => hydrateFailedMedia(el, m));
+      el.addEventListener('error', () => hydrateMediaElement(el, m));
       if (el.tagName === 'IMG' && el.complete && el.naturalWidth === 0) {
-        hydrateFailedMedia(el, m);
+        hydrateMediaElement(el, m);
       }
     });
+
+    // Tự động hydrate các file DTR/WT có fileId / rawFileUrl (chạy lần lượt 1 cái đầu để cache endpoint thắng, rồi chạy song song)
+    const pendingSlots = Array.from(mediaDrawerEl.querySelectorAll('.s42-media-slot'))
+      .map((slotEl) => {
+        const idx = Number(slotEl.getAttribute('data-slot-midx'));
+        const m = mediaItems[idx];
+        return m && !m.url && (m.fileId || m.rawFileUrl) ? { slotEl, m, idx } : null;
+      })
+      .filter(Boolean);
+
+    if (pendingSlots.length > 0) {
+      (async () => {
+        // Hydrate file đầu tiên trước để tìm và cache endpoint đúng của DMS
+        const first = pendingSlots[0];
+        await hydratePlaceholderSlot(first.slotEl, first.m, first.idx);
+        // Sau đó hydrate các file còn lại theo nhóm 4
+        const rest = pendingSlots.slice(1);
+        for (let i = 0; i < rest.length; i += 4) {
+          if (mediaDrawerEl.style.display === 'none') break;
+          await Promise.all(rest.slice(i, i + 4).map((x) => hydratePlaceholderSlot(x.slotEl, x.m, x.idx)));
+        }
+      })();
+    }
+
+    updateAiReadinessStatus();
 
     // Bind Media Drawer events
     mediaDrawerEl.querySelector('#s42-media-close').addEventListener('click', closeMediaDrawer);
@@ -815,25 +1015,31 @@ export function mountLevel1Assistant(CONFIG) {
           kind: m.kind,
           host,
           pathPrefix,
+          rawFileUrlShape: m.rawFileUrlShape || 'none',
           hasQuery: Boolean(m.url && m.url.includes('?')),
           hasFileId: Boolean(m.fileId),
+          hasSourceRepairMediaFileId: Boolean(m.sourceRepairMediaFileId),
+          resolved: Boolean(m.resolvedBlobUrl || m.resolvedUrl),
           rawKeys: m.rawKeys || [],
           fallbackCount: (m.fallbackUrls || []).length,
         };
       });
-      await copyClipboard(JSON.stringify({ code: evalRes.code, sampleMeta, errors: mediaDiagLogs.slice(0, 4) }, null, 2));
+      await copyClipboard(
+        JSON.stringify(
+          {
+            code: evalRes.code,
+            winningPattern: cachedWinningFilePattern,
+            sampleMeta,
+            errors: mediaDiagLogs.slice(0, 4),
+          },
+          null,
+          2
+        )
+      );
       toast('Đã copy chẩn đoán link ảnh (đã ẩn PII/token)!');
     });
 
-    mediaDrawerEl.querySelectorAll('.s42-zoomable').forEach((img) => {
-      img.addEventListener('click', () => {
-        lightbox.querySelector('#s42-lightbox-img').src = img.src;
-        lightbox.querySelector('#s42-lightbox-caption').textContent = img.getAttribute('data-caption') || '';
-        const openLink = lightbox.querySelector('#s42-lightbox-open');
-        if (openLink) openLink.href = img.dataset.resolvedUrl || img.getAttribute('data-orig-url') || img.src;
-        lightbox.style.display = 'flex';
-      });
-    });
+    mediaDrawerEl.querySelectorAll('.s42-zoomable').forEach(bindLightboxImg);
 
     mediaDrawerEl.querySelectorAll('.s42-media-defect-chk').forEach((chk) => {
       chk.addEventListener('change', () => {
@@ -896,7 +1102,6 @@ export function mountLevel1Assistant(CONFIG) {
       toast(`Đã copy tin nhắn Zalo gửi ${groups[0].cvdvFullName}!`);
     });
 
-    const aiBtn = mediaDrawerEl.querySelector('#s42-btn-run-ai');
     aiBtn.addEventListener('click', async () => {
       if (!state.geminiApiKey) {
         closeMediaDrawer();
@@ -906,31 +1111,42 @@ export function mountLevel1Assistant(CONFIG) {
         return;
       }
 
-      const selectedUrls = new Set(
-        Array.from(mediaDrawerEl.querySelectorAll('.s42-ai-pick-img:checked')).map((el) => el.getAttribute('data-url'))
+      const selectedIndices = Array.from(mediaDrawerEl.querySelectorAll('.s42-ai-pick-img:checked')).map((el) =>
+        Number(el.getAttribute('data-midx'))
       );
-      const pickedImages = imageItems.filter((it) => selectedUrls.has(it.url));
-      if (pickedImages.length === 0) {
-        return toast('Hãy tick ít nhất 1 ảnh để gửi AI soi.');
+      const pickedItems = selectedIndices.map((i) => mediaItems[i]).filter(Boolean);
+      if (pickedItems.length === 0) {
+        return toast('Hãy tick ít nhất 1 ảnh hoặc PDF để gửi AI soi.');
       }
 
-      const aiStatus = mediaDrawerEl.querySelector('#s42-ai-status');
       aiBtn.disabled = true;
-      aiStatus.textContent = `Đang gửi ${Math.min(6, pickedImages.length)} ảnh sang Gemini (${state.geminiModel})...`;
+      aiStatusEl.textContent = `Đang chuẩn bị ${Math.min(6, pickedItems.length)} file ảnh/PDF gửi sang Gemini (${state.geminiModel})...`;
 
       try {
+        // Đảm bảo các file chưa hydrate xong được lấy link trước khi gửi AI
+        for (const it of pickedItems.slice(0, 6)) {
+          if (!it.resolvedBlobUrl && !it.resolvedUrl && !it.url) {
+            await resolveMediaSource(it, evalRes);
+          }
+        }
+        const readyPicked = pickedItems.filter((it) => Boolean(it.resolvedBlobUrl || it.resolvedUrl || it.url));
+        if (readyPicked.length === 0) {
+          throw new Error('Chưa tải được ảnh/PDF từ DMS (bấm "🔍 Copy chẩn đoán link ảnh" gửi dev để nối đúng cổng tải file DTR).');
+        }
+
+        aiStatusEl.textContent = `Đang gửi ${Math.min(6, readyPicked.length)} ảnh/PDF sang Gemini (${state.geminiModel})...`;
         const result = await runGeminiImageInspection({
           apiKey: state.geminiApiKey,
           model: state.geminiModel,
           evalResult: findEvalResult(evalRes.entityType, evalRes.code),
-          imageItems: pickedImages,
+          imageItems: readyPicked,
           maxImages: 6,
         });
         state.aiReportsByCode[evalRes.code] = result;
         renderMediaDrawer();
-        toast(`AI đã soi xong ${result.inspectedCount} ảnh (chỉ mang tính gợi ý 🟡).`);
+        toast(`AI đã soi xong ${result.inspectedCount} file ảnh/PDF (chỉ mang tính gợi ý 🟡).`);
       } catch (err) {
-        aiStatus.textContent = 'Lỗi AI soi ảnh: ' + err.message;
+        aiStatusEl.textContent = 'Lỗi AI soi ảnh: ' + err.message;
         toast('Lỗi AI soi ảnh: ' + err.message);
       } finally {
         aiBtn.disabled = false;
