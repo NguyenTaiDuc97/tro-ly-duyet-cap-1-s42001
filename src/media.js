@@ -128,6 +128,7 @@ export const DTR_SECTION_LABELS = Object.freeze({
   symptomFiles: 'Ảnh / Video hiện tượng lỗi (DTR)',
   videoFiles: 'Video hiện tượng lỗi (DTR)',
   afterRepairFiles: 'Ảnh sau sửa chữa (DTR)',
+  finalResultFiles: 'Ảnh / Video kết quả sau sửa chữa (DTR)',
   settlementFiles: 'Quyết toán / Biên bản (DTR)',
 });
 
@@ -153,6 +154,20 @@ function formatSectionLabel(rawCategory, pathKey) {
   return cat || path || 'Đính kèm chung';
 }
 
+function describeRawFileUrlShape(val) {
+  if (val === null || val === undefined) return 'null';
+  if (typeof val !== 'string') return typeof val;
+  const s = val.trim();
+  if (!s) return 'empty';
+  if (/^https?:\/\//i.test(s)) return 'http';
+  if (s.startsWith('/')) {
+    const segs = s.split('/').filter(Boolean).slice(0, 3).join('/');
+    return `relative:/${segs}`;
+  }
+  const segs = s.split('/').filter(Boolean).slice(0, 2).join('/');
+  return `path:${segs}`;
+}
+
 /**
  * Quét đệ quy toàn bộ ảnh/video/file trong 1 object JSON (WC, WT hoặc DTR).
  * Ưu tiên URL đã ký (presignedUrl / signedUrl / previewUrl / url / downloadUrl) trước sourceUrl gốc.
@@ -163,19 +178,33 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
   const found = [];
   const seenKeys = new Set();
 
-  function addItem({ url, fallbackUrls = [], fileId, name, category, mimeType, section, rawKeys = [] }) {
+  function addItem({
+    url,
+    rawFileUrl = '',
+    rawFileUrlShape = 'none',
+    fallbackUrls = [],
+    fileId,
+    recordItemId = null,
+    sourceRepairMediaFileId = null,
+    name,
+    category,
+    mimeType,
+    section,
+    rawKeys = [],
+  }) {
     const cleanUrl = String(url || '').trim();
     const cleanFileId = String(fileId || '').trim();
-    if (!cleanUrl && !cleanFileId) return;
+    const cleanRawFileUrl = String(rawFileUrl || '').trim();
+    if (!cleanUrl && !cleanFileId && !cleanRawFileUrl) return;
 
-    const dedupeKey = cleanUrl || `fileId:${cleanFileId}`;
+    const dedupeKey = cleanUrl || (cleanFileId ? `fileId:${cleanFileId}` : `raw:${cleanRawFileUrl}`);
     if (seenKeys.has(dedupeKey)) return;
     seenKeys.add(dedupeKey);
 
     const fileName = String(
       name || (cleanUrl ? cleanUrl.split('/').pop().split('?')[0] : '') || cleanFileId || 'file'
     ).trim();
-    const kind = detectMediaKind(cleanUrl, mimeType, fileName);
+    const kind = detectMediaKind(cleanUrl || cleanRawFileUrl, mimeType, fileName);
 
     found.push({
       id: `${sourceLabel}_${found.length + 1}`,
@@ -185,9 +214,13 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
       rawSection: String(section || ''),
       name: fileName,
       fileId: cleanFileId || null,
+      recordItemId: recordItemId || null,
+      sourceRepairMediaFileId: sourceRepairMediaFileId || null,
       mimeType: String(mimeType || ''),
       kind,
       url: cleanUrl,
+      rawFileUrl: cleanRawFileUrl,
+      rawFileUrlShape,
       fallbackUrls: Array.from(new Set(fallbackUrls.filter((u) => u && u !== cleanUrl))),
       rawKeys,
     });
@@ -237,17 +270,29 @@ export function extractMediaItems(rawObject, sourceLabel = 'WC', maxDepth = 6) {
         typeof node.filePath === 'string' && URL_RE.test(node.filePath) ? node.filePath : null,
       ].filter((u) => typeof u === 'string' && URL_RE.test(u.trim()));
 
+      const rawRelativeCandidate = [node.fileUrl, node.url, node.filePath, node.path, node.sourceUrl].find(
+        (u) => typeof u === 'string' && u.trim() && !URL_RE.test(u.trim())
+      );
+
       const candidateUrl = urlFields[0] || '';
       const candidateFileId = node.fileId || ((node.docType || node.fileName || node.mimeType) && node.id ? node.id : null);
-      const hasFileMeta = Boolean(candidateUrl || (candidateFileId && (node.fileName || node.mimeType || node.docType)));
+      const hasFileMeta = Boolean(
+        candidateUrl ||
+          rawRelativeCandidate ||
+          (candidateFileId && (node.fileName || node.mimeType || node.docType || node.fieldCode))
+      );
 
       if (hasFileMeta) {
         addItem({
           url: candidateUrl,
+          rawFileUrl: rawRelativeCandidate || '',
+          rawFileUrlShape: 'fileUrl' in node ? describeRawFileUrlShape(node.fileUrl) : 'none',
           fallbackUrls: urlFields.slice(1),
           fileId: candidateFileId,
+          recordItemId: node.id || null,
+          sourceRepairMediaFileId: node.sourceRepairMediaFileId || null,
           name: node.fileName || node.originalName || node.name || node.title || '',
-          category: node.docType || node.category || node.documentType || node.attachmentType || node.groupName || node.fieldName || node.type || '',
+          category: node.docType || node.fieldCode || node.category || node.documentType || node.attachmentType || node.groupName || node.fieldName || node.type || '',
           mimeType: node.mimeType || node.contentType || node.fileType || '',
           section: pathKey,
           rawKeys: Object.keys(node),
@@ -501,14 +546,16 @@ export function parseGeminiInspectionResponse(apiResponse) {
 }
 
 /**
- * Chuyển 1 URL ảnh DMS sang base64 JPEG đã nén nhẹ (tối đa 1280px) trong bộ nhớ trình duyệt (không tải xuống máy).
+ * Chuyển 1 URL ảnh hoặc PDF DMS (bao gồm blob: URL đã hydrate) sang base64 trong bộ nhớ trình duyệt (không tải xuống máy).
  */
 export async function fetchImageAsBase64InBrowser(url, maxDim = 1280) {
-  const res = await fetch(url, { method: 'GET', credentials: 'include' });
+  const isBlob = String(url || '').startsWith('blob:');
+  const res = await fetch(url, isBlob ? { method: 'GET' } : { method: 'GET', credentials: 'include' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const blob = await res.blob();
+  const isPdf = (blob.type || '').toLowerCase().includes('pdf') || /\.pdf(\?|$)/i.test(String(url || ''));
 
-  if (typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
+  if (!isPdf && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
     try {
       const bitmap = await createImageBitmap(blob);
       const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
@@ -532,15 +579,15 @@ export async function fetchImageAsBase64InBrowser(url, maxDim = 1280) {
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
       const parts = dataUrl.split(',');
-      resolve({ mimeType: blob.type || 'image/jpeg', data: parts[1] || '' });
+      resolve({ mimeType: blob.type || (isPdf ? 'application/pdf' : 'image/jpeg'), data: parts[1] || '' });
     };
-    reader.onerror = () => reject(new Error('Không chuyển được ảnh sang base64'));
+    reader.onerror = () => reject(new Error('Không chuyển được file sang base64'));
     reader.readAsDataURL(blob);
   });
 }
 
 /**
- * Gọi Gemini API để soi tối đa 6 ảnh được chọn của 1 đề xuất WC/DTR hoặc WT.
+ * Gọi Gemini API để soi tối đa 6 ảnh/PDF (kể cả báo cáo DTC PDF trên DTR) được chọn của 1 đề xuất WC/DTR hoặc WT.
  */
 export async function runGeminiImageInspection({
   apiKey,
@@ -559,18 +606,21 @@ export async function runGeminiImageInspection({
     throw new Error('Thiếu hàm fetch() để gọi Gemini API.');
   }
 
-  const imagesOnly = (imageItems || []).filter((it) => it.kind === 'image').slice(0, maxImages);
-  if (imagesOnly.length === 0) {
-    throw new Error('Không có ảnh nào (JPG/PNG/WebP) để AI phân tích.');
+  const inspectable = (imageItems || [])
+    .filter((it) => (it.kind === 'image' || it.kind === 'pdf') && Boolean(it.resolvedBlobUrl || it.resolvedUrl || it.url))
+    .slice(0, maxImages);
+  if (inspectable.length === 0) {
+    throw new Error('Không có ảnh hoặc PDF nào tải được dữ liệu để AI phân tích.');
   }
 
   const encodedParts = [];
   const loadedItems = [];
   const skipped = [];
 
-  for (const img of imagesOnly) {
+  for (const img of inspectable) {
+    const targetUrl = img.resolvedBlobUrl || img.resolvedUrl || img.url;
     try {
-      const b64 = await imageToBase64Fn(img.url);
+      const b64 = await imageToBase64Fn(targetUrl);
       if (b64 && b64.data) {
         encodedParts.push({ inline_data: { mime_type: b64.mimeType, data: b64.data } });
         loadedItems.push(img);

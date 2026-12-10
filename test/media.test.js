@@ -191,3 +191,98 @@ test('extractMediaItems reads real VinFast DMS WT documents[] (sourceUrl, docTyp
   assert.equal(items[1].url, '');
   assert.equal(items[2].kind, 'video');
 });
+
+test('extractMediaItems reads real DTR files (fileId + relative/null fileUrl) and Gemini accepts hydrated PDF DTC reports', async () => {
+  const realDtrShape = {
+    id: 'dtr-1',
+    files: {
+      dtcFiles: [
+        {
+          id: 'item-1',
+          fieldCode: 'dtcFiles',
+          fileUrl: null,
+          fileName: 'dtc_report.pdf',
+          mimeType: 'application/pdf',
+          fileId: 'fid-dtc-1',
+        },
+      ],
+      finalResultFiles: [
+        {
+          id: 'item-2',
+          fieldCode: 'finalResultFiles',
+          fileUrl: '/files/fid-vid-2',
+          fileName: 'final.mp4',
+          mimeType: 'video/mp4',
+          fileId: 'fid-vid-2',
+        },
+      ],
+      odoImageFiles: [
+        {
+          id: 'item-3',
+          fieldCode: 'odoImageFiles',
+          fileUrl: null,
+          fileName: 'odo.jpg',
+          mimeType: 'image/jpeg',
+          fileId: 'fid-odo-3',
+        },
+      ],
+    },
+  };
+
+  const items = extractMediaItems(realDtrShape, 'DTR');
+  assert.equal(items.length, 3);
+  assert.equal(items[0].kind, 'pdf');
+  assert.equal(items[0].fileId, 'fid-dtc-1');
+  assert.equal(items[0].rawFileUrlShape, 'null');
+  assert.match(items[1].section, /kết quả sau sửa chữa/i);
+  assert.equal(items[1].rawFileUrl, '/files/fid-vid-2');
+  assert.equal(items[1].rawFileUrlShape, 'relative:/files/fid-vid-2');
+
+  // Simulate runtime blob hydration for both PDF DTC and ODO image
+  items[0].resolvedBlobUrl = 'blob:https://dealer-portal.vinfast.com/dtc-pdf';
+  items[2].resolvedBlobUrl = 'blob:https://dealer-portal.vinfast.com/odo-jpg';
+
+  const fetchedUrls = [];
+  const res = await runGeminiImageInspection({
+    apiKey: 'AQ.TEST_DTR',
+    model: 'gemini-3.5-flash-lite',
+    evalResult: { entityType: 'WC', code: 'WC-S42001-26-12-04-18-0002', licensePlate: '66H03297', vin: 'RLLV1', record: {} },
+    imageItems: [items[0], items[2]],
+    imageToBase64Fn: async (u) => {
+      fetchedUrls.push(u);
+      return { mimeType: u.includes('pdf') ? 'application/pdf' : 'image/jpeg', data: 'AAAA' };
+    },
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    summary: 'Đã đọc báo cáo DTC PDF và ảnh ODO DTR.',
+                    odoReadFromPhoto: '12500',
+                    isTripInsteadOfOdo: false,
+                    dtcPhotoHasVinAndDate: true,
+                    signaturesCount: null,
+                    warnings: [],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    }),
+  });
+
+  assert.equal(res.inspectedCount, 2);
+  assert.deepEqual(fetchedUrls, [
+    'blob:https://dealer-portal.vinfast.com/dtc-pdf',
+    'blob:https://dealer-portal.vinfast.com/odo-jpg',
+  ]);
+  assert.equal(res.dtcPhotoHasVinAndDate, true);
+});
+
