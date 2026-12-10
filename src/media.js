@@ -131,6 +131,9 @@ export const DTR_SECTION_LABELS = Object.freeze({
   finalResultFiles: 'Ảnh / Video kết quả sau sửa chữa (DTR)',
   reusablePartImageFiles: 'Ảnh phụ tùng tái sử dụng (DTR)',
   vehicleRegistrationFiles: 'Ảnh giấy tờ / Đăng ký xe (DTR)',
+  accidentOrFloodFiles: 'Ảnh xác minh không tai nạn / ngập nước (DTR)',
+  damageDetailFiles: 'Ảnh chi tiết hư hỏng (DTR)',
+  damageOverviewFiles: 'Ảnh / Video tổng quan hư hỏng (DTR)',
   settlementFiles: 'Quyết toán / Biên bản (DTR)',
 });
 
