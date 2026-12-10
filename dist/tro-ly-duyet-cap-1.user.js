@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.3.3
+// @version      1.3.4
 // @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -2468,7 +2468,7 @@ async function fetchImageAsBase64InBrowser(url, maxDim = 1280) {
  */
 async function runGeminiImageInspection({
   apiKey,
-  model = 'gemini-2.5-flash',
+  model = 'gemini-3.5-flash-lite',
   evalResult,
   imageItems,
   maxImages = 6,
@@ -2509,11 +2509,15 @@ async function runGeminiImageInspection({
   }
 
   const promptText = buildGeminiInspectionPrompt(evalResult, loadedItems);
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
+  // Truyền key qua header x-goog-api-key theo chuẩn mới của Google AI Studio (hỗ trợ cả key AQ. mới và AIza cũ)
   const response = await fetchFn(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': key,
+    },
     body: JSON.stringify({
       contents: [
         {
@@ -2522,7 +2526,6 @@ async function runGeminiImageInspection({
         },
       ],
       generationConfig: {
-        temperature: 0.1,
         responseMimeType: 'application/json',
       },
     }),
@@ -4637,7 +4640,10 @@ function mountLevel1Assistant(CONFIG) {
     checkedPhotosByCode: saved.checkedPhotosByCode || {},
     mediaDefectsByCode: saved.mediaDefectsByCode || {},
     geminiApiKey: String(saved.geminiApiKey || ''),
-    geminiModel: String(saved.geminiModel || 'gemini-2.5-flash'),
+    geminiModel:
+      !saved.geminiModel || saved.geminiModel === 'gemini-2.0-flash' || saved.geminiModel === 'gemini-2.5-flash' || saved.geminiModel === 'gemini-2.5-pro'
+        ? 'gemini-3.5-flash-lite'
+        : String(saved.geminiModel),
     syncEnabled: Boolean(saved.syncEnabled),
     githubGistToken: String(saved.githubGistToken || ''),
     githubGistId: String(saved.githubGistId || ''),
@@ -4916,7 +4922,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.3</span></div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.4</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -5811,14 +5817,14 @@ function mountLevel1Assistant(CONFIG) {
           </div>
           <div>
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">🤖 Gemini API Key (tùy chọn – chỉ lưu trên máy anh)</label>
-            <input id="s42-cfg-gemini-key" type="password" value="${esc(state.geminiApiKey)}" placeholder="AIza..." style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+            <input id="s42-cfg-gemini-key" type="password" value="${esc(state.geminiApiKey)}" placeholder="AQ.... hoặc AIza..." style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
           </div>
           <div>
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Model Gemini soi ảnh</label>
             <select id="s42-cfg-gemini-model" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
-              <option value="gemini-2.5-flash" ${state.geminiModel === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash (Nhanh – Khuyến nghị)</option>
-              <option value="gemini-2.0-flash" ${state.geminiModel === 'gemini-2.0-flash' ? 'selected' : ''}>gemini-2.0-flash</option>
-              <option value="gemini-2.5-pro" ${state.geminiModel === 'gemini-2.5-pro' ? 'selected' : ''}>gemini-2.5-pro (Đọc chữ kỹ hơn)</option>
+              <option value="gemini-3.5-flash-lite" ${state.geminiModel === 'gemini-3.5-flash-lite' ? 'selected' : ''}>gemini-3.5-flash-lite (Nhanh – Khuyến nghị)</option>
+              <option value="gemini-3.8-flash" ${state.geminiModel === 'gemini-3.8-flash' ? 'selected' : ''}>gemini-3.8-flash (Thông minh nhất – Đọc chữ kỹ)</option>
+              <option value="gemini-2.5-flash-lite" ${state.geminiModel === 'gemini-2.5-flash-lite' ? 'selected' : ''}>gemini-2.5-flash-lite (Ổn định)</option>
             </select>
           </div>
         </div>
@@ -6030,7 +6036,7 @@ function mountLevel1Assistant(CONFIG) {
         state.autoPollMinutes = Math.max(1, Math.min(60, pollRaw));
         state.holidays = holRaw;
         state.geminiApiKey = keyRaw;
-        state.geminiModel = modelRaw || 'gemini-2.5-flash';
+        state.geminiModel = modelRaw || 'gemini-3.5-flash-lite';
         state.githubGistToken = gistTokRaw;
         state.githubGistId = gistIdRaw;
         state.syncEnabled = syncChk;
