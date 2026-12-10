@@ -232,3 +232,73 @@ test('analyzeTier2Lessons categorizes known errors and flags unmatched as new ru
   assert.equal(report.unmatchedNewErrors.length, 1);
   assert.ok(report.rows.some((r) => r.isNewRuleNeeded && /Lỗi mới/.test(r.group)));
 });
+
+test('WT-06: trễ giờ + CÓ tính phụ phí → RED; trễ giờ + KHÔNG tính phụ phí → GREEN (nhưng vẫn ép D=1, E=1)', () => {
+  const baseWt = {
+    wtCode: 'S42001-WT-26-10-0099',
+    rsaNumber: '261001YARN7B',
+    distanceTraveled: '35',
+    rsaCreatedDate: '2026-10-01T01:00:00.000Z',
+    rescuerArrivalTime: '2026-10-01T02:35:00.000Z', // 95 phút > 70 phút cho phép
+    dealerNote: 'CPCH = 850k + ...',
+    documents: [{ fileName: 'a.jpg' }],
+  };
+
+  // Có phụ phí điều phối → RED WT-06
+  const withSurcharge = evaluateWtClaim(
+    normalizeWtRecord({ ...baseWt, dispatchSurcharge: '221250', totalProposedAmount: '1696250' }),
+    { gmapsKm: 35, a1: 25000 },
+    CONFIG
+  );
+  const wt06Red = withSurcharge.findings.find((f) => f.ruleId === 'WT-06' && f.severity === SEVERITY.RED);
+  assert.ok(wt06Red, 'Trễ giờ nhưng vẫn tính phụ phí điều phối phải báo RED WT-06');
+  assert.equal(withSurcharge.arrivalPassed, false);
+  assert.match(wt06Red.message, /điều phối/);
+
+  // Không tính phụ phí nào → không báo RED WT-06, nhưng arrivalPassed vẫn là false (ép D=1, E=1)
+  const noSurcharge = evaluateWtClaim(
+    normalizeWtRecord({ ...baseWt, dispatchSurcharge: null, totalProposedAmount: '1475000' }),
+    { gmapsKm: 35, a1: 25000 },
+    CONFIG
+  );
+  const wt06AnyRed = noSurcharge.findings.find((f) => f.ruleId === 'WT-06' && f.severity === SEVERITY.RED);
+  assert.equal(wt06AnyRed, undefined, 'Trễ giờ nhưng đã bỏ hết phụ phí không được báo RED WT-06');
+  assert.equal(noSurcharge.arrivalPassed, false);
+  assert.equal(noSurcharge.cpchResult.effectiveD, 1);
+  assert.equal(noSurcharge.cpchResult.effectiveE, 1);
+});
+
+test('WT-06: chênh lệch bất thường >= 24h (như 21718 phút) không phụ phí → YELLOW cảnh báo sai ngày + hiện rõ 2 mốc giờ', () => {
+  const wt = normalizeWtRecord({
+    wtCode: 'S42001-WT-26-10-0051',
+    rsaNumber: '261001YARN7B',
+    distanceTraveled: '35',
+    rsaCreatedDate: '2026-10-01T01:00:00.000Z',
+    rescuerArrivalTime: '2026-10-16T02:58:00.000Z', // 21718 phút (~15 ngày 2 giờ)
+    dispatchSurcharge: null,
+    totalProposedAmount: '1475000',
+    documents: [{ fileName: 'a.jpg' }],
+  });
+  const res = evaluateWtClaim(wt, { gmapsKm: 35, a1: 25000 }, CONFIG);
+  const wt06 = res.findings.find((f) => f.ruleId === 'WT-06');
+  assert.equal(wt06.severity, SEVERITY.YELLOW, 'Lệch >= 24h không có phụ phí phải cảnh báo YELLOW thay vì báo oan RED');
+  assert.match(wt06.message, /15 ngày/);
+  assert.match(wt06.message, /RSA tạo/);
+  assert.match(wt06.message, /CHV tới/);
+});
+
+test('WT-06: giờ CHV tới sớm hơn giờ tạo RSA (âm phút) → YELLOW cảnh báo RSA tạo bù / nhập ngược ngày', () => {
+  const wt = normalizeWtRecord({
+    wtCode: 'S42001-WT-26-10-0088',
+    rsaNumber: '261001YARN7B',
+    distanceTraveled: '15',
+    rsaCreatedDate: '2026-10-02T05:00:00.000Z',
+    rescuerArrivalTime: '2026-10-02T04:30:00.000Z', // -30 phút
+    documents: [{ fileName: 'a.jpg' }],
+  });
+  const res = evaluateWtClaim(wt, { gmapsKm: 15, a1: 25000 }, CONFIG);
+  const wt06 = res.findings.find((f) => f.ruleId === 'WT-06');
+  assert.equal(wt06.severity, SEVERITY.YELLOW);
+  assert.match(wt06.message, /sớm hơn giờ tạo RSA/);
+});
+

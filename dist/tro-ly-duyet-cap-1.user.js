@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.3.2
+// @version      1.3.3
 // @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -3243,6 +3243,44 @@ function buildGoogleMapsUrl(origin, config = {}) {
   const cleanDest = encodeURIComponent(dest);
   return `https://www.google.com/maps/dir/${cleanOrigin}/${cleanDest}/?hl=vi`;
 }
+function formatDateTimeVi(dateInput) {
+  if (!dateInput) return '';
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const get = (t) => parts.find((p) => p.type === t)?.value || '';
+    return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}`;
+  } catch (_) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+}
+function formatDurationVi(minutes) {
+  const m = Math.round(Number(minutes));
+  if (!Number.isFinite(m)) return '--';
+  const abs = Math.abs(m);
+  if (abs >= 1440) {
+    const days = Math.floor(abs / 1440);
+    const hours = Math.round((abs % 1440) / 60);
+    const dayStr = hours > 0 ? `~${days} ngày ${hours} giờ` : `~${days} ngày`;
+    return `${abs.toLocaleString('vi-VN')} phút (${dayStr})`;
+  }
+  if (abs >= 120) {
+    const hours = Math.floor(abs / 60);
+    const rem = abs % 60;
+    return `${abs} phút (${hours}g${rem > 0 ? `${rem}p` : ''})`;
+  }
+  return `${abs} phút`;
+}
 
 /**
  * Đánh giá toàn bộ 12 rule WT-01 .. WT-12 cho 1 đề xuất cứu hộ đã chuẩn hóa.
@@ -3387,6 +3425,10 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
     actualMinutes = Math.round((wt.chvArrivedAt.getTime() - wt.rsaCreatedAt.getTime()) / 60000);
   }
 
+  const rsaTimeText = formatDateTimeVi(wt.rsaCreatedAt);
+  const chvTimeText = formatDateTimeVi(wt.chvArrivedAt);
+  const timePairText = rsaTimeText && chvTimeText ? ` (RSA tạo ${rsaTimeText} → CHV tới ${chvTimeText})` : '';
+
   const claimedSurcharges = [];
   if (wt.dispatchSurcharge > 0) claimedSurcharges.push('điều phối');
   if (wt.peakHourSurcharge > 0) claimedSurcharges.push('cao điểm');
@@ -3401,23 +3443,51 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       `Thời gian tiếp cận (giờ tạo RSA / giờ CHV tới nơi): ${MISSING_DATA_LABEL}.`,
       'Kiểm tra tay giờ tạo RSA và giờ CHV tới nơi trên ảnh sự vụ RSA App.'
     );
+  } else if (actualMinutes < 0) {
+    arrivalPassed = false;
+    const surchargeNote = claimedSurcharges.length > 0 ? ` Đang tính phụ phí (${claimedSurcharges.join(', ')}).` : '';
+    add(
+      'WT-06',
+      SEVERITY.YELLOW,
+      `Giờ CHV tới sớm hơn giờ tạo RSA ${formatDurationVi(actualMinutes)}${timePairText} – nghi RSA tạo bù hoặc nhập ngược ngày/giờ trên DMS.${surchargeNote}`,
+      'Đối chiếu ảnh sự vụ RSA App; nếu là RSA tạo bù cần ghi "RSA tạo bù" + ảnh CSKH VF xác nhận.'
+    );
   } else if (actualMinutes > allowedMinutes) {
     const hasDelayProof = Boolean(context.hasCustomerDelayProof);
     if (!hasDelayProof) {
       arrivalPassed = false;
-      const surchargeNote = claimedSurcharges.length > 0 ? ` (đang tính phụ phí: ${claimedSurcharges.join(', ')})` : '';
-      add(
-        'WT-06',
-        SEVERITY.RED,
-        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km)${surchargeNote} và chưa có bằng chứng khách đồng ý lùi giờ.`,
-        'Bỏ toàn bộ phụ phí điều phối (E = 1) và phụ phí cao điểm/đêm/lễ (D = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.',
-        `CHV tới nơi sau ${actualMinutes} phút > ${allowedMinutes} phút cho phép → bỏ toàn bộ phụ phí (${claimedSurcharges.length > 0 ? claimedSurcharges.join(', ') : 'điều phối/cao điểm/đêm/lễ'}).`
-      );
+      const isAbnormalGap = actualMinutes >= 1440; // >= 24 giờ: rất dễ là nhập nhầm ngày/tháng trên DMS
+      const durText = formatDurationVi(actualMinutes);
+
+      if (claimedSurcharges.length > 0) {
+        add(
+          'WT-06',
+          SEVERITY.RED,
+          `CHV tới nơi sau ${durText} > ${allowedMinutes} phút cho phép (quãng ${kmForArrival} km)${timePairText} nhưng vẫn tính phụ phí (${claimedSurcharges.join(', ')})${isAbnormalGap ? ' – chênh lệch ≥ 24h, nghi nhập nhầm ngày/giờ trên DMS' : ''}.`,
+          isAbnormalGap
+            ? `Kiểm tra lại ngày/giờ tạo RSA & CHV tới trên DMS; nếu thực tế trễ giờ thì bỏ toàn bộ phụ phí (${claimedSurcharges.join(', ')}) hoặc bổ sung bằng chứng khách đồng ý lùi giờ.`
+            : `Bỏ toàn bộ phụ phí (${claimedSurcharges.join(', ')}) (D = 1, E = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.`,
+          `CHV tới nơi sau ${durText} > ${allowedMinutes}p cho phép${timePairText} nhưng vẫn tính phụ phí (${claimedSurcharges.join(', ')}) → bỏ toàn bộ phụ phí${isAbnormalGap ? ' (hoặc kiểm tra lại ngày/giờ nhập nhầm trên DMS)' : ' hoặc bổ sung bằng chứng khách đồng ý lùi giờ'}.`
+        );
+      } else if (isAbnormalGap) {
+        add(
+          'WT-06',
+          SEVERITY.YELLOW,
+          `Thời gian tiếp cận trên DMS lệch bất thường: ${durText}${timePairText}. Đề xuất hiện KHÔNG tính phụ phí nào – nghi nhập nhầm ngày/giờ trên DMS hoặc RSA tạo bù.`,
+          'Đối chiếu giờ tạo RSA & giờ CHV tới trên ảnh RSA App (nếu DMS nhập nhầm ngày/giờ thì chỉnh lại cho khớp).'
+        );
+      } else {
+        add(
+          'WT-06',
+          SEVERITY.GREEN,
+          `CHV tới nơi sau ${durText} > ${allowedMinutes} phút cho phép${timePairText}, nhưng đề xuất đã KHÔNG tính phụ phí nào (D = 1, E = 1) → hợp lệ.`
+        );
+      }
     } else {
-      add('WT-06', SEVERITY.GREEN, `Khách hẹn lùi giờ có bằng chứng (${actualMinutes}p vs ${allowedMinutes}p).`);
+      add('WT-06', SEVERITY.GREEN, `Khách hẹn lùi giờ có bằng chứng (${actualMinutes}p vs ${allowedMinutes}p)${timePairText}.`);
     }
   } else {
-    add('WT-06', SEVERITY.GREEN, `Đạt thời gian tiếp cận (${actualMinutes}/${allowedMinutes} phút).`);
+    add('WT-06', SEVERITY.GREEN, `Đạt thời gian tiếp cận (${actualMinutes}/${allowedMinutes} phút)${timePairText}.`);
   }
 
   // WT-07: Công thức CPCH
@@ -4846,7 +4916,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.2</span></div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.3</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -5588,10 +5658,20 @@ function mountLevel1Assistant(CONFIG) {
           )
           .join('');
 
+        const rsaDt = formatDateTimeVi(r.record?.rsaCreatedAt);
+        const chvDt = formatDateTimeVi(r.record?.chvArrivedAt);
+        const timeInfoHtml =
+          rsaDt || chvDt
+            ? `<div style="font-size:10.5px;color:#475569;margin-top:3px;line-height:1.35;">
+                 ⏱️ RSA: ${esc(rsaDt || '--')}<br/>
+                 🚐 CHV: ${esc(chvDt || '--')}${r.actualMinutes !== null && r.actualMinutes !== undefined ? ` <strong>(${esc(formatDurationVi(r.actualMinutes))})</strong>` : ''}
+               </div>`
+            : '';
+
         return `
           <tr>
             <td>${idx + 1}</td>
-            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)} • RSA: ${esc(r.record?.rsaCode || '--')}</div></td>
+            <td><code>${esc(r.code)}</code><div style="font-size:11px;color:#64748b;">WO: ${esc(r.workOrderNumber)} • RSA: ${esc(r.record?.rsaCode || '--')}</div>${timeInfoHtml}</td>
             <td><strong>${esc(r.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(r.vin)}</div></td>
             <td><strong>${esc(r.cvdvFullName)}</strong></td>
             <td style="min-width:170px;">
