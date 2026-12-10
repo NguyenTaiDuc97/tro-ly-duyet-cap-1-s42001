@@ -544,7 +544,7 @@ export async function fetchImageAsBase64InBrowser(url, maxDim = 1280) {
  */
 export async function runGeminiImageInspection({
   apiKey,
-  model = 'gemini-2.5-flash',
+  model = 'gemini-3.5-flash-lite',
   evalResult,
   imageItems,
   maxImages = 6,
@@ -585,11 +585,15 @@ export async function runGeminiImageInspection({
   }
 
   const promptText = buildGeminiInspectionPrompt(evalResult, loadedItems);
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
+  // Truyền key qua header x-goog-api-key theo chuẩn mới của Google AI Studio (hỗ trợ cả key AQ. mới và AIza cũ)
   const response = await fetchFn(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': key,
+    },
     body: JSON.stringify({
       contents: [
         {
@@ -598,7 +602,6 @@ export async function runGeminiImageInspection({
         },
       ],
       generationConfig: {
-        temperature: 0.1,
         responseMimeType: 'application/json',
       },
     }),

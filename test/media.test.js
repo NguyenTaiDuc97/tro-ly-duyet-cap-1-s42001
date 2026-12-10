@@ -95,10 +95,12 @@ test('parseGeminiInspectionResponse strictly enforces YELLOW advisory-only warni
   assert.equal(parsed.warnings[0].severity, SEVERITY.YELLOW);
 });
 
-test('runGeminiImageInspection sends selected images to Gemini and returns advisory warnings', async () => {
+test('runGeminiImageInspection sends selected images to Gemini via x-goog-api-key header (supports AQ. keys) and returns advisory warnings', async () => {
   let calledUrl = '';
-  const mockFetch = async (url) => {
+  let calledHeaders = null;
+  const mockFetch = async (url, opts) => {
     calledUrl = url;
+    calledHeaders = opts?.headers || {};
     return {
       ok: true,
       status: 200,
@@ -132,8 +134,8 @@ test('runGeminiImageInspection sends selected images to Gemini and returns advis
   };
 
   const res = await runGeminiImageInspection({
-    apiKey: 'TEST_KEY_123',
-    model: 'gemini-2.5-flash',
+    apiKey: 'AQ.TEST_AUTH_KEY_123',
+    model: 'gemini-3.5-flash-lite',
     evalResult: { entityType: 'WC', code: 'WC-1', licensePlate: '66A-999.99', vin: 'RLLV1', record: {} },
     imageItems: [{ kind: 'image', source: 'DTR', section: 'dtcFiles', name: 'dtc.png', url: 'https://cdn.vf/dtc.png' }],
     fetchFn: mockFetch,
@@ -141,6 +143,8 @@ test('runGeminiImageInspection sends selected images to Gemini and returns advis
   });
 
   assert.ok(calledUrl.includes('generativelanguage.googleapis.com'));
+  assert.ok(!calledUrl.includes('?key='), 'Không được lộ API key trên URL query string');
+  assert.equal(calledHeaders['x-goog-api-key'], 'AQ.TEST_AUTH_KEY_123');
   assert.equal(res.inspectedCount, 1);
   assert.equal(res.advisoryOnly, true);
   assert.equal(res.dtcPhotoHasVinAndDate, false);
