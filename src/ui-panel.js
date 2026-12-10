@@ -27,6 +27,7 @@ import {
   QUICK_PHOTO_DEFECTS,
   applyManualMediaDefects,
   collectClaimMedia,
+  fetchMediaBlobSmart,
   runGeminiImageInspection,
 } from './media.js';
 import { buildMobileSyncPayload, pushSnapshotToGist } from './sync.js';
@@ -82,12 +83,22 @@ async function copyClipboard(text) {
   }
 }
 
+function getXlsxGlobal() {
+  if (typeof window !== 'undefined' && window.XLSX) return window.XLSX;
+  if (typeof unsafeWindow !== 'undefined' && unsafeWindow.XLSX) return unsafeWindow.XLSX;
+  return null;
+}
+
 function loadSheetJsOnDemand() {
   return new Promise((resolve, reject) => {
-    if (window.XLSX) return resolve(window.XLSX);
+    const existing = getXlsxGlobal();
+    if (existing) return resolve(existing);
     const script = document.createElement('script');
     script.src = SHEETJS_CDN;
-    script.onload = () => (window.XLSX ? resolve(window.XLSX) : reject(new Error('Không khởi tạo được SheetJS')));
+    script.onload = () => {
+      const loaded = getXlsxGlobal();
+      return loaded ? resolve(loaded) : reject(new Error('Không khởi tạo được SheetJS'));
+    };
     script.onerror = () => reject(new Error('Không tải được SheetJS từ cdnjs'));
     document.head.appendChild(script);
   });
@@ -391,7 +402,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.5</span></div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.6</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -542,8 +553,14 @@ export function mountLevel1Assistant(CONFIG) {
   }
 
   async function tryFetchBlobUrl(url) {
+    let isVf = false;
     try {
-      const res = await fetch(url, { method: 'GET', credentials: 'include' });
+      const h = new URL(url).hostname.toLowerCase();
+      isVf = h === 'vinfast.com' || h.endsWith('.vinfast.com');
+    } catch (_) {}
+
+    try {
+      const res = await fetch(url, { method: 'GET', credentials: isVf ? 'include' : 'omit' });
       if (!res.ok) return { ok: false, status: res.status };
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (ct.includes('application/json') || ct.includes('text/plain')) {
@@ -567,6 +584,17 @@ export function mountLevel1Assistant(CONFIG) {
       activeBlobUrls.push(objUrl);
       return { ok: true, blobUrl: objUrl, mimeType: blob.type || ct };
     } catch (err) {
+      // Nếu là kho ảnh S3/CDN ngoài vinfast.com bị chặn CORS -> thử đọc qua GM_xmlhttpRequest
+      if (!isVf) {
+        try {
+          const blob = await fetchMediaBlobSmart(url);
+          if (blob && blob.size > 0) {
+            const objUrl = URL.createObjectURL(blob);
+            activeBlobUrls.push(objUrl);
+            return { ok: true, blobUrl: objUrl, mimeType: blob.type || '' };
+          }
+        } catch (_) {}
+      }
       return { ok: false, status: err.name || 'FETCH_ERR' };
     }
   }

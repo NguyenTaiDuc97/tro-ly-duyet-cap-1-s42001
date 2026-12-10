@@ -129,6 +129,8 @@ export const DTR_SECTION_LABELS = Object.freeze({
   videoFiles: 'Video hiện tượng lỗi (DTR)',
   afterRepairFiles: 'Ảnh sau sửa chữa (DTR)',
   finalResultFiles: 'Ảnh / Video kết quả sau sửa chữa (DTR)',
+  reusablePartImageFiles: 'Ảnh phụ tùng tái sử dụng (DTR)',
+  vehicleRegistrationFiles: 'Ảnh giấy tờ / Đăng ký xe (DTR)',
   settlementFiles: 'Quyết toán / Biên bản (DTR)',
 });
 
@@ -545,14 +547,115 @@ export function parseGeminiInspectionResponse(apiResponse) {
   };
 }
 
+function getGmXhrFn() {
+  if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+  if (typeof globalThis.GM_xmlhttpRequest === 'function') return globalThis.GM_xmlhttpRequest;
+  if (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function') return GM.xmlHttpRequest.bind(GM);
+  if (typeof globalThis.GM !== 'undefined' && typeof globalThis.GM.xmlHttpRequest === 'function') {
+    return globalThis.GM.xmlHttpRequest.bind(globalThis.GM);
+  }
+  return null;
+}
+
+function parseContentTypeFromHeaders(rawHeaders = '') {
+  const m = String(rawHeaders || '').match(/^content-type:\s*([^\r\n;]+)/im);
+  return m ? m[1].trim().toLowerCase() : '';
+}
+
+function fetchBlobViaGmXhr(url, isVinfast = false) {
+  const gmXhr = getGmXhrFn();
+  if (!gmXhr) return Promise.reject(new Error('Không có GM_xmlhttpRequest'));
+  return new Promise((resolve, reject) => {
+    try {
+      gmXhr({
+        method: 'GET',
+        url,
+        responseType: 'blob',
+        anonymous: !isVinfast,
+        timeout: 25000,
+        onload: (resp) => {
+          if (resp.status >= 200 && resp.status < 300 && resp.response) {
+            const ct = parseContentTypeFromHeaders(resp.responseHeaders);
+            if (resp.response instanceof Blob) {
+              resolve(resp.response);
+            } else {
+              resolve(new Blob([resp.response], { type: ct || 'application/octet-stream' }));
+            }
+          } else {
+            reject(new Error(`GM_XHR HTTP ${resp.status || 'ERR'}`));
+          }
+        },
+        onerror: () => reject(new Error('GM_XHR network error')),
+        ontimeout: () => reject(new Error('GM_XHR timeout')),
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function isVinfastHost(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === 'vinfast.com' || h.endsWith('.vinfast.com');
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
- * Chuyển 1 URL ảnh hoặc PDF DMS (bao gồm blob: URL đã hydrate) sang base64 trong bộ nhớ trình duyệt (không tải xuống máy).
+ * Đọc dữ liệu Blob từ URL ảnh/PDF DMS hoặc kho lưu trữ S3/CDN (CHỈ ĐỌC GET).
+ * 1. blob: URL -> fetch nội bộ.
+ * 2. S3/CDN ngoài vinfast.com -> thử fetch(credentials: 'omit') trước (tránh lỗi CORS wildcard + credentials).
+ * 3. Nếu trình duyệt vẫn chặn CORS -> tự động dùng GM_xmlhttpRequest (hỗ trợ cả Stay iOS và Tampermonkey).
+ */
+export async function fetchMediaBlobSmart(url) {
+  const strUrl = String(url || '').trim();
+  if (!strUrl) throw new Error('URL rỗng');
+
+  if (strUrl.startsWith('blob:')) {
+    const res = await fetch(strUrl, { method: 'GET' });
+    if (!res.ok) throw new Error(`Blob HTTP ${res.status}`);
+    return res.blob();
+  }
+
+  const vinfast = isVinfastHost(strUrl);
+  const fetchModes = vinfast ? ['include', 'omit'] : ['omit'];
+  let lastErr = null;
+
+  for (const cred of fetchModes) {
+    try {
+      const res = await fetch(strUrl, { method: 'GET', credentials: cred });
+      if (res.ok) {
+        const blob = await res.blob();
+        if (blob && blob.size > 0) return blob;
+        lastErr = new Error('EMPTY_BLOB');
+      } else {
+        lastErr = new Error(`HTTP ${res.status}`);
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  // Fallback qua GM_xmlhttpRequest khi kho ảnh S3/CDN chặn CORS của Safari/Chrome
+  if (getGmXhrFn()) {
+    try {
+      const blob = await fetchBlobViaGmXhr(strUrl, vinfast);
+      if (blob && blob.size > 0) return blob;
+    } catch (gmErr) {
+      lastErr = gmErr;
+    }
+  }
+
+  throw lastErr || new Error('Không đọc được dữ liệu file');
+}
+
+/**
+ * Chuyển 1 URL ảnh hoặc PDF DMS (bao gồm blob: URL và S3 signed URL) sang base64 trong bộ nhớ trình duyệt (không tải xuống máy).
  */
 export async function fetchImageAsBase64InBrowser(url, maxDim = 1280) {
-  const isBlob = String(url || '').startsWith('blob:');
-  const res = await fetch(url, isBlob ? { method: 'GET' } : { method: 'GET', credentials: 'include' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const blob = await res.blob();
+  const blob = await fetchMediaBlobSmart(url);
   const isPdf = (blob.type || '').toLowerCase().includes('pdf') || /\.pdf(\?|$)/i.test(String(url || ''));
 
   if (!isPdf && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
@@ -631,7 +734,8 @@ export async function runGeminiImageInspection({
   }
 
   if (loadedItems.length === 0) {
-    throw new Error('Trình duyệt không đọc được dữ liệu ảnh từ DMS (có thể do chính sách CORS của kho ảnh). Hãy xem trực tiếp trên lưới ảnh.');
+    const detail = skipped[0]?.reason ? ` (${skipped[0].reason})` : '';
+    throw new Error(`Trình duyệt không đọc được dữ liệu ảnh từ DMS${detail}. Hãy cập nhật Userscript v1.3.6 (bật quyền GM_xmlhttpRequest trong Stay) hoặc xem trực tiếp trên lưới ảnh.`);
   }
 
   const promptText = buildGeminiInspectionPrompt(evalResult, loadedItems);

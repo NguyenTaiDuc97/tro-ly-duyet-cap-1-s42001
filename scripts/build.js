@@ -55,11 +55,13 @@ function buildMainUserscript() {
   return `// ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.3.5
-// @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
+// @version      1.3.6
+// @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), xem ảnh/video DTR inline, AI gợi ý soi ảnh & PDF, đồng bộ sang App Điện thoại & soạn sẵn tin nhắn Zalo theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      *
 // @run-at       document-idle
 // ==/UserScript==
 
