@@ -4,6 +4,7 @@
  */
 
 import { MISSING_DATA_LABEL, SEVERITY, VERDICT } from './config.js';
+import { extractTier2ReturnEvents } from './tier2-memory.js';
 
 function formatVndShort(n) {
   if (n === null || n === undefined || !Number.isFinite(Number(n))) return '';
@@ -234,101 +235,7 @@ export function buildOver5mTable(wcResults) {
  * gom comment theo từ khóa và đánh dấu "Lỗi mới – cần bổ sung rule" nếu chưa khớp nhóm nào.
  */
 export function analyzeTier2Lessons(normalizedRecords, config = {}) {
-  const keywordGroups = config?.tier2Lessons?.keywordGroups || [];
-  const bucketMap = new Map();
-  const unmatchedNewErrors = [];
-
-  const isTier2Reject = (h, recStatus) => {
-    const levelStr = String(h.level ?? '').toLowerCase();
-    const actorStr = String(h.actor ?? '').toLowerCase();
-    const actionStr = String(h.action ?? '').toLowerCase();
-    const commentStr = String(h.comment ?? '').toLowerCase();
-    const statusStr = String(recStatus ?? '').toLowerCase();
-
-    const isRejectAction = /(reject|return|declin|lock|trả về|từ chối|khóa)/i.test(`${actionStr} ${statusStr}`);
-    if (!isRejectAction) return false;
-
-    const isLevel2Actor =
-      /(2|l2|tier_?2|level_?2|vf|vinfast|bhtc|hậu kiểm|hau_?kiem|ho\b|cấp 2|cap_?2)/i.test(
-        `${levelStr} ${actorStr} ${commentStr}`
-      ) || /locked|khóa/i.test(statusStr);
-
-    return isLevel2Actor;
-  };
-
-  for (const rec of normalizedRecords || []) {
-    const history = rec.approvalHistory || [];
-    const matchedEvents = history.filter((h) => isTier2Reject(h, rec.status));
-    if (matchedEvents.length === 0 && /locked|khóa/i.test(String(rec.status || ''))) {
-      matchedEvents.push({ comment: 'Đề xuất bị khóa (chưa đọc được comment gốc)', action: 'LOCKED' });
-    }
-
-    for (const ev of matchedEvents) {
-      const comment = ev.comment || '(Không có comment)';
-      const lower = comment.toLowerCase();
-      let matchedGroup = null;
-      for (const grp of keywordGroups) {
-        if ((grp.keywords || []).some((kw) => lower.includes(String(kw).toLowerCase()))) {
-          matchedGroup = grp;
-          break;
-        }
-      }
-
-      if (!matchedGroup) {
-        const key = '⚠️ Lỗi mới – cần bổ sung rule';
-        unmatchedNewErrors.push({
-          code: rec.code,
-          type: rec.entityType,
-          cvdvFullName: rec.cvdvFullName,
-          comment,
-        });
-        if (!bucketMap.has(key)) {
-          bucketMap.set(key, {
-            group: key,
-            ruleId: 'CHƯA CÓ RULE – cần bổ sung vào rules.json',
-            count: 0,
-            examples: [],
-            cvdvs: new Set(),
-            rawComments: [],
-            isNewRuleNeeded: true,
-          });
-        }
-        const entry = bucketMap.get(key);
-        entry.count += 1;
-        if (entry.examples.length < 5 && !entry.examples.includes(rec.code)) entry.examples.push(rec.code);
-        if (rec.cvdvFullName) entry.cvdvs.add(rec.cvdvFullName);
-        if (entry.rawComments.length < 5) entry.rawComments.push(comment);
-      } else {
-        const key = matchedGroup.group;
-        if (!bucketMap.has(key)) {
-          bucketMap.set(key, {
-            group: key,
-            ruleId: matchedGroup.ruleId,
-            count: 0,
-            examples: [],
-            cvdvs: new Set(),
-            rawComments: [],
-            isNewRuleNeeded: false,
-          });
-        }
-        const entry = bucketMap.get(key);
-        entry.count += 1;
-        if (entry.examples.length < 5 && !entry.examples.includes(rec.code)) entry.examples.push(rec.code);
-        if (rec.cvdvFullName) entry.cvdvs.add(rec.cvdvFullName);
-        if (entry.rawComments.length < 5) entry.rawComments.push(comment);
-      }
-    }
-  }
-
-  const rows = Array.from(bucketMap.values())
-    .map((r) => ({ ...r, cvdvs: Array.from(r.cvdvs) }))
-    .sort((a, b) => Number(b.isNewRuleNeeded) - Number(a.isNewRuleNeeded) || b.count - a.count);
-
-  return {
-    rows,
-    unmatchedNewErrors,
-    totalRejectEvents: rows.reduce((s, r) => s + r.count, 0),
-  };
+  return extractTier2ReturnEvents(normalizedRecords, config);
 }
 
 /**

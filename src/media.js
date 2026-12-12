@@ -444,13 +444,20 @@ export function buildGeminiInspectionPrompt(evalResult, inspectedImages = []) {
   const odoExpected = rec.odoWo ?? rec.odoWc ?? rec.odoWt ?? 'Chưa rõ';
   const listDesc = inspectedImages.map((img, i) => `Ảnh ${i + 1}: [${img.source} / ${img.section}] ${img.name}`).join('\n');
 
+  const memoryHints = Array.isArray(evalResult.tier2Reminders) && evalResult.tier2Reminders.length > 0
+    ? `\nBÀI HỌC CẤP 2 S42001 ĐÃ GHI NHỚ (đặc biệt soi kỹ các lỗi này để không bị trả về cấp 2 lần nữa):\n${evalResult.tier2Reminders
+        .slice(0, 5)
+        .map((m, i) => `- (${i + 1}) ${m.title}: ${m.reminderText}`)
+        .join('\n')}`
+    : '';
+
   if (evalResult.entityType === 'WT') {
     return `Bạn là chuyên viên bảo hành VinFast hỗ trợ kiểm tra nhanh ảnh đính kèm Đề xuất cứu hộ (WT) cho XDV S42001.
 Thông tin đối chiếu:
 - Mã WT: ${evalResult.code} | Biển số: ${evalResult.licensePlate} | VIN: ${evalResult.vin}
 - ODO trên WO/WT: ${odoExpected} km | Km DMS khai: ${rec.kmDms ?? 'Chưa rõ'} km | Mã RSA: ${rec.rsaCode || 'Chưa rõ'}
 Danh sách ảnh gửi kèm:
-${listDesc}
+${listDesc}${memoryHints}
 
 Hãy kiểm tra kỹ các ảnh và CHỈ trả về JSON hợp lệ (không thêm văn bản ngoài JSON) theo đúng cấu trúc:
 {
@@ -460,7 +467,7 @@ Hãy kiểm tra kỹ các ảnh và CHỈ trả về JSON hợp lệ (không th�
   "signaturesCount": null,
   "warnings": [
     {
-      "ruleId": "WT-05|WT-10|WT-11|WT-09|WT-06",
+      "ruleId": "WT-05|WT-10|WT-11|WT-09|WT-06|MEM-C2",
       "issue": "Mô tả ngắn vấn đề nghi ngờ thấy trong ảnh",
       "suggestedFix": "Câu hướng dẫn sửa ngắn gọn để nhắc CVDV"
     }
@@ -469,29 +476,29 @@ Hãy kiểm tra kỹ các ảnh và CHỈ trả về JSON hợp lệ (không th�
 Ưu tiên soi: (1) Ảnh ODO có bị mờ hay chụp nhầm Trip A/B không, số ODO có khớp ${odoExpected} không; (2) Biên bản giao nhận có đủ 3 chữ ký (KH - XDV - ĐV cứu hộ) không; (3) Ảnh sự vụ RSA / ảnh Google Maps / ảnh xe nằm trên xe cứu hộ / ảnh nhận diện XDV có thiếu hay mờ không. Không tự kết luận ĐỦ.`;
   }
 
-  return `Bạn là chuyên viên bảo hành VinFast hỗ trợ kiểm tra nhanh ảnh đính kèm Đề xuất bảo hành (WC) & Báo cáo kỹ thuật (DTR) cho XDV S42001.
+  return `Bạn là chuyên viên bảo hành VinFast hỗ trợ kiểm tra nhanh ảnh/PDF đính kèm Đề xuất bảo hành (WC) & Báo cáo kỹ thuật (DTR) cho XDV S42001.
 Thông tin đối chiếu:
 - Mã WC: ${evalResult.code} | Biển số: ${evalResult.licensePlate} | VIN: ${evalResult.vin}
 - Loại hình: ${rec.claimType || 'Chưa rõ'} | ODO trên WO/WC: ${odoExpected} km
-Danh sách ảnh gửi kèm:
-${listDesc}
+Danh sách file gửi kèm:
+${listDesc}${memoryHints}
 
-Hãy kiểm tra kỹ các ảnh và CHỈ trả về JSON hợp lệ (không thêm văn bản ngoài JSON) theo đúng cấu trúc:
+Hãy kiểm tra kỹ các ảnh/PDF và CHỈ trả về JSON hợp lệ (không thêm văn bản ngoài JSON) theo đúng cấu trúc:
 {
-  "summary": "Tóm tắt ngắn gọn các ảnh nhìn thấy trong WC/DTR (1-2 câu tiếng Việt)",
+  "summary": "Tóm tắt ngắn gọn các ảnh/PDF nhìn thấy trong WC/DTR (1-2 câu tiếng Việt)",
   "odoReadFromPhoto": "Số ODO đọc được hoặc null nếu không thấy",
   "isTripInsteadOfOdo": false,
   "dtcPhotoHasVinAndDate": null,
   "signaturesCount": null,
   "warnings": [
     {
-      "ruleId": "WC-07|WC-08|WC-10",
+      "ruleId": "WC-07|WC-08|WC-10|MEM-C2",
       "issue": "Mô tả ngắn vấn đề nghi ngờ thấy trong ảnh/DTR",
       "suggestedFix": "Câu hướng dẫn sửa ngắn gọn để nhắc CVDV"
     }
   ]
 }
-Ưu tiên soi: (1) Ảnh báo cáo DTC có thấy rõ mã lỗi, VIN và ngày giờ không; (2) Ảnh ODO có mờ hay chụp Trip A/B không; (3) Quyết toán có đủ chữ ký khách hàng và đại lý không; (4) Ảnh hiện tượng có mờ hoặc thiếu thông tin xe không. Không tự kết luận ĐỦ.`;
+Ưu tiên soi: (1) File/ảnh báo cáo DTC có thấy rõ mã lỗi, VIN và ngày giờ không; (2) Ảnh ODO có mờ hay chụp Trip A/B không; (3) Quyết toán có đủ chữ ký khách hàng và đại lý không; (4) Ảnh hiện tượng có mờ hoặc thiếu thông tin xe không. Không tự kết luận ĐỦ.`;
 }
 
 /**
