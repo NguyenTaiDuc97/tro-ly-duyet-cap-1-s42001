@@ -16,6 +16,7 @@ import { evaluateWcClaim } from './rules_wc.js';
 import { evaluateWtClaim } from './rules_wt.js';
 import { analyzeTier2Lessons } from './report.js';
 import { applyManualMediaDefects, extractMediaItems } from './media.js';
+import { applyTier2MemoryReminders, extractTier2ReturnEvents } from './tier2-memory.js';
 
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
@@ -215,7 +216,10 @@ export async function scanLevel1Queue(options = {}) {
     onProgress(`WC (${idx + 1}/${targetWcs.length}): đã chấm ${normalized.code}`);
     const evaluated = evaluateWcClaim(normalized, { historicalWcs, now: options.now || new Date() }, config);
     const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
-    return manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
+    const withMedia = manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
+    return Array.isArray(userInputs.tier2Memories) && userInputs.tier2Memories.length > 0
+      ? applyTier2MemoryReminders(withMedia, userInputs.tier2Memories)
+      : withMedia;
   });
 
   // 5. Tải chi tiết & chấm điểm WT
@@ -266,7 +270,10 @@ export async function scanLevel1Queue(options = {}) {
       config
     );
     const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
-    return manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
+    const withMedia = manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
+    return Array.isArray(userInputs.tier2Memories) && userInputs.tier2Memories.length > 0
+      ? applyTier2MemoryReminders(withMedia, userInputs.tier2Memories)
+      : withMedia;
   });
 
   onProgress(`Hoàn tất! Tìm thấy ${wcResults.length} WC và ${wtResults.length} WT.`);
@@ -283,7 +290,8 @@ export async function scanLevel1Queue(options = {}) {
 }
 
 /**
- * Mục 3: Quét lịch sử 6 tháng gần nhất để tổng hợp Tab "Bài học cấp 2".
+ * Mục 3: Quét lịch sử trả về / từ chối / hậu kiểm / khóa ở Cấp 2 (mặc định 6 tháng)
+ * để tổng hợp Tab "🧠 Cấp 2 trả về" & tự rút kinh nghiệm vào Sổ tay ghi nhớ.
  */
 export async function scanTier2History(options = {}) {
   const config = options.config || {};
@@ -299,29 +307,54 @@ export async function scanTier2History(options = {}) {
   const cutoff = new Date();
   cutoff.setMonth(cutoff.getMonth() - months);
 
-  onProgress(`Đang quét lịch sử WC & WT trong ${months} tháng gần nhất...`);
+  onProgress(`Đang quét danh sách WC & WT trong ${months} tháng gần nhất...`);
   const [wcPages, wtPages] = await Promise.all([
     client.getAllWarrantyClaims({}, { maxPages: 30 }),
     client.getAllTowings({}, { maxPages: 30 }),
   ]);
 
-  const filterCandidate = (raw) => {
-    const dtStr = pickFirst(raw, ['updatedAt', 'submittedAt', 'createdAt', 'claimDate']);
-    if (dtStr) {
-      const dt = new Date(dtStr);
-      if (!Number.isNaN(dt.getTime()) && dt < cutoff) return false;
-    }
-    const status = String(pickFirst(raw, ['status', 'claimStatus', 'towingStatus', 'approvalStatus']) || '');
-    return /(reject|return|declin|lock|trả về|từ chối|khóa)/i.test(status);
+  const inDateRange = (raw) => {
+    const dtStr = pickFirst(raw, ['updatedAt', 'submittedAt', 'submitAt', 'createdAt', 'claimDate']);
+    if (!dtStr) return true;
+    const dt = new Date(dtStr);
+    return Number.isNaN(dt.getTime()) || dt >= cutoff;
   };
 
-  const wcCandidates = (wcPages.items || []).filter(filterCandidate);
-  const wtCandidates = (wtPages.items || []).filter(filterCandidate);
+  // Bắt chính xác tất cả dấu hiệu trả về / hậu kiểm / khóa ở cấp 2 trên dữ liệu thật của VinFast DMS S42001
+  const isWcTier2Candidate = (raw) => {
+    if (!inDateRange(raw)) return false;
+    const status = String(pickFirst(raw, ['status', 'claimStatus', 'approvalStatus']) || '').toUpperCase();
+    if (/(LEVEL_?2_RETURN|LEVEL_?2_REJECT|REJECT|RETURN|DECLIN|LOCK|CANCEL|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) {
+      return true;
+    }
+    if (Number(raw.isResubmissionLocked || 0) > 0 || raw.isResubmissionLocked === true) return true;
+    if (Number(raw.isAudit || 0) > 0 || raw.isAudit === true) return true;
+    if (raw.reason && String(raw.reason).trim()) return true;
+    // Các WC có approvalSequence >= 2 (từng đi qua vòng duyệt cấp 2 hoặc vòng nộp lại)
+    if (Number(raw.approvalSequence || 0) >= 2 && status !== 'APPROVED') return true;
+    return false;
+  };
 
-  onProgress(`Tìm thấy ${wcCandidates.length} WC & ${wtCandidates.length} WT bị trả về/khóa. Đang tải approvalHistory...`);
+  const isWtTier2Candidate = (raw) => {
+    if (!inDateRange(raw)) return false;
+    const status = String(pickFirst(raw, ['status', 'towingStatus', 'approvalStatus']) || '').toUpperCase();
+    if (status === 'LEVEL_2_RETURNED') return true;
+    if (Number(raw.level2ReturnCount || 0) > 0) return true;
+    if (Boolean(raw.isSubmissionLocked)) return true;
+    if (/(LEVEL_?2|REJECT|LOCK|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) return true;
+    return false;
+  };
 
-  const wcDetails = await client.mapWithConcurrency(wcCandidates, async (item) => {
+  const wcCandidates = (wcPages.items || []).filter(isWcTier2Candidate);
+  const wtCandidates = (wtPages.items || []).filter(isWtTier2Candidate);
+
+  onProgress(`Tìm thấy ${wcCandidates.length} WC & ${wtCandidates.length} WT có dấu hiệu cấp 2 trả về/khóa. Đang đọc chi tiết lịch sử duyệt...`);
+
+  const wcDetails = await client.mapWithConcurrency(wcCandidates, async (item, idx) => {
     const id = getRecordId(item);
+    if ((idx + 1) % 5 === 0 || idx === wcCandidates.length - 1) {
+      onProgress(`Đang đọc lịch sử WC cấp 2 (${idx + 1}/${wcCandidates.length})...`);
+    }
     try {
       const raw = id ? unwrapDetail(await client.getWarrantyClaimDetail(id)).record || item : item;
       return normalizeWcRecord(raw);
@@ -330,15 +363,24 @@ export async function scanTier2History(options = {}) {
     }
   });
 
-  const wtDetails = await client.mapWithConcurrency(wtCandidates, async (item) => {
+  const wtDetails = await client.mapWithConcurrency(wtCandidates, async (item, idx) => {
     const id = getRecordId(item);
+    if ((idx + 1) % 5 === 0 || idx === wtCandidates.length - 1) {
+      onProgress(`Đang đọc lịch sử WT cấp 2 (${idx + 1}/${wtCandidates.length})...`);
+    }
     try {
       const raw = id ? unwrapDetail(await client.getTowingDetail(id)).record || item : item;
-      return normalizeWtRecord(raw);
+      return normalizeWtRecord(raw, { listItem: item });
     } catch (_) {
-      return normalizeWtRecord(item);
+      return normalizeWtRecord(item, { listItem: item });
     }
   });
 
-  return analyzeTier2Lessons([...wcDetails, ...wtDetails], config);
+  const result = extractTier2ReturnEvents([...wcDetails, ...wtDetails], config);
+  return {
+    ...result,
+    months,
+    scannedWcCandidates: wcCandidates.length,
+    scannedWtCandidates: wtCandidates.length,
+  };
 }

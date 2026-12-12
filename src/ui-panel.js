@@ -30,6 +30,12 @@ import {
   fetchMediaBlobSmart,
   runGeminiImageInspection,
 } from './media.js';
+import {
+  applyTier2MemoryReminders,
+  createDefaultSeededMemories,
+  createMemoryFromEvent,
+  learnMemoriesFromTier2Events,
+} from './tier2-memory.js';
 import { buildMobileSyncPayload, pushSnapshotToGist } from './sync.js';
 
 const STORAGE_STATE_KEY = 's42001_l1_assistant_state_v1';
@@ -128,9 +134,16 @@ export function mountLevel1Assistant(CONFIG) {
     githubGistToken: String(saved.githubGistToken || ''),
     githubGistId: String(saved.githubGistId || ''),
     lastSyncedAt: saved.lastSyncedAt || null,
+    tier2Memories:
+      Array.isArray(saved.tier2Memories) && saved.tier2Memories.length > 0
+        ? saved.tier2Memories
+        : createDefaultSeededMemories(),
+    tier2Live: saved.tier2Live || null,
+    tier2ScanMonths: Number(saved.tier2ScanMonths || 6),
+    tier2FilterType: 'ALL',
+    showAddMemoryForm: false,
     aiReportsByCode: {},
     lastScan: null,
-    tier2Live: null,
     lastDumpJson: '',
     pollTimerId: null,
     activeMediaCode: null,
@@ -149,6 +162,14 @@ export function mountLevel1Assistant(CONFIG) {
   }
 
   function persistState() {
+    // Lưu tối đa 150 sự kiện cấp 2 gần nhất để tránh tràn dung lượng localStorage trên Safari iOS
+    const compactTier2Live = state.tier2Live
+      ? {
+          ...state.tier2Live,
+          events: Array.isArray(state.tier2Live.events) ? state.tier2Live.events.slice(0, 150) : [],
+        }
+      : null;
+
     safeSaveState({
       includeNeedPhotoInZalo: state.includeNeedPhotoInZalo,
       autoPollEnabled: state.autoPollEnabled,
@@ -164,6 +185,9 @@ export function mountLevel1Assistant(CONFIG) {
       githubGistToken: state.githubGistToken,
       githubGistId: state.githubGistId,
       lastSyncedAt: state.lastSyncedAt,
+      tier2Memories: state.tier2Memories,
+      tier2Live: compactTier2Live,
+      tier2ScanMonths: state.tier2ScanMonths,
     });
   }
 
@@ -190,10 +214,18 @@ export function mountLevel1Assistant(CONFIG) {
   function reapplyManualMedia(entityType, code) {
     const current = findEvalResult(entityType, code);
     if (!current) return null;
-    const updated = applyManualMediaDefects(current, getManualMediaState(code));
+    const withMedia = applyManualMediaDefects(current, getManualMediaState(code));
+    const updated = applyTier2MemoryReminders(withMedia, state.tier2Memories);
     replaceEvalResult(entityType, code, updated);
     updateFabBadge();
     return updated;
+  }
+
+  function reapplyAllTier2Memories() {
+    if (!state.lastScan) return;
+    state.lastScan.wcResults = state.lastScan.wcResults.map((r) => applyTier2MemoryReminders(r, state.tier2Memories));
+    state.lastScan.wtResults = state.lastScan.wtResults.map((r) => applyTier2MemoryReminders(r, state.tier2Memories));
+    updateFabBadge();
   }
 
   // Inject scoped CSS
@@ -269,6 +301,7 @@ export function mountLevel1Assistant(CONFIG) {
     .s42-pill.yellow { background: #fef5e7; color: #b46908; }
     .s42-pill.green { background: #e7f7ef; color: #0d8a55; }
     .s42-pill.blue { background: #eaf2ff; color: #1464f4; }
+    .s42-pill.purple { background: #f3e8ff; color: #6b21a8; }
     .s42-zalo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 12px; }
     .s42-zalo-box {
       width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, monospace;
@@ -402,8 +435,8 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.3.7</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo theo CVDV</div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.4.0</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • 🧠 Ghi nhớ Cấp 2 trả về • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
@@ -417,7 +450,8 @@ export function mountLevel1Assistant(CONFIG) {
           <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn CVDV (Zalo)</button>
           <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
           <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
-          <button class="s42-tab" data-tab="overview" type="button">📊 Tổng quan &amp; Bài học cấp 2</button>
+          <button class="s42-tab" data-tab="tier2" type="button">🧠 Cấp 2 trả về (<span id="s42-cnt-tier2">0</span>)</button>
+          <button class="s42-tab" data-tab="overview" type="button">📊 Tổng quan</button>
           <button class="s42-tab" data-tab="config" type="button">⚙️ Cấu hình &amp; Bước 0</button>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -486,7 +520,8 @@ export function mountLevel1Assistant(CONFIG) {
       getEffectiveConfig()
     );
     const manualMedia = state.mediaDefectsByCode[code];
-    state.lastScan.wtResults[idx] = manualMedia ? applyManualMediaDefects(baseEval, manualMedia) : baseEval;
+    const withMedia = manualMedia ? applyManualMediaDefects(baseEval, manualMedia) : baseEval;
+    state.lastScan.wtResults[idx] = applyTier2MemoryReminders(withMedia, state.tier2Memories);
     updateFabBadge();
   }
 
@@ -823,6 +858,25 @@ export function mountLevel1Assistant(CONFIG) {
         </div>
 
         <div class="s42-media-col">
+          ${
+            Array.isArray(evalRes.tier2Reminders) && evalRes.tier2Reminders.length > 0
+              ? `<div class="s42-card" style="background:#faf5ff;border-color:#d8b4fe;">
+                   <strong style="font-size:13px;color:#6b21a8;">🧠 Nhắc kinh nghiệm Cấp 2 cho hồ sơ này (${evalRes.tier2Reminders.length})</strong>
+                   <div style="font-size:11.5px;color:#4c1d95;margin-top:6px;">
+                     ${evalRes.tier2Reminders
+                       .map(
+                         (rem) =>
+                           `<div style="margin-bottom:5px;padding-bottom:5px;border-bottom:1px dashed #e9d5ff;">
+                              <span class="s42-pill ${rem.severity === SEVERITY.RED ? 'red' : 'purple'}">${esc(rem.ruleId || 'MEM-C2')}</span>
+                              <strong>${esc(rem.title)}</strong> <span style="font-size:10.5px;color:#6b21a8;">(${esc(rem.matchReason)})</span>
+                              <div style="margin-top:2px;color:#3b0764;">→ ${esc(rem.reminderText)}</div>
+                            </div>`
+                       )
+                       .join('')}
+                   </div>
+                 </div>`
+              : ''
+          }
           <div class="s42-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
@@ -1271,8 +1325,10 @@ export function mountLevel1Assistant(CONFIG) {
         const issueHtml = (r.findings || [])
           .filter((f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW)
           .map(
-            (f) =>
-              `<div style="margin-bottom:4px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`
+            (f) => {
+              const pillCls = f.isTier2Memory ? (f.severity === SEVERITY.RED ? 'red' : 'purple') : f.severity === SEVERITY.RED ? 'red' : 'yellow';
+              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
+            }
           )
           .join('');
 
@@ -1346,8 +1402,10 @@ export function mountLevel1Assistant(CONFIG) {
         const issueHtml = (r.findings || [])
           .filter((f) => f.severity === SEVERITY.RED || f.severity === SEVERITY.YELLOW)
           .map(
-            (f) =>
-              `<div style="margin-bottom:4px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`
+            (f) => {
+              const pillCls = f.isTier2Memory ? (f.severity === SEVERITY.RED ? 'red' : 'purple') : f.severity === SEVERITY.RED ? 'red' : 'yellow';
+              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
+            }
           )
           .join('');
 
@@ -1427,57 +1485,258 @@ export function mountLevel1Assistant(CONFIG) {
     `;
   }
 
+  function renderTier2Tab() {
+    const live = state.tier2Live;
+    const memories = state.tier2Memories || [];
+    const enabledCount = memories.filter((m) => m.enabled !== false).length;
+    const events = Array.isArray(live?.events) ? live.events : [];
+    const filteredEvents =
+      state.tier2FilterType === 'ALL'
+        ? events
+        : events.filter((e) => e.entityType === state.tier2FilterType);
+
+    const addFormHtml = state.showAddMemoryForm
+      ? `
+      <div class="s42-card" style="background:#faf5ff;border-color:#d8b4fe;">
+        <strong style="font-size:13px;color:#6b21a8;">➕ Thêm bài học ghi nhớ mới (tự động nhắc lần sau trước khi duyệt cấp 1)</strong>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px;">
+          <div>
+            <label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:3px;">Áp dụng cho</label>
+            <select id="s42-mem-type" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
+              <option value="WC">WC – Đề xuất bảo hành</option>
+              <option value="WT">WT – Đề xuất cứu hộ</option>
+              <option value="BOTH">Cả WC &amp; WT</option>
+            </select>
+          </div>
+          <div>
+            <label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:3px;">Mức độ nhắc</label>
+            <select id="s42-mem-severity" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
+              <option value="yellow">🟡 Nhắc kiểm tra tay (không chặn Zalo)</option>
+              <option value="red">🔴 Chặn bắt sửa (tự cộng vào Comment DMS &amp; Zalo)</option>
+            </select>
+          </div>
+          <div style="grid-column:1 / -1;">
+            <label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:3px;">Tên lỗi / Kinh nghiệm cần nhớ *</label>
+            <input id="s42-mem-title" type="text" placeholder="VD: Thay càng chữ I phải chọn loại hình Chiến dịch" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div style="grid-column:1 / -1;">
+            <label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:3px;">Từ khóa tự động kích hoạt (cách nhau dấu phẩy – để trống nếu muốn luôn nhắc)</label>
+            <input id="s42-mem-keywords" type="text" placeholder="VD: càng chữ i, pin, dtc, con lăn, câu bình, odo" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;margin-top:5px;cursor:pointer;">
+              <input id="s42-mem-always" type="checkbox" />
+              <span>Luôn nhắc trên mọi hồ sơ thuộc loại này (không cần khớp từ khóa)</span>
+            </label>
+          </div>
+          <div style="grid-column:1 / -1;">
+            <label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:3px;">Lời nhắc nhở cụ thể cho lần duyệt sau *</label>
+            <textarea id="s42-mem-reminder" rows="2" placeholder="VD: Kiểm tra kỹ mục ảnh QR phụ tùng mới và báo cáo DTC trước khi bấm duyệt cấp 1..." style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;font-family:inherit;font-size:12.5px;"></textarea>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+          <button class="s42-btn primary" id="s42-mem-save-new" type="button">💾 Lưu vào Sổ tay ghi nhớ</button>
+          <button class="s42-btn" id="s42-mem-cancel-new" type="button">Hủy</button>
+        </div>
+      </div>`
+      : '';
+
+    const memoriesHtml =
+      memories.length === 0
+        ? `<div style="color:#64748b;font-size:12.5px;">Chưa có bài học ghi nhớ nào. Bấm "🔍 Quét cấp 2 trả về" hoặc "➕ Thêm ghi nhớ mới".</div>`
+        : memories
+            .map(
+              (m) => `
+              <div style="border:1px solid ${m.enabled === false ? '#e2e8f0' : m.severity === 'red' ? '#f5bcbc' : '#d8b4fe'};background:${m.enabled === false ? '#f8fafc' : '#fff'};border-radius:8px;padding:10px 12px;margin-bottom:8px;opacity:${m.enabled === false ? '0.65' : '1'};">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+                  <div style="flex:1;min-width:220px;">
+                    <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-bottom:4px;">
+                      <span class="s42-pill blue">${esc(m.entityType || 'BOTH')}</span>
+                      <span class="s42-pill ${m.severity === 'red' ? 'red' : 'purple'}">${m.severity === 'red' ? '🔴 Chặn & nhắc Zalo' : '🟡 Nhắc trước duyệt'}</span>
+                      ${m.alwaysRemind ? '<span class="s42-pill yellow">📌 Luôn nhắc</span>' : ''}
+                      <span style="font-size:11px;color:#64748b;">Đã rớt Cấp 2: <strong>${Number(m.hitCount || 1)}</strong> lần • ${m.source === 'manual' ? 'Tự ghi' : m.source === 'auto' ? 'Tự học từ DMS' : 'Seed S42001'}</span>
+                    </div>
+                    <div style="font-weight:700;font-size:13px;color:#0f172a;">${esc(m.title)}</div>
+                    <div style="font-size:12px;color:#334155;margin-top:3px;">→ ${esc(m.reminderText)}</div>
+                    ${
+                      (m.keywords || []).length > 0
+                        ? `<div style="font-size:11px;color:#64748b;margin-top:4px;">Từ khóa khớp: <code>${esc(m.keywords.join(', '))}</code></div>`
+                        : ''
+                    }
+                    ${
+                      (m.examples || []).length > 0
+                        ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">Ví dụ từng rớt: <code>${esc(m.examples.slice(0, 4).join(', '))}</code></div>`
+                        : ''
+                    }
+                    ${
+                      (m.cvdvs || []).length > 0
+                        ? `<div style="font-size:11px;color:#6b21a8;margin-top:2px;">CVDV từng gặp: ${esc(m.cvdvs.join(', '))}</div>`
+                        : ''
+                    }
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                    <button class="s42-btn s42-mem-toggle" data-id="${esc(m.id)}" type="button" style="padding:4px 8px;font-size:11.5px;">${m.enabled === false ? '▶️ Bật lại' : '⏸️ Tạm tắt'}</button>
+                    <button class="s42-btn s42-mem-severity-toggle" data-id="${esc(m.id)}" type="button" style="padding:4px 8px;font-size:11.5px;" title="Chuyển giữa Nhắc vàng và Chặn đỏ">${m.severity === 'red' ? 'Đổi → 🟡' : 'Đổi → 🔴'}</button>
+                    <button class="s42-btn s42-mem-delete" data-id="${esc(m.id)}" type="button" style="padding:4px 8px;font-size:11.5px;color:#c62828;">🗑️</button>
+                  </div>
+                </div>
+              </div>`
+            )
+            .join('');
+
+    return `
+      <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+          <div>
+            <strong style="font-size:14px;">🧠 Học từ Cấp 2 trả về &amp; Tự động nhắc lần sau (để không rớt Cấp 2)</strong>
+            <div style="font-size:12px;color:#475569;margin-top:2px;">
+              Quét toàn bộ WC &amp; WT bị <strong>Cấp 2 / VF / BHTC / Hậu kiểm trả về hoặc khóa</strong> → tự rút bài học lưu bền vào Sổ tay → tự động hiện thẻ <span class="s42-pill purple">MEM-C2</span> nhắc ngay khi anh duyệt cấp 1 &amp; đưa vào prompt cho 🤖 AI soi ảnh!
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <select id="s42-tier2-months" style="padding:6px 8px;border:1px solid #cbd5e1;border-radius:7px;font-size:12.5px;background:#fff;">
+              <option value="3" ${state.tier2ScanMonths === 3 ? 'selected' : ''}>3 tháng gần nhất</option>
+              <option value="6" ${state.tier2ScanMonths === 6 ? 'selected' : ''}>6 tháng gần nhất</option>
+              <option value="12" ${state.tier2ScanMonths === 12 ? 'selected' : ''}>12 tháng gần nhất</option>
+            </select>
+            <button class="s42-btn primary" id="s42-btn-scan-tier2" type="button">🔍 Quét cấp 2 trả về từ DMS</button>
+            ${
+              events.length > 0
+                ? `<button class="s42-btn ok" id="s42-btn-autolearn-tier2" type="button">✨ Tự rút kinh nghiệm vào Sổ tay</button>`
+                : ''
+            }
+          </div>
+        </div>
+        ${
+          live
+            ? `<div style="font-size:11.5px;color:#475569;margin-top:8px;">
+                 Lần quét gần nhất: <strong>${esc(formatDateTimeVi(live.scannedAt) || '--')}</strong> (${live.months || state.tier2ScanMonths} tháng) • Tìm thấy <strong>${live.totalRejectEvents || 0}</strong> lượt Cấp 2 trả về / hậu kiểm / khóa • <strong>${(live.unmatchedNewErrors || []).length}</strong> lỗi mới chưa có rule.
+               </div>`
+            : `<div style="font-size:11.5px;color:#b46908;margin-top:8px;">
+                 💡 Bấm <strong>🔍 Quét cấp 2 trả về từ DMS</strong> để đọc toàn bộ comment VinFast cấp 2 đã trả về cho S42001 và tự rút kinh nghiệm!
+               </div>`
+        }
+      </div>
+
+      ${addFormHtml}
+
+      <div class="s42-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <div>
+            <strong style="font-size:13.5px;">📒 Sổ tay ghi nhớ nhắc lần sau (${enabledCount}/${memories.length} bài học đang bật)</strong>
+            <div style="font-size:11.5px;color:#64748b;">Tự động lưu trên máy anh và tự đối chiếu vào mọi lệnh WC/WT khi quét cấp 1.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="s42-btn primary" id="s42-btn-open-add-mem" type="button">➕ Thêm ghi nhớ mới</button>
+            <button class="s42-btn" id="s42-btn-export-mem" type="button">📋 Sao lưu JSON</button>
+            <button class="s42-btn" id="s42-btn-import-mem" type="button">📥 Nhập JSON</button>
+          </div>
+        </div>
+        ${memoriesHtml}
+      </div>
+
+      ${
+        live
+          ? `
+          <div class="s42-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+              <strong style="font-size:13.5px;">📋 Danh sách chi tiết hồ sơ bị Cấp 2 trả về (${filteredEvents.length} lượt)</strong>
+              <div style="display:flex;gap:6px;">
+                <button class="s42-btn ${state.tier2FilterType === 'ALL' ? 'primary' : ''} s42-t2-filter" data-ft="ALL" type="button" style="padding:3px 9px;font-size:11.5px;">Tất cả (${events.length})</button>
+                <button class="s42-btn ${state.tier2FilterType === 'WC' ? 'primary' : ''} s42-t2-filter" data-ft="WC" type="button" style="padding:3px 9px;font-size:11.5px;">WC (${events.filter((e) => e.entityType === 'WC').length})</button>
+                <button class="s42-btn ${state.tier2FilterType === 'WT' ? 'primary' : ''} s42-t2-filter" data-ft="WT" type="button" style="padding:3px 9px;font-size:11.5px;">WT (${events.filter((e) => e.entityType === 'WT').length})</button>
+              </div>
+            </div>
+            <div class="s42-table-wrap" style="max-height:360px;">
+              <table class="s42-table">
+                <thead>
+                  <tr><th>Loại</th><th>Mã đề xuất / Biển số</th><th>CVDV (họ tên đầy đủ)</th><th>Thời gian / Người trả</th><th>Comment gốc Cấp 2</th><th>Nhóm lỗi</th><th>Hành động</th></tr>
+                </thead>
+                <tbody>
+                  ${
+                    filteredEvents.length === 0
+                      ? '<tr><td colspan="7">Không có hồ sơ bị cấp 2 trả về nào trong mục lọc này.</td></tr>'
+                      : filteredEvents
+                          .slice(0, 80)
+                          .map(
+                            (ev, idx) => `
+                            <tr>
+                              <td><span class="s42-pill blue">${esc(ev.entityType)}</span></td>
+                              <td><code>${esc(ev.code)}</code><div style="font-size:11px;color:#64748b;">${esc(ev.licensePlate || '--')}</div></td>
+                              <td><strong>${esc(ev.cvdvFullName || '--')}</strong></td>
+                              <td style="font-size:11px;">${esc(formatDateTimeVi(ev.timestamp) || '--')}<div style="color:#64748b;">${esc(ev.actor || '')}</div></td>
+                              <td style="font-size:12px;min-width:200px;">${esc(ev.comment)}</td>
+                              <td>${ev.isNewRuleNeeded ? `<span class="s42-pill red">⚠️ Lỗi mới</span>` : `<span class="s42-pill yellow">${esc(ev.group)}</span>`}</td>
+                              <td>
+                                <button class="s42-btn s42-pin-event-mem" data-eidx="${idx}" type="button" style="padding:4px 8px;font-size:11.5px;">📌 Ghi nhớ lỗi này</button>
+                              </td>
+                            </tr>`
+                          )
+                          .join('')
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="s42-card">
+            <strong style="font-size:13.5px;display:block;margin-bottom:8px;">📊 Bảng gom nhóm lỗi Cấp 2 trả về (${(live.rows || []).length} nhóm)</strong>
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead><tr><th>Nhóm lỗi</th><th>Số lần</th><th>Ví dụ mã WC/WT</th><th>CVDV</th><th>Comment gốc</th><th>Rule tương ứng</th></tr></thead>
+                <tbody>
+                  ${(live.rows || [])
+                    .map(
+                      (r) =>
+                        `<tr>
+                          <td>${r.isNewRuleNeeded ? `<span class="s42-pill red">${esc(r.group)}</span>` : `<strong>${esc(r.group)}</strong>`}</td>
+                          <td><strong>${r.count}</strong></td>
+                          <td><code>${esc((r.examples || []).join(', '))}</code></td>
+                          <td>${esc((r.cvdvs || []).join(', '))}</td>
+                          <td style="font-size:11.5px;">${esc((r.rawComments || []).join(' | '))}</td>
+                          <td><code>${esc(r.ruleId)}</code></td>
+                        </tr>`
+                    )
+                    .join('') || '<tr><td colspan="6">Không tìm thấy lượt trả về cấp 2 nào.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>`
+          : ''
+      }
+    `;
+  }
+
   function renderOverviewTab() {
     const stats = state.lastScan
       ? buildOverviewStats(state.lastScan.wcResults, state.lastScan.wtResults)
       : buildOverviewStats([], []);
 
+    const enabledMemories = (state.tier2Memories || []).filter((m) => m.enabled !== false).length;
     const seeded = CONFIG?.tier2Lessons?.seededCases || [];
-    const liveLessons = state.tier2Live;
 
     return `
       <div class="s42-kpi-grid">
         <div class="s42-kpi"><div class="s42-kpi-label">WC chờ cấp 1</div><div class="s42-kpi-val">${stats.wc.total}</div><div style="font-size:11.5px;">🔴 ${stats.wc.notOk} • 🟡 ${stats.wc.needPhoto} • 🟢 ${stats.wc.ok}</div></div>
         <div class="s42-kpi"><div class="s42-kpi-label">WT chờ cấp 1</div><div class="s42-kpi-val">${stats.wt.total}</div><div style="font-size:11.5px;">🔴 ${stats.wt.notOk} • 🟡 ${stats.wt.needPhoto} • 🟢 ${stats.wt.ok}</div></div>
         <div class="s42-kpi"><div class="s42-kpi-label">Sắp quá hạn (≤ 1 ngày)</div><div class="s42-kpi-val" style="color:#c62828;">${stats.urgentCount}</div></div>
-        <div class="s42-kpi"><div class="s42-kpi-label">Top lỗi phổ biến</div><div style="font-size:12px;margin-top:4px;">${stats.topRules.slice(0, 3).map((x) => `${esc(x.ruleId)} (${x.count})`).join(', ') || '--'}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">🧠 Sổ tay Cấp 2 đang bật</div><div class="s42-kpi-val" style="color:#6b21a8;">${enabledMemories}</div><div style="font-size:11.5px;">${state.tier2Live ? `${state.tier2Live.totalRejectEvents} ca cấp 2 đã quét` : 'Chưa quét lịch sử DMS'}</div></div>
       </div>
 
       <div class="s42-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-          <div>
-            <strong>📚 Bài học cấp 2 – Quét lịch sử trả về / khóa (6 tháng)</strong>
-            <div style="font-size:12px;color:#64748b;">Tự lọc comment cấp 2 / VF / BHTC / hậu kiểm và cảnh báo "Lỗi mới – cần bổ sung rule".</div>
-          </div>
-          <button class="s42-btn primary" id="s42-btn-scan-tier2" type="button">🔍 Quét 6 tháng lịch sử cấp 2</button>
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <strong>👥 Top CVDV có đề xuất lỗi trong đợt quét hiện tại</strong>
+          <button class="s42-btn primary" id="s42-goto-tier2-tab" type="button">🧠 Mở Sổ tay Cấp 2 trả về</button>
         </div>
+        <div style="font-size:12.5px;color:#334155;">
+          ${
+            stats.topCvdv.length > 0
+              ? stats.topCvdv.map((c) => `<span class="s42-pill red" style="margin:2px 4px 2px 0;">${esc(c.cvdvFullName)}: ${c.count} lỗi</span>`).join('')
+              : '<span style="color:#0d8a55;">Chưa có CVDV nào có lỗi đỏ trong đợt quét hiện tại.</span>'
+          }
+        </div>
+      </div>
 
-        ${
-          liveLessons
-            ? `<div class="s42-table-wrap" style="margin-bottom:12px;">
-                <table class="s42-table">
-                  <thead><tr><th>Nhóm lỗi</th><th>Số lần</th><th>Ví dụ mã WC/WT</th><th>CVDV</th><th>Comment gốc</th><th>Rule tương ứng</th></tr></thead>
-                  <tbody>
-                    ${liveLessons.rows
-                      .map(
-                        (r) =>
-                          `<tr>
-                            <td>${r.isNewRuleNeeded ? `<span class="s42-pill red">${esc(r.group)}</span>` : `<strong>${esc(r.group)}</strong>`}</td>
-                            <td><strong>${r.count}</strong></td>
-                            <td><code>${esc(r.examples.join(', '))}</code></td>
-                            <td>${esc(r.cvdvs.join(', '))}</td>
-                            <td style="font-size:11.5px;">${esc(r.rawComments.join(' | '))}</td>
-                            <td><code>${esc(r.ruleId)}</code></td>
-                          </tr>`
-                      )
-                      .join('') || '<tr><td colspan="6">Không tìm thấy lượt trả về cấp 2 nào trong 6 tháng gần nhất.</td></tr>'}
-                  </tbody>
-                </table>
-              </div>`
-            : ''
-        }
-
-        <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">Bài học thực tế S42001 đã seed sẵn vào bộ rule:</div>
+      <div class="s42-card">
+        <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">📚 Bài học thực tế S42001 đã tích hợp sẵn vào bộ rule:</div>
         <div class="s42-table-wrap">
           <table class="s42-table">
             <thead><tr><th>Loại</th><th>Rule</th><th>Lỗi cấp 2 ghi nhận</th><th>Ví dụ mã</th></tr></thead>
@@ -1574,8 +1833,11 @@ export function mountLevel1Assistant(CONFIG) {
   function renderActiveTab() {
     const wcCnt = state.lastScan ? state.lastScan.wcResults.length : 0;
     const wtCnt = state.lastScan ? state.lastScan.wtResults.length : 0;
+    const memEnabledCnt = (state.tier2Memories || []).filter((m) => m.enabled !== false).length;
     overlay.querySelector('#s42-cnt-wc').textContent = String(wcCnt);
     overlay.querySelector('#s42-cnt-wt').textContent = String(wtCnt);
+    const t2CntEl = overlay.querySelector('#s42-cnt-tier2');
+    if (t2CntEl) t2CntEl.textContent = String(memEnabledCnt);
 
     overlay.querySelectorAll('.s42-tab').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
@@ -1584,6 +1846,7 @@ export function mountLevel1Assistant(CONFIG) {
     if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
     else if (state.activeTab === 'wc') bodyEl.innerHTML = renderWcTab();
     else if (state.activeTab === 'wt') bodyEl.innerHTML = renderWtTab();
+    else if (state.activeTab === 'tier2') bodyEl.innerHTML = renderTier2Tab();
     else if (state.activeTab === 'overview') bodyEl.innerHTML = renderOverviewTab();
     else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
 
@@ -1690,25 +1953,214 @@ export function mountLevel1Assistant(CONFIG) {
       });
     });
 
-    // Tier-2 6-month history scan
+    // Tier-2 history scan & self-learning memory controls
+    const gotoT2Btn = bodyEl.querySelector('#s42-goto-tier2-tab');
+    if (gotoT2Btn) {
+      gotoT2Btn.addEventListener('click', () => {
+        state.activeTab = 'tier2';
+        renderActiveTab();
+      });
+    }
+
+    const t2MonthsSel = bodyEl.querySelector('#s42-tier2-months');
+    if (t2MonthsSel) {
+      t2MonthsSel.addEventListener('change', () => {
+        state.tier2ScanMonths = Number(t2MonthsSel.value) || 6;
+        persistState();
+      });
+    }
+
     const scanT2Btn = bodyEl.querySelector('#s42-btn-scan-tier2');
     if (scanT2Btn) {
       scanT2Btn.addEventListener('click', async () => {
+        const months = Number(bodyEl.querySelector('#s42-tier2-months')?.value || state.tier2ScanMonths || 6);
+        state.tier2ScanMonths = months;
         scanT2Btn.disabled = true;
-        statusEl.textContent = 'Đang quét 6 tháng lịch sử trả về cấp 2...';
+        statusEl.textContent = `Đang quét ${months} tháng lịch sử Cấp 2 trả về trên DMS...`;
         try {
-          state.tier2Live = await scanTier2History({
+          const t2Res = await scanTier2History({
             config: getEffectiveConfig(),
+            months,
             onProgress: (m) => {
               statusEl.textContent = m;
             },
           });
-          statusEl.textContent = `Quét xong lịch sử cấp 2 (${state.tier2Live.totalRejectEvents} lượt trả về/khóa).`;
+          state.tier2Live = t2Res;
+          // Tự động rút kinh nghiệm ngay vào Sổ tay ghi nhớ sau khi quét xong
+          const learned = learnMemoriesFromTier2Events(t2Res.events || [], state.tier2Memories, getEffectiveConfig());
+          state.tier2Memories = learned.memories;
+          persistState();
+          reapplyAllTier2Memories();
+          statusEl.textContent = `Quét xong ${months} tháng: ${t2Res.totalRejectEvents} lượt Cấp 2 trả về (tự học thêm ${learned.addedCount} bài học mới, cập nhật ${learned.updatedCount}).`;
+          toast(`Quét xong ${t2Res.totalRejectEvents} lượt Cấp 2 trả về • Đã tự học ${learned.addedCount} bài học mới!`);
           renderActiveTab();
         } catch (err) {
           statusEl.textContent = 'Lỗi quét lịch sử cấp 2: ' + err.message;
+          toast('Lỗi quét cấp 2: ' + err.message);
         } finally {
           scanT2Btn.disabled = false;
+        }
+      });
+    }
+
+    const autoLearnBtn = bodyEl.querySelector('#s42-btn-autolearn-tier2');
+    if (autoLearnBtn) {
+      autoLearnBtn.addEventListener('click', () => {
+        const events = state.tier2Live?.events || [];
+        if (events.length === 0) return toast('Chưa có dữ liệu Cấp 2 trả về để rút kinh nghiệm.');
+        const learned = learnMemoriesFromTier2Events(events, state.tier2Memories, getEffectiveConfig());
+        state.tier2Memories = learned.memories;
+        persistState();
+        reapplyAllTier2Memories();
+        renderActiveTab();
+        toast(`Đã rút kinh nghiệm: +${learned.addedCount} bài học mới, cập nhật ${learned.updatedCount} bài học!`);
+      });
+    }
+
+    bodyEl.querySelectorAll('.s42-t2-filter').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.tier2FilterType = btn.getAttribute('data-ft') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    // Ghim từng ca cấp 2 trả về cụ thể thành bài học ghi nhớ
+    bodyEl.querySelectorAll('.s42-pin-event-mem').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-eidx'));
+        const allEvs = state.tier2Live?.events || [];
+        const filtered = state.tier2FilterType === 'ALL' ? allEvs : allEvs.filter((e) => e.entityType === state.tier2FilterType);
+        const ev = filtered[idx];
+        if (!ev) return;
+        const newMem = createMemoryFromEvent(ev);
+        state.tier2Memories = [newMem, ...(state.tier2Memories || [])];
+        persistState();
+        reapplyAllTier2Memories();
+        renderActiveTab();
+        toast(`Đã lưu bài học từ ${ev.code} vào Sổ tay ghi nhớ nhắc lần sau!`);
+      });
+    });
+
+    // Form thêm ghi nhớ thủ công
+    const openAddMemBtn = bodyEl.querySelector('#s42-btn-open-add-mem');
+    if (openAddMemBtn) {
+      openAddMemBtn.addEventListener('click', () => {
+        state.showAddMemoryForm = !state.showAddMemoryForm;
+        renderActiveTab();
+      });
+    }
+
+    const cancelAddMemBtn = bodyEl.querySelector('#s42-mem-cancel-new');
+    if (cancelAddMemBtn) {
+      cancelAddMemBtn.addEventListener('click', () => {
+        state.showAddMemoryForm = false;
+        renderActiveTab();
+      });
+    }
+
+    const saveNewMemBtn = bodyEl.querySelector('#s42-mem-save-new');
+    if (saveNewMemBtn) {
+      saveNewMemBtn.addEventListener('click', () => {
+        const title = bodyEl.querySelector('#s42-mem-title')?.value.trim() || '';
+        const reminderText = bodyEl.querySelector('#s42-mem-reminder')?.value.trim() || '';
+        const entityType = bodyEl.querySelector('#s42-mem-type')?.value || 'BOTH';
+        const severity = bodyEl.querySelector('#s42-mem-severity')?.value || 'yellow';
+        const alwaysRemind = Boolean(bodyEl.querySelector('#s42-mem-always')?.checked);
+        const kwRaw = bodyEl.querySelector('#s42-mem-keywords')?.value || '';
+        const keywords = kwRaw
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+
+        if (!title || !reminderText) {
+          return toast('Hãy nhập Tên lỗi và Lời nhắc nhở trước khi lưu!');
+        }
+        const mem = createMemoryFromEvent(null, {
+          title,
+          reminderText,
+          entityType,
+          severity,
+          keywords,
+          alwaysRemind: alwaysRemind || keywords.length === 0,
+        });
+        state.tier2Memories = [mem, ...(state.tier2Memories || [])];
+        state.showAddMemoryForm = false;
+        persistState();
+        reapplyAllTier2Memories();
+        renderActiveTab();
+        toast('Đã lưu ghi nhớ mới! App sẽ tự động nhắc từ lần duyệt cấp 1 tiếp theo.');
+      });
+    }
+
+    // Bật/Tắt, đổi mức 🟡/🔴 và Xóa từng bài học ghi nhớ
+    bodyEl.querySelectorAll('.s42-mem-toggle').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-id');
+        state.tier2Memories = (state.tier2Memories || []).map((m) =>
+          m.id === id ? { ...m, enabled: m.enabled === false } : m
+        );
+        persistState();
+        reapplyAllTier2Memories();
+        renderActiveTab();
+      });
+    });
+
+    bodyEl.querySelectorAll('.s42-mem-severity-toggle').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-id');
+        state.tier2Memories = (state.tier2Memories || []).map((m) =>
+          m.id === id ? { ...m, severity: m.severity === 'red' ? 'yellow' : 'red' } : m
+        );
+        persistState();
+        reapplyAllTier2Memories();
+        renderActiveTab();
+        toast('Đã đổi mức nhắc & tự cập nhật bảng WC/WT!');
+      });
+    });
+
+    bodyEl.querySelectorAll('.s42-mem-delete').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-id');
+        state.tier2Memories = (state.tier2Memories || []).filter((m) => m.id !== id);
+        persistState();
+        reapplyAllTier2Memories();
+        renderActiveTab();
+        toast('Đã xóa bài học khỏi Sổ tay ghi nhớ.');
+      });
+    });
+
+    // Sao lưu / Nhập JSON Sổ tay ghi nhớ
+    const exportMemBtn = bodyEl.querySelector('#s42-btn-export-mem');
+    if (exportMemBtn) {
+      exportMemBtn.addEventListener('click', async () => {
+        await copyClipboard(JSON.stringify(state.tier2Memories || [], null, 2));
+        toast(`Đã copy sao lưu JSON (${(state.tier2Memories || []).length} bài học ghi nhớ)!`);
+      });
+    }
+
+    const importMemBtn = bodyEl.querySelector('#s42-btn-import-mem');
+    if (importMemBtn) {
+      importMemBtn.addEventListener('click', () => {
+        const pasted = window.prompt('Dán đoạn JSON Sổ tay ghi nhớ Cấp 2 đã sao lưu vào đây:');
+        if (!pasted) return;
+        try {
+          const parsed = JSON.parse(pasted);
+          if (!Array.isArray(parsed)) throw new Error('JSON phải là mảng bài học ghi nhớ');
+          const byId = new Map((state.tier2Memories || []).map((m) => [m.id, m]));
+          let added = 0;
+          for (const item of parsed) {
+            if (item && item.id && item.title && !byId.has(item.id)) {
+              byId.set(item.id, item);
+              added += 1;
+            }
+          }
+          state.tier2Memories = Array.from(byId.values());
+          persistState();
+          reapplyAllTier2Memories();
+          renderActiveTab();
+          toast(`Đã nhập thành công ${added} bài học ghi nhớ mới!`);
+        } catch (err) {
+          toast('JSON không hợp lệ: ' + err.message);
         }
       });
     }
@@ -1835,6 +2287,7 @@ export function mountLevel1Assistant(CONFIG) {
           gmapsKmByCode: state.gmapsKmByCode,
           checkedPhotosByCode: state.checkedPhotosByCode,
           mediaDefectsByCode: state.mediaDefectsByCode,
+          tier2Memories: state.tier2Memories,
           a1: state.a1,
         },
         onProgress: (msg) => {
