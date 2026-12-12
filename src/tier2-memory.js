@@ -1,18 +1,23 @@
 /**
- * Module "🧠 Sổ tay kinh nghiệm Cấp 2 trả về" (Tier-2 Return Memory & Reminder Engine)
+ * Module "🧠 Tự soi giống Cấp 2 trả về & Sổ tay ghi nhớ" (Tier-2 Return Memory & Reminder Engine)
  *
  * Chức năng:
  * 1. Trích xuất toàn bộ lượt Cấp 2 / HO / BHTC / Hậu kiểm trả về hoặc khóa từ WC (approvalHistory) & WT (approvalDetails).
- * 2. Tự động rút kinh nghiệm (Auto-Learn) từ lịch sử cấp 2 trả về vào danh sách ghi nhớ bền vững (localStorage).
- * 3. Cho phép người duyệt ghim/sửa/bật/tắt/thêm bài học ghi nhớ bằng tay (chọn mức 🟡 Nhắc kiểm tra tay hoặc 🔴 Chặn bắt sửa).
- * 4. Tự động đối chiếu Sổ tay ghi nhớ lên từng hồ sơ WC & WT mới chờ duyệt cấp 1 để nhắc trước khi duyệt (tránh rớt cấp 2 lặp lại).
- * 5. Truyền các bài học ghi nhớ liên quan sang prompt của 🤖 AI soi ảnh & PDF (Gemini) để AI soi kỹ các bẫy cấp 2 hay bắt bẻ.
+ * 2. Tự động rút kinh nghiệm (Auto-Learn) từ lịch sử cấp 2 trả về (chạy ngầm luôn khi quét chờ cấp 1 hoặc khi bấm quét thủ công).
+ * 3. Chỉ nhắc KHI hồ sơ đang chờ cấp 1 THẬT SỰ có dấu hiệu sai / rủi ro giống các lần bị Cấp 2 trả về (không spam nhắc chung chung).
+ * 4. Ngôn ngữ nhắc tự nhiên, gần gũi, nối thẳng vào bảng WC/WT, tin nhắn Zalo nhắc CVDV và prompt AI soi ảnh Gemini.
  */
 
 import { SEVERITY, VERDICT } from './config.js';
 
+// Các từ khóa quá chung chung không dùng một mình để tự kích hoạt cảnh báo (tránh báo oan trên hồ sơ sạch)
+const GENERIC_STOP_KEYWORDS = new Set([
+  'ảnh', 'video', 'file', 'km', 'hồ sơ', 'xe', 'lỗi', 'dtr', 'bckt', 'wc', 'wt', 'wo',
+]);
+
 /**
- * Bộ bài học kinh nghiệm thực tế S42001 đã bị cấp 2 trả về (khởi tạo mặc định trong Sổ tay ghi nhớ).
+ * Bộ bài học kinh nghiệm thực tế S42001 đã bị cấp 2 trả về (khởi tạo mặc định).
+ * Không bật alwaysRemind tràn lan – chỉ tự kích hoạt khi hồ sơ đang chờ cấp 1 có dấu hiệu sai tương tự.
  */
 export function createDefaultSeededMemories() {
   return [
@@ -20,10 +25,11 @@ export function createDefaultSeededMemories() {
       id: 'seed_wc_campaign_cang_i',
       source: 'seed',
       entityType: 'WC',
-      title: 'Càng chữ I / Chiến dịch cải tiến: bắt buộc chọn đúng loại hình Chiến dịch',
-      keywords: ['càng chữ i', 'cang chu i', 'chiến dịch', 'fam', 'service_campaign', 'continuous_improvement'],
+      title: 'Sai loại hình bảo hành (như vụ càng chữ I)',
+      triggerRuleIds: ['WC-03'],
+      keywords: ['càng chữ i', 'cang chu i', 'chiến dịch cải tiến', 'fam'],
       alwaysRemind: false,
-      reminderText: 'Xe thuộc chiến dịch / cải tiến liên tục (như càng chữ I) bắt buộc chọn loại hình Chiến dịch + làm BCKT theo bản tin (bài học BHTC trả về kẹt WCS-26-11-0001).',
+      reminderText: 'Xe thuộc chiến dịch (như mấy ca càng chữ I đợt trước) phải chọn loại hình Chiến dịch với làm BCKT theo bản tin nha, để bảo hành khác là bị cấp 2 hậu kiểm trả về kẹt bảng kê đó.',
       severity: 'yellow',
       enabled: true,
       hitCount: 3,
@@ -37,10 +43,11 @@ export function createDefaultSeededMemories() {
       id: 'seed_wc_dtc_time_of_fault',
       source: 'seed',
       entityType: 'WC',
-      title: 'Lỗi điện / Pin / có mã DTC: bắt buộc đính kèm báo cáo DTC tại thời điểm lỗi',
-      keywords: ['dtc', 'pin', 'bms', 'điện', 'báo lỗi', 'cảm biến', 'động cơ', 'hv_battery', 'pdu', 'sạc'],
+      title: 'Thiếu báo cáo DTC tại thời điểm lỗi',
+      triggerRuleIds: ['WC-07'],
+      keywords: ['thiếu báo cáo dtc', 'chưa có dtc'],
       alwaysRemind: false,
-      reminderText: 'Kiểm tra kỹ file báo cáo DTC đọc TẠI THỜI ĐIỂM LỖI (trước khi xóa lỗi), phải thấy rõ số VIN và ngày giờ đọc lỗi.',
+      reminderText: 'Lỗi có mã DTC nhớ đính kèm file đọc lỗi DTC lúc chưa xóa lỗi (thấy rõ VIN với ngày giờ) nha, đợt trước bị cấp 2 trả về lỗi này rồi.',
       severity: 'yellow',
       enabled: true,
       hitCount: 1,
@@ -54,10 +61,11 @@ export function createDefaultSeededMemories() {
       id: 'seed_wt_late_no_surcharge',
       source: 'seed',
       entityType: 'WT',
-      title: 'WT không đạt thời gian tiếp cận: tuyệt đối bỏ hết phụ phí (E=1, D=1)',
-      keywords: [],
-      alwaysRemind: true,
-      reminderText: 'Đối chiếu giờ tạo RSA & giờ CHV tới trên ảnh RSA App: nếu trễ > thời gian cho phép mà KHÔNG có bằng chứng khách đồng ý lùi giờ → phải bỏ toàn bộ phụ phí điều phối (15%), cao điểm, đêm, lễ (đã từng bị HO khóa 9 ca WT).',
+      title: 'CHV tới trễ nhưng vẫn tính phụ phí',
+      triggerRuleIds: ['WT-06'],
+      keywords: ['hẹn lùi giờ', 'lùi giờ', 'khách hẹn'],
+      alwaysRemind: false,
+      reminderText: 'Ca nào CHV tới trễ giờ quy định thì bỏ hết phụ phí (điều phối, cao điểm, đêm, lễ) nha, trừ khi có ảnh tin nhắn/ghi âm khách đồng ý lùi giờ – lỗi này S42001 từng bị cấp 2 trả về khóa tới 9 ca rồi.',
       severity: 'yellow',
       enabled: true,
       hitCount: 9,
@@ -71,10 +79,11 @@ export function createDefaultSeededMemories() {
       id: 'seed_wt_km_gmaps_shortest',
       source: 'seed',
       entityType: 'WT',
-      title: 'WT đo lại km Google Maps tuyến ngắn nhất (không nhận lý do đi vòng/đường sửa)',
-      keywords: [],
-      alwaysRemind: true,
-      reminderText: 'Luôn bấm link Google Maps kiểm tra tuyến ngắn nhất 1 chiều (lệch > +2% là bị HO trả về/khóa, không chấp nhận lý do đường sửa/đi vòng; kiểm tra kỹ tránh nhầm xã trùng tên như Tân Quới Vĩnh Long vs Tân Long Đồng Tháp).',
+      title: 'Khai km cao hơn Google Maps / nhầm địa chỉ xã',
+      triggerRuleIds: ['WT-02', 'WT-03', 'WT-07'],
+      keywords: ['đi vòng', 'đường sửa', 'sửa đường', 'cầu hư', 'lộ hư', 'tân quới', 'tân long'],
+      alwaysRemind: false,
+      reminderText: 'Đo lại Google Maps tuyến ngắn nhất 1 chiều rồi chốt đúng số km nha, cấp 2 không chấp nhận lý do đi vòng/đường sửa đâu (kiểm tra luôn địa chỉ kẻo nhầm xã trùng tên như Tân Quới Vĩnh Long với Tân Long Đồng Tháp).',
       severity: 'yellow',
       enabled: true,
       hitCount: 6,
@@ -88,10 +97,11 @@ export function createDefaultSeededMemories() {
       id: 'seed_wt_roller_jump_odo',
       source: 'seed',
       entityType: 'WT',
-      title: 'WT chú ý ô Con lăn, bỏ phí Câu bình & soi kỹ ảnh ODO (tránh Trip A/B)',
-      keywords: ['con lăn', 'câu bình', 'kích bình', 'odo', '12v'],
+      title: 'Con lăn nhập sai ô / tính phí câu bình / ảnh ODO không đạt',
+      triggerRuleIds: ['WT-05', 'WT-08', 'WT-09'],
+      keywords: ['con lăn', 'câu bình', 'kích bình'],
       alwaysRemind: false,
-      reminderText: 'Con lăn (100k/cái) phải nhập đúng ô Con lăn + có ảnh chứng minh; KHÔNG tính chi phí câu bình (dễ bị HO từ chối); soi kỹ ảnh ODO tránh chụp nhầm Trip A/B.',
+      reminderText: 'Con lăn (100k/cái) nhớ nhập đúng ô Con lăn có ảnh kèm theo, bỏ khoản câu bình ra nha (cấp 2 từ chối đó), với soi kỹ ảnh ODO kẻo chụp nhầm Trip A/B.',
       severity: 'yellow',
       enabled: true,
       hitCount: 4,
@@ -102,6 +112,49 @@ export function createDefaultSeededMemories() {
       updatedAt: '2026-12-01T00:00:00.000Z',
     },
   ];
+}
+
+/**
+ * Kiểm tra 1 bản ghi danh sách WC thô từ DMS có dấu hiệu từng bị Cấp 2 trả về / hậu kiểm / khóa không.
+ */
+export function isWcTier2Candidate(raw, cutoffDate = null) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (cutoffDate) {
+    const dtStr = raw.updatedAt || raw.submitedAt || raw.submittedAt || raw.createdAt || raw.claimDate;
+    if (dtStr) {
+      const dt = new Date(dtStr);
+      if (!Number.isNaN(dt.getTime()) && dt < cutoffDate) return false;
+    }
+  }
+  const status = String(raw.status || raw.claimStatus || raw.approvalStatus || '').toUpperCase();
+  if (/(LEVEL_?2_RETURN|LEVEL_?2_REJECT|REJECT|RETURN|DECLIN|LOCK|CANCEL|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) {
+    return true;
+  }
+  if (Number(raw.isResubmissionLocked || 0) > 0 || raw.isResubmissionLocked === true) return true;
+  if (Number(raw.isAudit || 0) > 0 || raw.isAudit === true) return true;
+  if (raw.reason && String(raw.reason).trim()) return true;
+  if (Number(raw.approvalSequence || 0) >= 2 && status !== 'APPROVED') return true;
+  return false;
+}
+
+/**
+ * Kiểm tra 1 bản ghi danh sách WT thô từ DMS có dấu hiệu từng bị Cấp 2 trả về / khóa không.
+ */
+export function isWtTier2Candidate(raw, cutoffDate = null) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (cutoffDate) {
+    const dtStr = raw.updatedAt || raw.submitAt || raw.submittedAt || raw.createdAt;
+    if (dtStr) {
+      const dt = new Date(dtStr);
+      if (!Number.isNaN(dt.getTime()) && dt < cutoffDate) return false;
+    }
+  }
+  const status = String(raw.status || raw.towingStatus || raw.approvalStatus || '').toUpperCase();
+  if (status === 'LEVEL_2_RETURNED') return true;
+  if (Number(raw.level2ReturnCount || 0) > 0) return true;
+  if (Boolean(raw.isSubmissionLocked)) return true;
+  if (/(LEVEL_?2|REJECT|LOCK|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) return true;
+  return false;
 }
 
 /**
@@ -118,18 +171,15 @@ export function isTier2RejectionHistoryItem(h, rec = {}) {
   const commentStr = String(h.comment ?? '').toLowerCase();
   const recStatusStr = String(rec.status ?? '').toLowerCase();
 
-  // Trạng thái enum rõ ràng trên VinFast DMS: LEVEL_2_RETURNED / LEVEL_2_REJECTED / AUDIT_RETURNED
   if (/level_?2_(return|reject)|tier_?2_(return|reject)|audit_(return|reject)/i.test(`${actionStr} ${statusStr}`)) {
     return true;
   }
 
-  // Hành động trả về / từ chối / khóa
   const isRejectAction = /(reject|return|declin|lock|cancel|trả về|từ chối|khóa|hậu kiểm)/i.test(
     `${actionStr} ${statusStr}`
   );
   if (!isRejectAction) return false;
 
-  // Bỏ qua trả về rõ ràng ở cấp 1 (trừ khi comment nhắc BHTC / VF / hậu kiểm)
   const isExplicitLevel1 =
     (/level_?1_return/i.test(`${actionStr} ${statusStr}`) || levelStr === '1') &&
     !/(bhtc|hậu kiểm|hau_?kiem|vinfast|vf\b|ho\b|cấp 2)/i.test(`${actorStr} ${commentStr}`);
@@ -164,36 +214,44 @@ export function matchTier2KeywordGroup(comment, config = {}) {
 }
 
 /**
- * Gợi ý danh sách từ khóa tự động từ comment cấp 2 + thông tin hồ sơ (tên phụ tùng / nguyên nhân cứu hộ).
+ * Gợi ý từ khóa đặc thù (lọc bỏ từ quá chung chung) từ comment cấp 2 + tên phụ tùng/nguyên nhân cứu hộ.
  */
 export function suggestKeywordsFromEvent(ev, matchedGroup = null) {
   const kws = new Set();
+  const addSafe = (raw) => {
+    const k = String(raw || '').trim().toLowerCase();
+    if (k.length >= 3 && !GENERIC_STOP_KEYWORDS.has(k)) kws.add(k);
+  };
+
   if (matchedGroup && Array.isArray(matchedGroup.keywords)) {
-    for (const k of matchedGroup.keywords.slice(0, 6)) {
-      if (k) kws.add(String(k).toLowerCase());
-    }
+    for (const k of matchedGroup.keywords.slice(0, 6)) addSafe(k);
   }
-  const partOrCause = String(ev.contextHint || '').trim().toLowerCase();
+  const partOrCause = String(ev.contextHint || '').trim();
   if (partOrCause && partOrCause.length >= 3 && partOrCause.length <= 45) {
-    kws.add(partOrCause);
+    addSafe(partOrCause);
   }
-  // Trích thêm các cụm từ chuyên ngành hay gặp trong comment cấp 2
   const domainHints = [
-    'càng chữ i', 'dtc', 'odo', 'trip', 'con lăn', 'câu bình', 'kích bình', 'chiến dịch', 'fam',
+    'càng chữ i', 'dtc', 'trip', 'con lăn', 'câu bình', 'kích bình', 'chiến dịch', 'fam',
     'phụ phí', 'điều phối', 'cao điểm', 'ban đêm', 'ngày lễ', 'biên bản', 'chữ ký', 'quyết toán',
-    'bckt', 'dtr', 'google maps', 'km', 'biển vàng', 'gsm', 'đăng ký xe', 'video', 'ảnh', 'serial', 'qr',
-    'giờ công', 'stp', 'ccc', 'quá hạn', 'hết hạn', 'tạo bù', 'lùi giờ', 'pin', 'ắc quy', '12v',
+    'google maps', 'biển vàng', 'gsm', 'đăng ký xe', 'serial', 'qr',
+    'giờ công', 'stp', 'ccc', 'quá hạn', 'hết hạn', 'tạo bù', 'lùi giờ', 'đi vòng', 'đường sửa', '12v',
   ];
   const lowerComment = String(ev.comment || '').toLowerCase();
   for (const h of domainHints) {
-    if (lowerComment.includes(h)) kws.add(h);
+    if (lowerComment.includes(h)) addSafe(h);
   }
   return Array.from(kws).slice(0, 8);
 }
 
+function parseRuleIds(ruleIdStr) {
+  return String(ruleIdStr || '')
+    .toUpperCase()
+    .match(/\b(?:WC|WT)-\d{2}\b/g) || [];
+}
+
 /**
  * Quét & trích xuất toàn bộ các ca bị Cấp 2 trả về / từ chối / hậu kiểm / khóa
- * từ danh sách WC + WT đã chuẩn hóa, trả về cả danh sách từng ca chi tiết lẫn bảng gom nhóm.
+ * từ danh sách WC + WT đã chuẩn hóa.
  */
 export function extractTier2ReturnEvents(normalizedRecords, config = {}) {
   const events = [];
@@ -205,7 +263,6 @@ export function extractTier2ReturnEvents(normalizedRecords, config = {}) {
     const history = Array.isArray(rec.approvalHistory) ? rec.approvalHistory : [];
     const matchedHistory = history.filter((h) => isTier2RejectionHistoryItem(h, rec));
 
-    // Nếu không có dòng rõ ràng trong history nhưng trạng thái/cờ DMS xác nhận bị cấp 2 trả về / hậu kiểm / khóa
     if (matchedHistory.length === 0) {
       const statusUpper = String(rec.status || '').toUpperCase();
       const raw = rec.raw || {};
@@ -264,6 +321,7 @@ export function extractTier2ReturnEvents(normalizedRecords, config = {}) {
         timestamp: ev.timestamp ? new Date(ev.timestamp).toISOString() : null,
         group: groupName,
         ruleId,
+        triggerRuleIds: parseRuleIds(ruleId),
         isNewRuleNeeded,
         contextHint,
         suggestedKeywords: suggestKeywordsFromEvent({ comment, contextHint }, matchedGroup),
@@ -298,7 +356,6 @@ export function extractTier2ReturnEvents(normalizedRecords, config = {}) {
     }
   }
 
-  // Sắp xếp từng ca mới nhất lên trên
   events.sort((a, b) => {
     const ta = a.timestamp ? new Date(a.timestamp).getTime() : 0;
     const tb = b.timestamp ? new Date(b.timestamp).getTime() : 0;
@@ -326,9 +383,6 @@ export function extractTier2ReturnEvents(normalizedRecords, config = {}) {
   };
 }
 
-/**
- * Tạo ID ổn định cho 1 bài học rút ra tự động từ nhóm lỗi / comment cấp 2.
- */
 function slugifyMemoryKey(str) {
   return String(str || '')
     .toLowerCase()
@@ -341,8 +395,8 @@ function slugifyMemoryKey(str) {
 
 /**
  * Tự động rút kinh nghiệm từ danh sách lượt cấp 2 trả về và gộp vào Sổ tay ghi nhớ hiện có.
- * - Không xóa/ghi đè ghi nhớ thủ công (source === 'manual') hay trạng thái bật/tắt người dùng đã chỉnh.
- * - Cập nhật số lần bị trả về (hitCount), danh sách ví dụ mã, CVDV bị lỗi và comment gốc mới nhất.
+ * - Không bật alwaysRemind tràn lan cho bài học tự học (chỉ nhắc khi thật sự khớp lỗi/phụ tùng/nguyên nhân).
+ * - Không ghi đè ghi nhớ thủ công hoặc trạng thái bật/tắt người dùng đã chọn.
  */
 export function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}) {
   const list = Array.isArray(existingMemories) ? existingMemories.map((m) => ({ ...m })) : [];
@@ -350,7 +404,6 @@ export function learnMemoriesFromTier2Events(events, existingMemories = [], conf
   let addedCount = 0;
   let updatedCount = 0;
 
-  // Gom các event theo khóa bài học (nếu khớp nhóm -> theo entityType + group; nếu lỗi mới -> theo entityType + comment ngắn)
   const grouped = new Map();
   for (const ev of events || []) {
     const keyBase = ev.isNewRuleNeeded
@@ -362,9 +415,10 @@ export function learnMemoriesFromTier2Events(events, existingMemories = [], conf
         id: keyBase,
         entityType: ev.entityType || 'BOTH',
         title: ev.isNewRuleNeeded
-          ? `[Lỗi cấp 2 mới] ${ev.comment.slice(0, 72)}${ev.comment.length > 72 ? '…' : ''}`
-          : `[Bài học cấp 2] ${ev.group}`,
+          ? `${ev.comment.slice(0, 72)}${ev.comment.length > 72 ? '…' : ''}`
+          : ev.group,
         ruleId: ev.ruleId || 'MEM-C2',
+        triggerRuleIds: new Set(ev.triggerRuleIds || parseRuleIds(ev.ruleId)),
         isNewRuleNeeded: Boolean(ev.isNewRuleNeeded),
         keywords: new Set(ev.suggestedKeywords || []),
         examples: new Set(),
@@ -379,6 +433,7 @@ export function learnMemoriesFromTier2Events(events, existingMemories = [], conf
     if (ev.cvdvFullName) g.cvdvs.add(ev.cvdvFullName);
     if (ev.comment) g.sampleComments.add(ev.comment);
     for (const kw of ev.suggestedKeywords || []) g.keywords.add(kw);
+    for (const rId of ev.triggerRuleIds || parseRuleIds(ev.ruleId)) g.triggerRuleIds.add(rId);
   }
 
   const nowIso = new Date().toISOString();
@@ -388,6 +443,7 @@ export function learnMemoriesFromTier2Events(events, existingMemories = [], conf
     const cvdvs = Array.from(g.cvdvs).slice(0, 8);
     const sampleComments = Array.from(g.sampleComments).slice(0, 4);
     const keywords = Array.from(g.keywords).slice(0, 8);
+    const triggerRuleIds = Array.from(g.triggerRuleIds);
 
     if (byId.has(g.id)) {
       const existing = byId.get(g.id);
@@ -395,6 +451,7 @@ export function learnMemoriesFromTier2Events(events, existingMemories = [], conf
       existing.examples = Array.from(new Set([...(existing.examples || []), ...examples])).slice(0, 6);
       existing.cvdvs = Array.from(new Set([...(existing.cvdvs || []), ...cvdvs])).slice(0, 8);
       existing.sampleComments = Array.from(new Set([...(existing.sampleComments || []), ...sampleComments])).slice(0, 4);
+      existing.triggerRuleIds = Array.from(new Set([...(existing.triggerRuleIds || []), ...triggerRuleIds]));
       if (!existing.keywords || existing.keywords.length === 0) {
         existing.keywords = keywords;
       }
@@ -402,17 +459,17 @@ export function learnMemoriesFromTier2Events(events, existingMemories = [], conf
       updatedCount += 1;
     } else {
       const firstComment = sampleComments[0] || g.title;
-      const reminderText = g.isNewRuleNeeded
-        ? `Cấp 2 từng trả về (${g.count} lần): "${firstComment}". Kiểm tra kỹ lỗi này trước khi duyệt cấp 1!`
-        : `Lỗi "${g.group}" đã từng bị cấp 2 trả về ${g.count} lần (VD comment: "${firstComment}"). Kiểm tra kỹ trước khi duyệt cấp 1!`;
+      const firstEx = examples[0] ? ` (như ca ${examples[0]})` : '';
+      const reminderText = `Đợt trước bị cấp 2 trả về lỗi này${firstEx}: "${firstComment}", check sửa kỹ lại giúp a để khỏi rớt cấp 2 nha.`;
 
       const mem = {
         id: g.id,
         source: 'auto',
         entityType: g.entityType,
         title: g.title,
+        triggerRuleIds,
         keywords,
-        alwaysRemind: keywords.length === 0,
+        alwaysRemind: false,
         reminderText,
         severity: 'yellow',
         enabled: true,
@@ -437,7 +494,7 @@ export function learnMemoriesFromTier2Events(events, existingMemories = [], conf
 }
 
 /**
- * Tạo 1 mục ghi nhớ từ 1 ca cấp 2 trả về cụ thể (khi người duyệt bấm nút "📌 Ghi nhớ lỗi này").
+ * Tạo 1 mục ghi nhớ thủ công hoặc ghim từ 1 ca cấp 2 trả về cụ thể.
  */
 export function createMemoryFromEvent(ev, overrides = {}) {
   const id = overrides.id || `manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -450,15 +507,18 @@ export function createMemoryFromEvent(ev, overrides = {}) {
     (ev?.group && !ev.isNewRuleNeeded ? ev.group : comment.slice(0, 75) || 'Bài học cấp 2 mới');
   const reminderText =
     String(overrides.reminderText || '').trim() ||
-    (comment ? `Tránh lỗi cấp 2 từng trả về (${ev?.code || ''}): "${comment}".` : title);
+    (comment ? `Lỗi này giống ca ${ev?.code || 'đợt trước'} bị cấp 2 trả về ("${comment}"), check kỹ lại giúp a nha.` : title);
 
   return {
     id,
     source: 'manual',
     entityType: overrides.entityType || ev?.entityType || 'BOTH',
     title,
+    triggerRuleIds: Array.isArray(overrides.triggerRuleIds)
+      ? overrides.triggerRuleIds
+      : ev?.triggerRuleIds || parseRuleIds(ev?.ruleId),
     keywords,
-    alwaysRemind: overrides.alwaysRemind !== undefined ? Boolean(overrides.alwaysRemind) : keywords.length === 0,
+    alwaysRemind: overrides.alwaysRemind !== undefined ? Boolean(overrides.alwaysRemind) : false,
     reminderText,
     severity: overrides.severity === 'red' ? 'red' : 'yellow',
     enabled: true,
@@ -472,16 +532,12 @@ export function createMemoryFromEvent(ev, overrides = {}) {
 }
 
 /**
- * Gom văn bản đặc trưng của 1 hồ sơ WC hoặc WT để so khớp từ khóa với Sổ tay ghi nhớ cấp 2.
+ * Gom văn bản nội dung thật của hồ sơ (phụ tùng, công việc, yêu cầu KH, nguyên nhân cứu hộ, ghi chú)
+ * để so khớp chính xác với các lỗi từng bị cấp 2 trả về.
  */
-function buildClaimSearchText(evalResult) {
+function buildClaimContentText(evalResult) {
   const rec = evalResult?.record || {};
   const parts = [
-    evalResult?.code,
-    evalResult?.workOrderNumber,
-    evalResult?.licensePlate,
-    evalResult?.vin,
-    evalResult?.cvdvFullName,
     rec.claimType,
     rec.warrantyType,
     rec.requestType,
@@ -494,25 +550,46 @@ function buildClaimSearchText(evalResult) {
     rec.costNote,
     rec.customerNote,
     rec.solutionRescue,
+    rec.locationAddress,
     rec.vehicleUsageText,
-    rec.isRescueBatteryDead ? 'hết pin battery dead' : '',
-    rec.isRescue12VBattery ? 'kích bình 12v câu bình' : '',
+    rec.isRescueBatteryDead ? 'hết pin' : '',
+    rec.isRescue12VBattery ? 'kích bình 12v' : '',
     ...(Array.isArray(rec.dtcCodes) ? rec.dtcCodes : []),
     ...(Array.isArray(rec.partLineItems) ? rec.partLineItems.map((p) => `${p.partCode || ''} ${p.partName || ''}`) : []),
     ...(Array.isArray(rec.workOrderLineItems) ? rec.workOrderLineItems.map((l) => `${l.laborCode || ''} ${l.laborName || ''}`) : []),
-    ...(Array.isArray(evalResult?.findings) ? evalResult.findings.map((f) => `${f.ruleId} ${f.message}`) : []),
   ];
   return parts.filter(Boolean).join(' ').toLowerCase();
 }
 
 /**
- * Đối chiếu Sổ tay ghi nhớ cấp 2 lên 1 hồ sơ WC hoặc WT đang chờ duyệt cấp 1.
+ * Soi thông minh: CHỈ khớp khi hồ sơ đang chờ cấp 1 THẬT SỰ có dấu hiệu sai / rủi ro giống các lần bị Cấp 2 trả về:
+ * 1. Đang bị lỗi (RED/YELLOW) trùng đúng rule mà cấp 2 từng trả về (VD: WC-03, WC-07, WT-02, WT-06, WT-08, WT-09).
+ * 2. Hoặc khớp từ khóa đặc thù trên nội dung hồ sơ (VD: càng chữ I, câu bình, con lăn, đi vòng, đường sửa, tên phụ tùng từng rớt cấp 2).
+ * 3. Hoặc người duyệt chủ động tick "Luôn nhắc" ở ghi nhớ thủ công.
  */
 export function matchMemoriesForClaim(evalResult, memories = []) {
   if (!evalResult || !Array.isArray(memories) || memories.length === 0) return [];
   const type = evalResult.entityType;
-  const haystack = buildClaimSearchText(evalResult);
+  const contentHaystack = buildClaimContentText(evalResult);
   const cvdvLower = String(evalResult.cvdvFullName || '').trim().toLowerCase();
+
+  // Lấy danh sách ruleId đang bị lỗi thật (RED) hoặc cảnh báo cụ thể (trừ WC-11 STP chung chung & WT-10 đếm ảnh chung)
+  const activeRedRuleIds = new Set(
+    (evalResult.findings || [])
+      .filter((f) => !f.isTier2Memory && f.severity === SEVERITY.RED)
+      .map((f) => String(f.ruleId || '').toUpperCase())
+  );
+  const activeSpecificYellowRuleIds = new Set(
+    (evalResult.findings || [])
+      .filter(
+        (f) =>
+          !f.isTier2Memory &&
+          f.severity === SEVERITY.YELLOW &&
+          !/KHÔNG ĐỌC ĐƯỢC/i.test(String(f.message || '')) &&
+          !['WC-11', 'WC-06', 'WC-07', 'WC-08', 'WC-09', 'WT-02', 'WT-10'].includes(String(f.ruleId || '').toUpperCase())
+      )
+      .map((f) => String(f.ruleId || '').toUpperCase())
+  );
 
   const matched = [];
   for (const mem of memories) {
@@ -520,54 +597,112 @@ export function matchMemoriesForClaim(evalResult, memories = []) {
     const memType = String(mem.entityType || 'BOTH').toUpperCase();
     if (memType !== 'BOTH' && memType !== type) continue;
 
-    const kws = Array.isArray(mem.keywords) ? mem.keywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean) : [];
-    const hitKeywords = kws.filter((kw) => haystack.includes(kw));
-    const hitCvdv =
+    const triggerRules = Array.isArray(mem.triggerRuleIds) && mem.triggerRuleIds.length > 0
+      ? mem.triggerRuleIds.map((r) => String(r).toUpperCase())
+      : parseRuleIds(mem.ruleId);
+
+    const hitRedRules = triggerRules.filter((r) => activeRedRuleIds.has(r));
+    const hitYellowRules = triggerRules.filter((r) => activeSpecificYellowRuleIds.has(r));
+
+    const kws = Array.isArray(mem.keywords)
+      ? mem.keywords
+          .map((k) => String(k).trim().toLowerCase())
+          .filter((k) => k.length >= 2 && !GENERIC_STOP_KEYWORDS.has(k))
+      : [];
+    const hitKeywords = kws.filter((kw) => contentHaystack.includes(kw));
+
+    // Kiểm tra đặc biệt cho bài học Càng chữ I / Chiến dịch: nếu đã chọn đúng Chiến dịch rồi thì không cần nhắc nữa
+    if (mem.id === 'seed_wc_campaign_cang_i') {
+      const claimTypeLower = String(evalResult.record?.claimType || '').toLowerCase();
+      if (/chiến dịch|campaign|continuous_improvement|con_improve/i.test(claimTypeLower)) {
+        continue;
+      }
+    }
+
+    // Kiểm tra đặc biệt cho bài học DTC: chỉ kích hoạt khi lỗi WC-07 thật sự liên quan DTC (không gắn nhầm vào thiếu DTR hay thiếu ảnh chung)
+    if (mem.id === 'seed_wc_dtc_time_of_fault') {
+      const hasDtcFinding = (evalResult.findings || []).some(
+        (f) =>
+          !f.isTier2Memory &&
+          String(f.ruleId || '').toUpperCase() === 'WC-07' &&
+          /\bdtc\b|chẩn đoán/i.test(`${f.message || ''} ${f.action || ''}`)
+      );
+      if (!hasDtcFinding && hitKeywords.length === 0) {
+        continue;
+      }
+    }
+
+    const isCvdvRepeat =
       Boolean(cvdvLower) &&
       Array.isArray(mem.cvdvs) &&
       mem.cvdvs.some((name) => String(name || '').trim().toLowerCase() === cvdvLower);
 
-    if (mem.alwaysRemind || hitKeywords.length > 0 || hitCvdv) {
-      let matchReason = '';
-      if (hitKeywords.length > 0) matchReason = `khớp từ khóa: ${hitKeywords.slice(0, 3).join(', ')}`;
-      else if (hitCvdv) matchReason = `CVDV ${evalResult.cvdvFullName} từng bị cấp 2 trả về lỗi này`;
-      else matchReason = 'luôn nhắc trước khi duyệt cấp 1';
+    const isMatched =
+      Boolean(mem.alwaysRemind) ||
+      hitRedRules.length > 0 ||
+      hitYellowRules.length > 0 ||
+      hitKeywords.length > 0;
 
-      matched.push({
-        memoryId: mem.id,
-        title: mem.title,
-        reminderText: mem.reminderText,
-        severity: mem.severity === 'red' ? SEVERITY.RED : SEVERITY.YELLOW,
-        hitCount: Number(mem.hitCount || 1),
-        examples: mem.examples || [],
-        sampleComments: mem.sampleComments || [],
-        ruleId: mem.ruleId || 'MEM-C2',
-        matchReason,
-      });
+    if (!isMatched) continue;
+
+    let matchReason = '';
+    if (hitRedRules.length > 0) {
+      matchReason = `trùng lỗi ${hitRedRules.join(', ')} từng bị cấp 2 trả về`;
+    } else if (hitKeywords.length > 0) {
+      matchReason = `có "${hitKeywords.slice(0, 2).join(', ')}" giống ca cấp 2 trả về`;
+    } else if (hitYellowRules.length > 0) {
+      matchReason = `nghi giống lỗi ${hitYellowRules.join(', ')} từng bị cấp 2 trả về`;
+    } else {
+      matchReason = 'ghi nhớ anh đã ghim luôn nhắc';
     }
+    if (isCvdvRepeat) {
+      matchReason += ` (${evalResult.cvdvFullName} từng gặp)`;
+    }
+
+    const exStr = (mem.examples || []).length > 0 ? mem.examples[0] : '';
+    const zaloHint = exStr
+      ? `Lỗi này giống ca ${exStr} đợt trước bị cấp 2 trả về: ${mem.reminderText}`
+      : mem.reminderText;
+
+    matched.push({
+      memoryId: mem.id,
+      title: mem.title,
+      reminderText: mem.reminderText,
+      zaloHint,
+      severity: mem.severity === 'red' ? SEVERITY.RED : SEVERITY.YELLOW,
+      hitCount: Number(mem.hitCount || 1),
+      examples: mem.examples || [],
+      sampleComments: mem.sampleComments || [],
+      ruleId: mem.ruleId || 'MEM-C2',
+      matchedRuleIds: [...hitRedRules, ...hitYellowRules],
+      matchReason,
+    });
   }
 
   return matched;
 }
 
 /**
- * Gắn các lời nhắc từ Sổ tay ghi nhớ cấp 2 vào kết quả đánh giá của 1 hồ sơ WC/WT.
- * - Có thể gọi lặp lại (idempotent): tự bỏ các finding `isTier2Memory` cũ trước khi gắn mới.
- * - Ghi nhớ mức 🟡 chỉ nhắc cảnh báo (không ép vào tin nhắn Zalo lỗi đỏ); mức 🔴 sẽ cộng thẳng vào Comment trả về & Zalo.
+ * Gắn lời nhắc tự động khi hồ sơ đang chờ cấp 1 có dấu hiệu giống Cấp 2 trả về.
+ * - Idempotent (gọi nhiều lần không nhân đôi finding).
+ * - Ghi nhớ mức 🟡 nhắc nổi bật trên bảng & màn hình xem ảnh (và nối ghi chú nhỏ vào Zalo nếu khớp cùng lỗi đỏ).
+ * - Ghi nhớ mức 🔴 tự chặn và đưa thẳng vào Comment trả về DMS & tin nhắn Zalo.
  */
 export function applyTier2MemoryReminders(evalResult, memories = []) {
   if (!evalResult) return evalResult;
 
   const baseFindings = (evalResult.findings || []).filter((f) => !f.isTier2Memory);
-  const matched = matchMemoriesForClaim(evalResult, memories);
+  const baseEval = { ...evalResult, findings: baseFindings };
+  const matched = matchMemoriesForClaim(baseEval, memories);
+
   const addedFindings = matched.map((m) => {
-    const historyTag = m.hitCount > 0 ? ` (đã bị Cấp 2 trả về ${m.hitCount} lần${m.examples[0] ? ` – VD: ${m.examples[0]}` : ''})` : '';
+    const exTag = m.examples[0] ? ` (VD đợt trước: ${m.examples[0]}, từng rớt ${m.hitCount} lần)` : '';
     return {
       ruleId: 'MEM-C2',
       severity: m.severity,
-      message: `🧠 NHẮC CẤP 2 [${m.title}]${historyTag} (${m.matchReason}): ${m.reminderText}`,
+      message: `Giống lỗi cấp 2 trả về${exTag} – ${m.reminderText}`,
       action: m.reminderText,
-      commentItem: m.severity === SEVERITY.RED ? `[Kinh nghiệm cấp 2] ${m.reminderText}` : '',
+      commentItem: m.severity === SEVERITY.RED ? m.zaloHint : '',
       isTier2Memory: true,
       memoryId: m.memoryId,
     };

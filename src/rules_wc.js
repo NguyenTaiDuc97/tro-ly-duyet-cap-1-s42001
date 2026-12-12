@@ -166,7 +166,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Quá hạn ${Math.abs(deadline.remainingDays)} ngày (${deadline.mode === 'resubmit' ? 'nộp lại ≤ 3 ngày, nguy cơ bị khóa' : 'nộp lần đầu ≤ 7 ngày'}).`,
       'Kiểm tra tình trạng khóa trên DMS và xử lý giải trình/nộp gấp.',
-      `Đề xuất quá hạn ${Math.abs(deadline.remainingDays)} ngày (giới hạn ${deadline.limitDays} ngày).`
+      `Hồ sơ bị trễ hạn ${Math.abs(deadline.remainingDays)} ngày rồi (quy định ${deadline.limitDays} ngày), check gấp kẻo bị khóa nha.`
     );
   } else if (deadline.isUrgent) {
     add(
@@ -183,7 +183,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Đã bị trả về ${deadline.rejectCount} lần (mỗi cấp tối đa 3 lần trả về).`,
       'Kiểm tra kỹ toàn bộ hồ sơ trước khi gửi lại để tránh bị khóa vĩnh viễn.',
-      `Đã chạm ngưỡng trả về (${deadline.rejectCount} lần) – kiểm tra kỹ toàn bộ lỗi trước khi nộp lại.`
+      `Hồ sơ bị trả về ${deadline.rejectCount} lần rồi, check kỹ hết lại nha kẻo nộp sai lần nữa bị khóa luôn đó.`
     );
   }
 
@@ -200,14 +200,14 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Xe có chiến dịch / FAM No (${campaignLabel}) nhưng chọn loại hình "${wc.claimType || MISSING_DATA_LABEL}" thay vì loại hình chiến dịch.`,
       'Đổi loại hình bảo hành sang Bảo hành chiến dịch và làm BCKT theo đúng bản tin chiến dịch.',
-      `Xe thuộc chiến dịch (${campaignLabel}) nhưng chọn sai loại hình bảo hành → đổi sang loại hình Chiến dịch và bổ sung BCKT theo bản tin.`
+      `Xe này có chiến dịch (${campaignLabel}), đổi qua loại hình Chiến dịch rồi làm BCKT theo bản tin giúp a nha.`
     );
   } else if (woUnappliedCampaigns.length > 0 && !isCampaignType(wc.claimType)) {
     add(
       'WC-03',
       SEVERITY.YELLOW,
       `Xe có ${woUnappliedCampaigns.length} chiến dịch chưa áp dụng trên WO (notAppliedProductServiceCampaignItem).`,
-      'Đối chiếu xem hư hỏng trên WC này có thuộc chiến dịch đang mở không; nếu có bắt buộc chọn loại hình Chiến dịch.'
+      'Check xem lỗi này có nằm trong chiến dịch đang mở không nha, có thì phải chọn loại hình Chiến dịch.'
     );
   } else if (!wc.claimType) {
     add('WC-03', SEVERITY.YELLOW, `Loại hình bảo hành: ${MISSING_DATA_LABEL}.`, 'Kiểm tra loại hình bảo hành và đối chiếu FAM No / chiến dịch của VIN.');
@@ -226,7 +226,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Phát hiện ${distinctRepairTypes.size} loại hình/nhóm công việc trộn trong cùng 1 WC.`,
       'Tách mỗi hư hỏng độc lập hoặc mỗi loại hình bảo hành thành 1 đề xuất WC riêng.',
-      'Tách riêng đề xuất: mỗi hư hỏng độc lập / mỗi loại hình bảo hành lập 1 WC riêng.'
+      'Hồ sơ đang gộp nhiều loại hình/lỗi chung 1 WC, tách riêng mỗi lỗi 1 WC giúp a nha.'
     );
   }
 
@@ -237,7 +237,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       'Thiếu mã phụ tùng chính (causal/main part code) dù đề xuất có phụ tùng.',
       'Chọn đúng mã phụ tùng hư hỏng chính trên WC.',
-      'Bổ sung/chọn đúng mã phụ tùng chính.'
+      'Chọn bổ sung đúng mã phụ tùng chính giúp a nha.'
     );
   }
   if (!wc.mainLaborCode && (wc.workOrderLineItems || []).length > 0) {
@@ -246,7 +246,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       'Thiếu mã công việc chính (main labor code).',
       'Chọn đúng mã công việc chính tương ứng phụ tùng thay/sửa.',
-      'Bổ sung/chọn đúng mã công việc chính.'
+      'Chọn bổ sung đúng mã công việc chính giúp a nha.'
     );
   }
 
@@ -256,7 +256,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       'WC-06',
       SEVERITY.YELLOW,
       `Mã CCC: ${MISSING_DATA_LABEL} hoặc chưa điền.`,
-      'Đối chiếu mã CCC khớp hiện tượng/nguyên nhân trên WO và BCKT.'
+      'Check lại mã CCC cho khớp hiện tượng trên WO với BCKT nha.'
     );
   }
 
@@ -284,7 +284,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Bảo hành chiến dịch chưa có file đính kèm (quyết toán có chữ ký, ảnh sau điều chỉnh/cập nhật phần mềm).',
         'Đính kèm quyết toán có chữ ký, ảnh hạng mục sau điều chỉnh và ảnh phụ tùng mới (nếu có).',
-        'Bổ sung hồ sơ chiến dịch: quyết toán có chữ ký, ảnh hạng mục sau điều chỉnh và ảnh phụ tùng mới (nếu có).'
+        'Thiếu hồ sơ chiến dịch (quyết toán đủ chữ ký, ảnh sau thay thế/cập nhật phần mềm), up bổ sung giúp a nha.'
       );
     } else {
       add(
@@ -302,7 +302,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Thiếu Báo cáo kỹ thuật (BCKT) đính kèm.',
         'Lập và đính kèm đầy đủ Báo cáo kỹ thuật (BCKT) trước khi duyệt.',
-        'Bổ sung Báo cáo kỹ thuật (BCKT).'
+        'Thiếu Báo cáo kỹ thuật (DTR/BCKT), tạo rồi đính kèm lên giúp a nha.'
       );
     }
     if (isDtcRelated && !hasDtcAttachment) {
@@ -311,7 +311,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Lỗi liên quan hệ thống điện / pin / có mã DTC nhưng thiếu Báo cáo DTC đọc tại thời điểm lỗi.',
         'Đính kèm báo cáo/ảnh chẩn đoán DTC đọc tại thời điểm lỗi (trước khi xóa lỗi), thấy rõ VIN và ngày giờ.',
-        'Bổ sung báo cáo DTC đọc tại thời điểm lỗi (trước khi xóa lỗi), có đầy đủ VIN và ngày giờ.'
+        'Thiếu file đọc lỗi DTC lúc chưa xóa lỗi (nhớ có đủ VIN với ngày giờ), up bổ sung lên giúp a nha.'
       );
     }
     if (attachments.length === 0) {
@@ -320,7 +320,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Không tìm thấy ảnh/video hiện tượng hoặc quyết toán đính kèm.',
         'Bổ sung quyết toán có chữ ký KH + ĐL và ảnh/video hiện tượng thấy thông tin xe.',
-        'Bổ sung quyết toán có chữ ký KH/ĐL và ảnh/video hiện tượng thể hiện thông tin xe.'
+        'Chưa thấy ảnh/video hiện tượng với quyết toán đủ chữ ký, up bổ sung lên giúp a nha.'
       );
     } else {
       add(
@@ -340,7 +340,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         `Ngày hoàn thành sửa chữa (${wc.serviceEndTime.toISOString().slice(0, 10)}) nằm ngoài hạn bảo hành (${wc.warrantyStartDate.toISOString().slice(0, 10)} – ${wc.warrantyEndDate.toISOString().slice(0, 10)}).`,
         'Kiểm tra lại hạn bảo hành của xe/phụ tùng hoặc chuyển sang hình thức phù hợp.',
-        'Xe hết hạn bảo hành tại ngày hoàn thành sửa chữa – kiểm tra lại chính sách/thời hạn bảo hành.'
+        'Xe này hết hạn bảo hành rồi, check lại ngày bảo hành giúp a nha.'
       );
     }
   } else {
@@ -359,7 +359,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Số ODO (${activeOdoForWarranty.toLocaleString('vi-VN')} km) vượt giới hạn bảo hành (${wc.warrantyExpirationMileage.toLocaleString('vi-VN')} km).`,
       'Kiểm tra lại điều kiện bảo hành theo km của xe/phụ tùng.',
-      `Xe vượt giới hạn km bảo hành (${activeOdoForWarranty} > ${wc.warrantyExpirationMileage} km).`
+      `Số km (${activeOdoForWarranty.toLocaleString('vi-VN')} km) vượt quá giới hạn bảo hành (${wc.warrantyExpirationMileage.toLocaleString('vi-VN')} km) rồi, check lại giúp a nha.`
     );
   }
 
@@ -381,7 +381,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO trên WC (${wc.odoWc} km) không khớp ODO trên WO (${wc.odoWo} km).`,
       `Đồng bộ lại số ODO giữa WC, WO và quyết toán (${wc.odoWo} km).`,
-      `Sửa số ODO trên WC (${wc.odoWc}) khớp với WO/quyết toán (${wc.odoWo}).`
+      `Số ODO trên WC (${wc.odoWc}) đang lệch với WO (${wc.odoWo}), sửa lại cho khớp giúp a nha.`
     );
   }
   const activeOdo = wc.odoWc ?? wc.odoWo;
@@ -391,7 +391,7 @@ export function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO hiện tại (${activeOdo} km) nhỏ hơn ODO lần vào xưởng trước (${wc.previousOdo} km).`,
       'Kiểm tra lại ảnh ODO thực tế và sửa đúng số ODO.',
-      `ODO (${activeOdo} km) nhỏ hơn lần vào xưởng trước (${wc.previousOdo} km) → kiểm tra và sửa lại.`
+      `Số ODO (${activeOdo} km) đang nhỏ hơn lần vào xưởng trước (${wc.previousOdo} km), check lại ảnh ODO rồi sửa lại nha.`
     );
   }
 

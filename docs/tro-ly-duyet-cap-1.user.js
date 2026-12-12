@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.4.0
-// @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), học & ghi nhớ lịch sử Cấp 2 trả về nhắc lần sau, xem ảnh/video DTR inline, AI gợi ý soi ảnh & PDF, đồng bộ App Điện thoại & soạn Zalo theo họ tên đầy đủ CVDV.
+// @version      1.4.1
+// @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), tự soi & nhắc ngay khi lỗi giống Cấp 2 từng trả về, xem ảnh/video DTR inline, AI gợi ý soi ảnh & PDF, soạn tin nhắn Zalo tự nhiên theo họ tên đầy đủ CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
 // @grant        GM_xmlhttpRequest
@@ -1948,31 +1948,31 @@ const QUICK_PHOTO_DEFECTS = Object.freeze({
       id: 'wc_missing_dtc_photo',
       ruleId: 'WC-07',
       label: 'Thiếu / mờ báo cáo DTC tại thời điểm lỗi (trước xóa lỗi, có VIN & ngày giờ)',
-      fixText: 'Bổ sung ảnh/file báo cáo DTC đọc tại thời điểm lỗi (trước khi xóa lỗi), thấy rõ VIN và ngày giờ.',
+      fixText: 'Bổ sung file/ảnh đọc lỗi DTC lúc chưa xóa lỗi (nhớ thấy rõ số VIN với ngày giờ) giúp a nha.',
     },
     {
       id: 'wc_blurry_defect_media',
       ruleId: 'WC-07',
       label: 'Ảnh/video hiện tượng lỗi mờ hoặc không thấy đồng thời thông tin xe',
-      fixText: 'Bổ sung ảnh/video hiện tượng lỗi rõ nét, thể hiện đồng thời thông tin xe (VIN/biển số) và lỗi.',
+      fixText: 'Chụp/quay lại hiện tượng lỗi cho rõ nét, thấy được biển số hoặc VIN xe giúp a nha.',
     },
     {
       id: 'wc_missing_settlement_sign',
       ruleId: 'WC-07',
       label: 'Quyết toán thiếu chữ ký khách hàng hoặc đại lý',
-      fixText: 'Bổ sung quyết toán có đầy đủ chữ ký khách hàng và đại lý.',
+      fixText: 'Quyết toán còn thiếu chữ ký khách hàng/đại lý, bổ sung ký đủ rồi up lại nha.',
     },
     {
       id: 'wc_missing_dtr_after_photo',
       ruleId: 'WC-08',
       label: 'DTR thiếu ảnh hạng mục sau thay thế / ảnh phiên bản phần mềm sau cập nhật',
-      fixText: 'Bổ sung ảnh hạng mục sau thay thế / ảnh phiên bản phần mềm sau cập nhật trên DTR.',
+      fixText: 'Bổ sung thêm ảnh sau khi thay thế hoặc ảnh phiên bản phần mềm sau cập nhật lên DTR giúp a nha.',
     },
     {
       id: 'wc_bad_odo_photo',
       ruleId: 'WC-10',
       label: 'Ảnh ODO mờ / chụp nhầm Trip A-B / không khớp WO',
-      fixText: 'Bổ sung ảnh ODO rõ nét (đúng ODO, không chụp Trip A/B) khớp với số ODO trên WO.',
+      fixText: 'Chụp lại ảnh ODO cho rõ nha (lưu ý đúng ODO chứ không phải Trip A/B, khớp với số trên WO).',
     },
   ],
   WT: [
@@ -1980,55 +1980,55 @@ const QUICK_PHOTO_DEFECTS = Object.freeze({
       id: 'wt_bad_odo_photo',
       ruleId: 'WT-05',
       label: 'Ảnh ODO không đạt (mờ / chụp Trip A-B / sai số ODO)',
-      fixText: 'Bổ sung ảnh ODO rõ nét, đúng số ODO (không chụp Trip A/B) khớp WO/biên bản.',
+      fixText: 'Chụp lại ảnh ODO cho rõ nha (đúng số ODO chứ không phải Trip A/B, khớp WO với biên bản).',
     },
     {
       id: 'wt_missing_3_signatures',
       ruleId: 'WT-11',
       label: 'Biên bản giao nhận thiếu đủ 3 chữ ký (KH – XDV – ĐV cứu hộ)',
-      fixText: 'Bổ sung biên bản giao nhận có đủ 3 chữ ký (khách hàng – XDV – đơn vị cứu hộ).',
+      fixText: 'Biên bản giao nhận chưa đủ 3 chữ ký (khách hàng, XDV với cứu hộ), bổ sung đủ rồi up lại nha.',
     },
     {
       id: 'wt_missing_rsa_photo',
       ruleId: 'WT-10',
       label: 'Thiếu ảnh sự vụ RSA (giờ tạo, mã RSA, xe, vị trí)',
-      fixText: 'Bổ sung ảnh sự vụ trên RSA thể hiện rõ giờ tạo, mã RSA, thông tin xe và vị trí.',
+      fixText: 'Bổ sung ảnh sự vụ trên app RSA thấy rõ giờ tạo, mã RSA, thông tin xe với vị trí nha.',
     },
     {
       id: 'wt_missing_gmaps_photo',
       ruleId: 'WT-10',
       label: 'Thiếu ảnh tuyến km Google Maps ngắn nhất',
-      fixText: 'Bổ sung ảnh đo km tuyến ngắn nhất trên Google Maps.',
+      fixText: 'Chụp bổ sung ảnh đo km tuyến ngắn nhất trên Google Maps về xưởng giúp a nha.',
     },
     {
       id: 'wt_missing_defect_media',
       ruleId: 'WT-10',
       label: 'Thiếu ảnh/video hiện trạng lỗi thấy đồng thời xe và lỗi',
-      fixText: 'Bổ sung ảnh/video hiện trạng lỗi thể hiện đồng thời thông tin xe và lỗi.',
+      fixText: 'Bổ sung ảnh/video hiện trạng lỗi thấy được thông tin xe với lỗi giúp a nha.',
     },
     {
       id: 'wt_missing_towing_arrival_photo',
       ruleId: 'WT-10',
       label: 'Thiếu ảnh xe trên xe cứu hộ hoặc ảnh về tới xưởng thấy nhận diện XDV',
-      fixText: 'Bổ sung ảnh/video xe nằm trên xe cứu hộ và ảnh xe về tới xưởng thấy nhận diện XDV.',
+      fixText: 'Bổ sung ảnh xe nằm trên xe cứu hộ với ảnh xe về tới xưởng thấy bảng hiệu xưởng mình nha.',
     },
     {
       id: 'wt_missing_extra_cost_proof',
       ruleId: 'WT-09',
       label: 'Thiếu ảnh chứng minh chi phí phát sinh (cẩu, kéo hầm, con lăn...)',
-      fixText: 'Bổ sung ảnh chứng minh chi phí phát sinh thể hiện thông tin xe và phương tiện/dụng cụ sử dụng.',
+      fixText: 'Bổ sung ảnh chứng minh chi phí phát sinh (cẩu/kéo/con lăn thấy rõ xe) giúp a nha.',
     },
     {
       id: 'wt_missing_delay_proof',
       ruleId: 'WT-06',
       label: 'Khách hẹn lùi giờ nhưng thiếu bằng chứng khách đồng ý (tin nhắn / ghi âm)',
-      fixText: 'Bổ sung bằng chứng khách đồng ý lùi giờ (ảnh tin nhắn/ghi âm), nếu không thì bỏ toàn bộ phụ phí D & E.',
+      fixText: 'Khách hẹn lùi giờ thì chụp tin nhắn hoặc file ghi âm khách đồng ý up lên nha, không có thì bỏ hết phụ phí ra.',
     },
     {
       id: 'wt_missing_vehicle_reg',
       ruleId: 'WT-10',
       label: 'Thiếu giấy tờ xe / ảnh đăng ký xe (bắt buộc với xe GSM, biển vàng)',
-      fixText: 'Bổ sung ảnh giấy tờ xe (đăng ký xe bắt buộc đối với xe GSM / biển vàng).',
+      fixText: 'Bổ sung ảnh giấy tờ/đăng ký xe nha (xe GSM với biển vàng bắt buộc phải có đăng ký xe).',
     },
   ],
 });
@@ -2878,7 +2878,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Quá hạn ${Math.abs(deadline.remainingDays)} ngày (${deadline.mode === 'resubmit' ? 'nộp lại ≤ 3 ngày, nguy cơ bị khóa' : 'nộp lần đầu ≤ 7 ngày'}).`,
       'Kiểm tra tình trạng khóa trên DMS và xử lý giải trình/nộp gấp.',
-      `Đề xuất quá hạn ${Math.abs(deadline.remainingDays)} ngày (giới hạn ${deadline.limitDays} ngày).`
+      `Hồ sơ bị trễ hạn ${Math.abs(deadline.remainingDays)} ngày rồi (quy định ${deadline.limitDays} ngày), check gấp kẻo bị khóa nha.`
     );
   } else if (deadline.isUrgent) {
     add(
@@ -2895,7 +2895,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Đã bị trả về ${deadline.rejectCount} lần (mỗi cấp tối đa 3 lần trả về).`,
       'Kiểm tra kỹ toàn bộ hồ sơ trước khi gửi lại để tránh bị khóa vĩnh viễn.',
-      `Đã chạm ngưỡng trả về (${deadline.rejectCount} lần) – kiểm tra kỹ toàn bộ lỗi trước khi nộp lại.`
+      `Hồ sơ bị trả về ${deadline.rejectCount} lần rồi, check kỹ hết lại nha kẻo nộp sai lần nữa bị khóa luôn đó.`
     );
   }
 
@@ -2912,14 +2912,14 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Xe có chiến dịch / FAM No (${campaignLabel}) nhưng chọn loại hình "${wc.claimType || MISSING_DATA_LABEL}" thay vì loại hình chiến dịch.`,
       'Đổi loại hình bảo hành sang Bảo hành chiến dịch và làm BCKT theo đúng bản tin chiến dịch.',
-      `Xe thuộc chiến dịch (${campaignLabel}) nhưng chọn sai loại hình bảo hành → đổi sang loại hình Chiến dịch và bổ sung BCKT theo bản tin.`
+      `Xe này có chiến dịch (${campaignLabel}), đổi qua loại hình Chiến dịch rồi làm BCKT theo bản tin giúp a nha.`
     );
   } else if (woUnappliedCampaigns.length > 0 && !isCampaignType(wc.claimType)) {
     add(
       'WC-03',
       SEVERITY.YELLOW,
       `Xe có ${woUnappliedCampaigns.length} chiến dịch chưa áp dụng trên WO (notAppliedProductServiceCampaignItem).`,
-      'Đối chiếu xem hư hỏng trên WC này có thuộc chiến dịch đang mở không; nếu có bắt buộc chọn loại hình Chiến dịch.'
+      'Check xem lỗi này có nằm trong chiến dịch đang mở không nha, có thì phải chọn loại hình Chiến dịch.'
     );
   } else if (!wc.claimType) {
     add('WC-03', SEVERITY.YELLOW, `Loại hình bảo hành: ${MISSING_DATA_LABEL}.`, 'Kiểm tra loại hình bảo hành và đối chiếu FAM No / chiến dịch của VIN.');
@@ -2938,7 +2938,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Phát hiện ${distinctRepairTypes.size} loại hình/nhóm công việc trộn trong cùng 1 WC.`,
       'Tách mỗi hư hỏng độc lập hoặc mỗi loại hình bảo hành thành 1 đề xuất WC riêng.',
-      'Tách riêng đề xuất: mỗi hư hỏng độc lập / mỗi loại hình bảo hành lập 1 WC riêng.'
+      'Hồ sơ đang gộp nhiều loại hình/lỗi chung 1 WC, tách riêng mỗi lỗi 1 WC giúp a nha.'
     );
   }
 
@@ -2949,7 +2949,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       'Thiếu mã phụ tùng chính (causal/main part code) dù đề xuất có phụ tùng.',
       'Chọn đúng mã phụ tùng hư hỏng chính trên WC.',
-      'Bổ sung/chọn đúng mã phụ tùng chính.'
+      'Chọn bổ sung đúng mã phụ tùng chính giúp a nha.'
     );
   }
   if (!wc.mainLaborCode && (wc.workOrderLineItems || []).length > 0) {
@@ -2958,7 +2958,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       'Thiếu mã công việc chính (main labor code).',
       'Chọn đúng mã công việc chính tương ứng phụ tùng thay/sửa.',
-      'Bổ sung/chọn đúng mã công việc chính.'
+      'Chọn bổ sung đúng mã công việc chính giúp a nha.'
     );
   }
 
@@ -2968,7 +2968,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       'WC-06',
       SEVERITY.YELLOW,
       `Mã CCC: ${MISSING_DATA_LABEL} hoặc chưa điền.`,
-      'Đối chiếu mã CCC khớp hiện tượng/nguyên nhân trên WO và BCKT.'
+      'Check lại mã CCC cho khớp hiện tượng trên WO với BCKT nha.'
     );
   }
 
@@ -2996,7 +2996,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Bảo hành chiến dịch chưa có file đính kèm (quyết toán có chữ ký, ảnh sau điều chỉnh/cập nhật phần mềm).',
         'Đính kèm quyết toán có chữ ký, ảnh hạng mục sau điều chỉnh và ảnh phụ tùng mới (nếu có).',
-        'Bổ sung hồ sơ chiến dịch: quyết toán có chữ ký, ảnh hạng mục sau điều chỉnh và ảnh phụ tùng mới (nếu có).'
+        'Thiếu hồ sơ chiến dịch (quyết toán đủ chữ ký, ảnh sau thay thế/cập nhật phần mềm), up bổ sung giúp a nha.'
       );
     } else {
       add(
@@ -3014,7 +3014,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Thiếu Báo cáo kỹ thuật (BCKT) đính kèm.',
         'Lập và đính kèm đầy đủ Báo cáo kỹ thuật (BCKT) trước khi duyệt.',
-        'Bổ sung Báo cáo kỹ thuật (BCKT).'
+        'Thiếu Báo cáo kỹ thuật (DTR/BCKT), tạo rồi đính kèm lên giúp a nha.'
       );
     }
     if (isDtcRelated && !hasDtcAttachment) {
@@ -3023,7 +3023,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Lỗi liên quan hệ thống điện / pin / có mã DTC nhưng thiếu Báo cáo DTC đọc tại thời điểm lỗi.',
         'Đính kèm báo cáo/ảnh chẩn đoán DTC đọc tại thời điểm lỗi (trước khi xóa lỗi), thấy rõ VIN và ngày giờ.',
-        'Bổ sung báo cáo DTC đọc tại thời điểm lỗi (trước khi xóa lỗi), có đầy đủ VIN và ngày giờ.'
+        'Thiếu file đọc lỗi DTC lúc chưa xóa lỗi (nhớ có đủ VIN với ngày giờ), up bổ sung lên giúp a nha.'
       );
     }
     if (attachments.length === 0) {
@@ -3032,7 +3032,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         'Không tìm thấy ảnh/video hiện tượng hoặc quyết toán đính kèm.',
         'Bổ sung quyết toán có chữ ký KH + ĐL và ảnh/video hiện tượng thấy thông tin xe.',
-        'Bổ sung quyết toán có chữ ký KH/ĐL và ảnh/video hiện tượng thể hiện thông tin xe.'
+        'Chưa thấy ảnh/video hiện tượng với quyết toán đủ chữ ký, up bổ sung lên giúp a nha.'
       );
     } else {
       add(
@@ -3052,7 +3052,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
         SEVERITY.RED,
         `Ngày hoàn thành sửa chữa (${wc.serviceEndTime.toISOString().slice(0, 10)}) nằm ngoài hạn bảo hành (${wc.warrantyStartDate.toISOString().slice(0, 10)} – ${wc.warrantyEndDate.toISOString().slice(0, 10)}).`,
         'Kiểm tra lại hạn bảo hành của xe/phụ tùng hoặc chuyển sang hình thức phù hợp.',
-        'Xe hết hạn bảo hành tại ngày hoàn thành sửa chữa – kiểm tra lại chính sách/thời hạn bảo hành.'
+        'Xe này hết hạn bảo hành rồi, check lại ngày bảo hành giúp a nha.'
       );
     }
   } else {
@@ -3071,7 +3071,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `Số ODO (${activeOdoForWarranty.toLocaleString('vi-VN')} km) vượt giới hạn bảo hành (${wc.warrantyExpirationMileage.toLocaleString('vi-VN')} km).`,
       'Kiểm tra lại điều kiện bảo hành theo km của xe/phụ tùng.',
-      `Xe vượt giới hạn km bảo hành (${activeOdoForWarranty} > ${wc.warrantyExpirationMileage} km).`
+      `Số km (${activeOdoForWarranty.toLocaleString('vi-VN')} km) vượt quá giới hạn bảo hành (${wc.warrantyExpirationMileage.toLocaleString('vi-VN')} km) rồi, check lại giúp a nha.`
     );
   }
 
@@ -3093,7 +3093,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO trên WC (${wc.odoWc} km) không khớp ODO trên WO (${wc.odoWo} km).`,
       `Đồng bộ lại số ODO giữa WC, WO và quyết toán (${wc.odoWo} km).`,
-      `Sửa số ODO trên WC (${wc.odoWc}) khớp với WO/quyết toán (${wc.odoWo}).`
+      `Số ODO trên WC (${wc.odoWc}) đang lệch với WO (${wc.odoWo}), sửa lại cho khớp giúp a nha.`
     );
   }
   const activeOdo = wc.odoWc ?? wc.odoWo;
@@ -3103,7 +3103,7 @@ function evaluateWcClaim(wc, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO hiện tại (${activeOdo} km) nhỏ hơn ODO lần vào xưởng trước (${wc.previousOdo} km).`,
       'Kiểm tra lại ảnh ODO thực tế và sửa đúng số ODO.',
-      `ODO (${activeOdo} km) nhỏ hơn lần vào xưởng trước (${wc.previousOdo} km) → kiểm tra và sửa lại.`
+      `Số ODO (${activeOdo} km) đang nhỏ hơn lần vào xưởng trước (${wc.previousOdo} km), check lại ảnh ODO rồi sửa lại nha.`
     );
   }
 
@@ -3468,14 +3468,14 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
   // WT-01: Mã RSA 12 ký tự & RSA tạo bù
   const expectedRsaLen = Number(config?.wt?.rsaCodeLength ?? 12);
   if (!wt.rsaCode) {
-    add('WT-01', SEVERITY.RED, `Mã RSA: ${MISSING_DATA_LABEL}.`, 'Bổ sung mã RSA (12 ký tự) khớp VIN và biển số.', 'Bổ sung mã RSA (12 ký tự) khớp VIN/biển số.');
+    add('WT-01', SEVERITY.RED, `Mã RSA: ${MISSING_DATA_LABEL}.`, 'Bổ sung mã RSA (12 ký tự) khớp VIN và biển số.', 'Thiếu mã RSA (12 ký tự), bổ sung đúng mã khớp VIN với biển số nha.');
   } else if (wt.rsaCode.length !== expectedRsaLen) {
     add(
       'WT-01',
       SEVERITY.RED,
       `Mã RSA "${wt.rsaCode}" có ${wt.rsaCode.length} ký tự (chuẩn ${expectedRsaLen} ký tự).`,
       'Kiểm tra và nhập đúng mã RSA 12 ký tự khớp VIN và biển số.',
-      `Kiểm tra lại mã RSA "${wt.rsaCode}" (chuẩn 12 ký tự, khớp VIN/biển số).`
+      `Mã RSA "${wt.rsaCode}" bị sai số ký tự (chuẩn 12 ký tự), check sửa lại cho khớp xe nha.`
     );
   }
   if (wt.plateMatchesAsset === false) {
@@ -3484,7 +3484,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Biển số xe trên WT KHÔNG khớp hồ sơ xe trên hệ thống (plateMatchesAsset = false).',
       'Kiểm tra và chỉnh lại biển số / VIN khớp đúng hồ sơ xe.',
-      'Biển số xe trên WT không khớp hồ sơ xe (VIN) → kiểm tra và sửa lại.'
+      'Biển số xe trên WT đang lệch với hồ sơ xe (VIN), check sửa lại giúp a nha.'
     );
   }
   if (/tạo bù|tao_?bu|backfill/i.test(`${wt.costNote} ${wt.towingReason} ${wt.customerNote}`)) {
@@ -3494,7 +3494,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
         SEVERITY.RED,
         'RSA tạo bù nhưng ô "Khách hàng ghi chú" thiếu từ khóa "RSA tạo bù".',
         'Bổ sung đúng cụm từ "RSA tạo bù" vào ô Khách hàng ghi chú và đính kèm ảnh CSKH VF xác nhận.',
-        'Bổ sung từ khóa "RSA tạo bù" vào ô Khách hàng ghi chú và ảnh CSKH VF xác nhận.'
+        'RSA tạo bù thì ghi rõ chữ "RSA tạo bù" vô ô Khách hàng ghi chú với kèm ảnh CSKH VinFast xác nhận nha.'
       );
     }
   }
@@ -3515,7 +3515,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       `Km khai DMS (${wt.kmDms} km) cao hơn Google Maps (${manualGmapsKm} km) là +${kmCheck.diffPercent.toFixed(1)}% (vượt ±${kmTolerance}%).`,
       `Sửa km tính phí thành B = ${kmCheck.recommendedB} km (không chấp nhận lý do đường sửa/đi vòng).`,
-      `Km Google Maps ${manualGmapsKm} km, WT khai ${wt.kmDms} km → sửa B = ${kmCheck.recommendedB}, tính lại CPCH.`
+      `Đo Google Maps có ${manualGmapsKm} km mà WT đang khai ${wt.kmDms} km, sửa lại thành ${kmCheck.recommendedB} km rồi tính lại tiền cứu hộ giúp a nha (cấp 2 không duyệt lý do đi vòng đâu).`
     );
   } else if (kmCheck.status === 'UNDER_CLAIMED') {
     add(
@@ -3543,7 +3543,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Có đại lý gần hơn nhưng ô "Nguyên nhân cứu hộ" thiếu ghi chú "+ĐL gần nhất x km".',
       'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.',
-      'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.'
+      'Có đại lý khác gần hơn thì ghi thêm "+ĐL gần nhất x km" vô ô Nguyên nhân cứu hộ nha.'
     );
   }
 
@@ -3561,7 +3561,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Xe GSM / biển vàng doanh nghiệp KHÔNG được áp dụng miễn phí kích bình 12V và kéo xe hết pin.',
       'Kiểm tra đăng ký xe (chỉ trừ xe biển trắng cho khách thuê); không duyệt miễn phí nếu là xe dịch vụ/biển vàng.',
-      'Xe GSM / biển vàng doanh nghiệp không được miễn phí kéo hết pin / kích bình 12V (WT-04).'
+      'Xe GSM/biển vàng doanh nghiệp không được miễn phí kéo hết pin với kích bình 12V, check lại đăng ký xe giúp a nha.'
     );
   }
 
@@ -3572,7 +3572,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO trên WT (${wt.odoWt} km) không khớp ODO trên WO (${wt.odoWo} km).`,
       `Sửa lại ODO khớp với ảnh ODO thực tế và WO (${wt.odoWo} km).`,
-      `Sửa ODO trên WT (${wt.odoWt}) khớp WO/ảnh ODO (${wt.odoWo}).`
+      `Số ODO trên WT (${wt.odoWt}) lệch với WO (${wt.odoWo}), sửa lại cho khớp ảnh ODO giúp a nha.`
     );
   }
   const activeOdo = wt.odoWt ?? wt.odoWo;
@@ -3582,7 +3582,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO (${activeOdo} km) nhỏ hơn ODO lần vào xưởng trước (${wt.previousOdo} km).`,
       'Kiểm tra lại ảnh ODO (đảm bảo không chụp nhầm Trip A/B).',
-      `Kiểm tra lại ảnh ODO (số hiện tại ${activeOdo} nhỏ hơn lần trước ${wt.previousOdo}, lưu ý không chụp Trip A/B).`
+      `Số ODO (${activeOdo} km) nhỏ hơn lần vào xưởng trước (${wt.previousOdo} km), check lại ảnh ODO kẻo chụp nhầm Trip A/B nha.`
     );
   }
 
@@ -3625,7 +3625,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
     const hasDelayProof = Boolean(context.hasCustomerDelayProof);
     if (!hasDelayProof) {
       arrivalPassed = false;
-      const isAbnormalGap = actualMinutes >= 1440; // >= 24 giờ: rất dễ là nhập nhầm ngày/tháng trên DMS
+      const isAbnormalGap = actualMinutes >= 1440;
       const durText = formatDurationVi(actualMinutes);
 
       if (claimedSurcharges.length > 0) {
@@ -3636,7 +3636,9 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
           isAbnormalGap
             ? `Kiểm tra lại ngày/giờ tạo RSA & CHV tới trên DMS; nếu thực tế trễ giờ thì bỏ toàn bộ phụ phí (${claimedSurcharges.join(', ')}) hoặc bổ sung bằng chứng khách đồng ý lùi giờ.`
             : `Bỏ toàn bộ phụ phí (${claimedSurcharges.join(', ')}) (D = 1, E = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.`,
-          `CHV tới nơi sau ${durText} > ${allowedMinutes}p cho phép${timePairText} nhưng vẫn tính phụ phí (${claimedSurcharges.join(', ')}) → bỏ toàn bộ phụ phí${isAbnormalGap ? ' (hoặc kiểm tra lại ngày/giờ nhập nhầm trên DMS)' : ' hoặc bổ sung bằng chứng khách đồng ý lùi giờ'}.`
+          isAbnormalGap
+            ? `Giờ tạo RSA với giờ CHV tới đang lệch tận ${durText} mà còn tính phụ phí ${claimedSurcharges.join(', ')}, check lại xem có nhập nhầm ngày không nha, còn nếu tới trễ thật thì bỏ phụ phí ra giúp a.`
+            : `CHV tới trễ ${actualMinutes} phút (quy định ${allowedMinutes} phút) mà vẫn tính phụ phí ${claimedSurcharges.join(', ')}, bỏ phụ phí ra giúp a nha (nếu khách hẹn lùi giờ thì chụp tin nhắn đính kèm lên).`
         );
       } else if (isAbnormalGap) {
         add(
@@ -3685,10 +3687,10 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       : { cpch: null, missingA1: false };
 
   if (wt.pullFee > Number(config?.wt?.pricing?.maxPullFeeVnd ?? 1000000)) {
-    add('WT-07', SEVERITY.RED, `Phí kéo xe (${wt.pullFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 1.000.000đ.`, 'Giảm phí kéo xe ≤ 1.000.000đ.', 'Điều chỉnh phí kéo xe ≤ 1.000.000đ.');
+    add('WT-07', SEVERITY.RED, `Phí kéo xe (${wt.pullFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 1.000.000đ.`, 'Giảm phí kéo xe ≤ 1.000.000đ.', 'Phí kéo xe đang quá mức tối đa 1 triệu, chỉnh lại ≤ 1 triệu giúp a nha.');
   }
   if (wt.craneFee > Number(config?.wt?.pricing?.maxCraneFeeVnd ?? 3000000)) {
-    add('WT-07', SEVERITY.RED, `Phí cẩu xe (${wt.craneFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 3.000.000đ.`, 'Giảm phí cẩu xe ≤ 3.000.000đ.', 'Điều chỉnh phí cẩu xe ≤ 3.000.000đ.');
+    add('WT-07', SEVERITY.RED, `Phí cẩu xe (${wt.craneFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 3.000.000đ.`, 'Giảm phí cẩu xe ≤ 3.000.000đ.', 'Phí cẩu xe đang quá mức tối đa 3 triệu, chỉnh lại ≤ 3 triệu giúp a nha.');
   }
 
   if (cpchResult.missingA1) {
@@ -3707,7 +3709,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
         SEVERITY.RED,
         `Số tiền XDV đề xuất (${wt.totalAmount.toLocaleString('vi-VN')}đ) lệch ${diff.toLocaleString('vi-VN')}đ so với CPCH tính đúng (${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT).`,
         `Sửa lại tổng CPCH trước VAT thành ${cpchResult.cpch.toLocaleString('vi-VN')}đ (${cpchResult.noteFormula}).`,
-        `Tính lại CPCH đúng = ${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT (${cpchResult.noteFormula}), hiện đề xuất ${wt.totalAmount.toLocaleString('vi-VN')}đ.`
+        `Tiền cứu hộ trước VAT đang khai ${wt.totalAmount.toLocaleString('vi-VN')}đ, tính đúng là ${cpchResult.cpch.toLocaleString('vi-VN')}đ (${cpchResult.noteFormula}), sửa lại giúp a nha.`
       );
     }
   }
@@ -3727,7 +3729,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Ghi chú có nhắc con lăn nhưng ô chi phí con lăn đang bằng 0 (nghi nhập sai ô như ca WT-26-09-0013).',
       'Kiểm tra và nhập chi phí con lăn (100.000đ/cái) vào đúng ô Con lăn.',
-      'Nhập chi phí con lăn (100k/cái) vào đúng ô Con lăn.'
+      'Tiền con lăn (100k/cái) đang nhập sai ô, nhập lại vô đúng ô Con lăn giúp a nha.'
     );
   }
 
@@ -3739,7 +3741,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Có khoản chi phí câu bình (không nằm trong danh mục được phép, dễ bị cấp 2 từ chối như ca WT-26-08-0002).',
       'Loại bỏ chi phí câu bình khỏi đề xuất WT.',
-      'Loại bỏ chi phí câu bình khỏi đề xuất (không được cấp 2 duyệt).'
+      'Bỏ khoản câu bình ra giúp a nha, khoản này cấp 2 không duyệt đâu.'
     );
   }
 
@@ -3753,7 +3755,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Không đọc được file ảnh/video đính kèm nào trên WT (cần đủ 9 mục bắt buộc).',
       'Bổ sung đủ 9 mục ảnh/video và biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).',
-      'Bổ sung đầy đủ 9 mục ảnh/video cứu hộ và biên bản giao nhận đủ 3 chữ ký.'
+      'Chưa thấy up ảnh/video cứu hộ với biên bản giao nhận đủ 3 chữ ký, up bổ sung lên giúp a nha.'
     );
   } else {
     const presentDocTypes = new Set(attachments.map((a) => a.docType).filter(Boolean));
@@ -3773,7 +3775,7 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
           SEVERITY.RED,
           `Thiếu ảnh/video ở ${missingSlots.length} mục bắt buộc trên DMS: ${missingSlots.join(', ')}.`,
           `Bổ sung ảnh/video cho các mục còn thiếu: ${missingSlots.join(', ')}.`,
-          `Bổ sung ảnh/video còn thiếu: ${missingSlots.join(', ')}.`
+          `Còn thiếu: ${missingSlots.join(', ')}, up bổ sung lên giúp a nha.`
         );
       }
     }
@@ -3816,18 +3818,23 @@ function evaluateWtClaim(wt, context = {}, config = {}) {
 
 // === src/tier2-memory.js ===
 /**
- * Module "🧠 Sổ tay kinh nghiệm Cấp 2 trả về" (Tier-2 Return Memory & Reminder Engine)
+ * Module "🧠 Tự soi giống Cấp 2 trả về & Sổ tay ghi nhớ" (Tier-2 Return Memory & Reminder Engine)
  *
  * Chức năng:
  * 1. Trích xuất toàn bộ lượt Cấp 2 / HO / BHTC / Hậu kiểm trả về hoặc khóa từ WC (approvalHistory) & WT (approvalDetails).
- * 2. Tự động rút kinh nghiệm (Auto-Learn) từ lịch sử cấp 2 trả về vào danh sách ghi nhớ bền vững (localStorage).
- * 3. Cho phép người duyệt ghim/sửa/bật/tắt/thêm bài học ghi nhớ bằng tay (chọn mức 🟡 Nhắc kiểm tra tay hoặc 🔴 Chặn bắt sửa).
- * 4. Tự động đối chiếu Sổ tay ghi nhớ lên từng hồ sơ WC & WT mới chờ duyệt cấp 1 để nhắc trước khi duyệt (tránh rớt cấp 2 lặp lại).
- * 5. Truyền các bài học ghi nhớ liên quan sang prompt của 🤖 AI soi ảnh & PDF (Gemini) để AI soi kỹ các bẫy cấp 2 hay bắt bẻ.
+ * 2. Tự động rút kinh nghiệm (Auto-Learn) từ lịch sử cấp 2 trả về (chạy ngầm luôn khi quét chờ cấp 1 hoặc khi bấm quét thủ công).
+ * 3. Chỉ nhắc KHI hồ sơ đang chờ cấp 1 THẬT SỰ có dấu hiệu sai / rủi ro giống các lần bị Cấp 2 trả về (không spam nhắc chung chung).
+ * 4. Ngôn ngữ nhắc tự nhiên, gần gũi, nối thẳng vào bảng WC/WT, tin nhắn Zalo nhắc CVDV và prompt AI soi ảnh Gemini.
  */
 
+// Các từ khóa quá chung chung không dùng một mình để tự kích hoạt cảnh báo (tránh báo oan trên hồ sơ sạch)
+const GENERIC_STOP_KEYWORDS = new Set([
+  'ảnh', 'video', 'file', 'km', 'hồ sơ', 'xe', 'lỗi', 'dtr', 'bckt', 'wc', 'wt', 'wo',
+]);
+
 /**
- * Bộ bài học kinh nghiệm thực tế S42001 đã bị cấp 2 trả về (khởi tạo mặc định trong Sổ tay ghi nhớ).
+ * Bộ bài học kinh nghiệm thực tế S42001 đã bị cấp 2 trả về (khởi tạo mặc định).
+ * Không bật alwaysRemind tràn lan – chỉ tự kích hoạt khi hồ sơ đang chờ cấp 1 có dấu hiệu sai tương tự.
  */
 function createDefaultSeededMemories() {
   return [
@@ -3835,10 +3842,11 @@ function createDefaultSeededMemories() {
       id: 'seed_wc_campaign_cang_i',
       source: 'seed',
       entityType: 'WC',
-      title: 'Càng chữ I / Chiến dịch cải tiến: bắt buộc chọn đúng loại hình Chiến dịch',
-      keywords: ['càng chữ i', 'cang chu i', 'chiến dịch', 'fam', 'service_campaign', 'continuous_improvement'],
+      title: 'Sai loại hình bảo hành (như vụ càng chữ I)',
+      triggerRuleIds: ['WC-03'],
+      keywords: ['càng chữ i', 'cang chu i', 'chiến dịch cải tiến', 'fam'],
       alwaysRemind: false,
-      reminderText: 'Xe thuộc chiến dịch / cải tiến liên tục (như càng chữ I) bắt buộc chọn loại hình Chiến dịch + làm BCKT theo bản tin (bài học BHTC trả về kẹt WCS-26-11-0001).',
+      reminderText: 'Xe thuộc chiến dịch (như mấy ca càng chữ I đợt trước) phải chọn loại hình Chiến dịch với làm BCKT theo bản tin nha, để bảo hành khác là bị cấp 2 hậu kiểm trả về kẹt bảng kê đó.',
       severity: 'yellow',
       enabled: true,
       hitCount: 3,
@@ -3852,10 +3860,11 @@ function createDefaultSeededMemories() {
       id: 'seed_wc_dtc_time_of_fault',
       source: 'seed',
       entityType: 'WC',
-      title: 'Lỗi điện / Pin / có mã DTC: bắt buộc đính kèm báo cáo DTC tại thời điểm lỗi',
-      keywords: ['dtc', 'pin', 'bms', 'điện', 'báo lỗi', 'cảm biến', 'động cơ', 'hv_battery', 'pdu', 'sạc'],
+      title: 'Thiếu báo cáo DTC tại thời điểm lỗi',
+      triggerRuleIds: ['WC-07'],
+      keywords: ['thiếu báo cáo dtc', 'chưa có dtc'],
       alwaysRemind: false,
-      reminderText: 'Kiểm tra kỹ file báo cáo DTC đọc TẠI THỜI ĐIỂM LỖI (trước khi xóa lỗi), phải thấy rõ số VIN và ngày giờ đọc lỗi.',
+      reminderText: 'Lỗi có mã DTC nhớ đính kèm file đọc lỗi DTC lúc chưa xóa lỗi (thấy rõ VIN với ngày giờ) nha, đợt trước bị cấp 2 trả về lỗi này rồi.',
       severity: 'yellow',
       enabled: true,
       hitCount: 1,
@@ -3869,10 +3878,11 @@ function createDefaultSeededMemories() {
       id: 'seed_wt_late_no_surcharge',
       source: 'seed',
       entityType: 'WT',
-      title: 'WT không đạt thời gian tiếp cận: tuyệt đối bỏ hết phụ phí (E=1, D=1)',
-      keywords: [],
-      alwaysRemind: true,
-      reminderText: 'Đối chiếu giờ tạo RSA & giờ CHV tới trên ảnh RSA App: nếu trễ > thời gian cho phép mà KHÔNG có bằng chứng khách đồng ý lùi giờ → phải bỏ toàn bộ phụ phí điều phối (15%), cao điểm, đêm, lễ (đã từng bị HO khóa 9 ca WT).',
+      title: 'CHV tới trễ nhưng vẫn tính phụ phí',
+      triggerRuleIds: ['WT-06'],
+      keywords: ['hẹn lùi giờ', 'lùi giờ', 'khách hẹn'],
+      alwaysRemind: false,
+      reminderText: 'Ca nào CHV tới trễ giờ quy định thì bỏ hết phụ phí (điều phối, cao điểm, đêm, lễ) nha, trừ khi có ảnh tin nhắn/ghi âm khách đồng ý lùi giờ – lỗi này S42001 từng bị cấp 2 trả về khóa tới 9 ca rồi.',
       severity: 'yellow',
       enabled: true,
       hitCount: 9,
@@ -3886,10 +3896,11 @@ function createDefaultSeededMemories() {
       id: 'seed_wt_km_gmaps_shortest',
       source: 'seed',
       entityType: 'WT',
-      title: 'WT đo lại km Google Maps tuyến ngắn nhất (không nhận lý do đi vòng/đường sửa)',
-      keywords: [],
-      alwaysRemind: true,
-      reminderText: 'Luôn bấm link Google Maps kiểm tra tuyến ngắn nhất 1 chiều (lệch > +2% là bị HO trả về/khóa, không chấp nhận lý do đường sửa/đi vòng; kiểm tra kỹ tránh nhầm xã trùng tên như Tân Quới Vĩnh Long vs Tân Long Đồng Tháp).',
+      title: 'Khai km cao hơn Google Maps / nhầm địa chỉ xã',
+      triggerRuleIds: ['WT-02', 'WT-03', 'WT-07'],
+      keywords: ['đi vòng', 'đường sửa', 'sửa đường', 'cầu hư', 'lộ hư', 'tân quới', 'tân long'],
+      alwaysRemind: false,
+      reminderText: 'Đo lại Google Maps tuyến ngắn nhất 1 chiều rồi chốt đúng số km nha, cấp 2 không chấp nhận lý do đi vòng/đường sửa đâu (kiểm tra luôn địa chỉ kẻo nhầm xã trùng tên như Tân Quới Vĩnh Long với Tân Long Đồng Tháp).',
       severity: 'yellow',
       enabled: true,
       hitCount: 6,
@@ -3903,10 +3914,11 @@ function createDefaultSeededMemories() {
       id: 'seed_wt_roller_jump_odo',
       source: 'seed',
       entityType: 'WT',
-      title: 'WT chú ý ô Con lăn, bỏ phí Câu bình & soi kỹ ảnh ODO (tránh Trip A/B)',
-      keywords: ['con lăn', 'câu bình', 'kích bình', 'odo', '12v'],
+      title: 'Con lăn nhập sai ô / tính phí câu bình / ảnh ODO không đạt',
+      triggerRuleIds: ['WT-05', 'WT-08', 'WT-09'],
+      keywords: ['con lăn', 'câu bình', 'kích bình'],
       alwaysRemind: false,
-      reminderText: 'Con lăn (100k/cái) phải nhập đúng ô Con lăn + có ảnh chứng minh; KHÔNG tính chi phí câu bình (dễ bị HO từ chối); soi kỹ ảnh ODO tránh chụp nhầm Trip A/B.',
+      reminderText: 'Con lăn (100k/cái) nhớ nhập đúng ô Con lăn có ảnh kèm theo, bỏ khoản câu bình ra nha (cấp 2 từ chối đó), với soi kỹ ảnh ODO kẻo chụp nhầm Trip A/B.',
       severity: 'yellow',
       enabled: true,
       hitCount: 4,
@@ -3917,6 +3929,49 @@ function createDefaultSeededMemories() {
       updatedAt: '2026-12-01T00:00:00.000Z',
     },
   ];
+}
+
+/**
+ * Kiểm tra 1 bản ghi danh sách WC thô từ DMS có dấu hiệu từng bị Cấp 2 trả về / hậu kiểm / khóa không.
+ */
+function isWcTier2Candidate(raw, cutoffDate = null) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (cutoffDate) {
+    const dtStr = raw.updatedAt || raw.submitedAt || raw.submittedAt || raw.createdAt || raw.claimDate;
+    if (dtStr) {
+      const dt = new Date(dtStr);
+      if (!Number.isNaN(dt.getTime()) && dt < cutoffDate) return false;
+    }
+  }
+  const status = String(raw.status || raw.claimStatus || raw.approvalStatus || '').toUpperCase();
+  if (/(LEVEL_?2_RETURN|LEVEL_?2_REJECT|REJECT|RETURN|DECLIN|LOCK|CANCEL|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) {
+    return true;
+  }
+  if (Number(raw.isResubmissionLocked || 0) > 0 || raw.isResubmissionLocked === true) return true;
+  if (Number(raw.isAudit || 0) > 0 || raw.isAudit === true) return true;
+  if (raw.reason && String(raw.reason).trim()) return true;
+  if (Number(raw.approvalSequence || 0) >= 2 && status !== 'APPROVED') return true;
+  return false;
+}
+
+/**
+ * Kiểm tra 1 bản ghi danh sách WT thô từ DMS có dấu hiệu từng bị Cấp 2 trả về / khóa không.
+ */
+function isWtTier2Candidate(raw, cutoffDate = null) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (cutoffDate) {
+    const dtStr = raw.updatedAt || raw.submitAt || raw.submittedAt || raw.createdAt;
+    if (dtStr) {
+      const dt = new Date(dtStr);
+      if (!Number.isNaN(dt.getTime()) && dt < cutoffDate) return false;
+    }
+  }
+  const status = String(raw.status || raw.towingStatus || raw.approvalStatus || '').toUpperCase();
+  if (status === 'LEVEL_2_RETURNED') return true;
+  if (Number(raw.level2ReturnCount || 0) > 0) return true;
+  if (Boolean(raw.isSubmissionLocked)) return true;
+  if (/(LEVEL_?2|REJECT|LOCK|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) return true;
+  return false;
 }
 
 /**
@@ -3933,18 +3988,15 @@ function isTier2RejectionHistoryItem(h, rec = {}) {
   const commentStr = String(h.comment ?? '').toLowerCase();
   const recStatusStr = String(rec.status ?? '').toLowerCase();
 
-  // Trạng thái enum rõ ràng trên VinFast DMS: LEVEL_2_RETURNED / LEVEL_2_REJECTED / AUDIT_RETURNED
   if (/level_?2_(return|reject)|tier_?2_(return|reject)|audit_(return|reject)/i.test(`${actionStr} ${statusStr}`)) {
     return true;
   }
 
-  // Hành động trả về / từ chối / khóa
   const isRejectAction = /(reject|return|declin|lock|cancel|trả về|từ chối|khóa|hậu kiểm)/i.test(
     `${actionStr} ${statusStr}`
   );
   if (!isRejectAction) return false;
 
-  // Bỏ qua trả về rõ ràng ở cấp 1 (trừ khi comment nhắc BHTC / VF / hậu kiểm)
   const isExplicitLevel1 =
     (/level_?1_return/i.test(`${actionStr} ${statusStr}`) || levelStr === '1') &&
     !/(bhtc|hậu kiểm|hau_?kiem|vinfast|vf\b|ho\b|cấp 2)/i.test(`${actorStr} ${commentStr}`);
@@ -3979,36 +4031,44 @@ function matchTier2KeywordGroup(comment, config = {}) {
 }
 
 /**
- * Gợi ý danh sách từ khóa tự động từ comment cấp 2 + thông tin hồ sơ (tên phụ tùng / nguyên nhân cứu hộ).
+ * Gợi ý từ khóa đặc thù (lọc bỏ từ quá chung chung) từ comment cấp 2 + tên phụ tùng/nguyên nhân cứu hộ.
  */
 function suggestKeywordsFromEvent(ev, matchedGroup = null) {
   const kws = new Set();
+  const addSafe = (raw) => {
+    const k = String(raw || '').trim().toLowerCase();
+    if (k.length >= 3 && !GENERIC_STOP_KEYWORDS.has(k)) kws.add(k);
+  };
+
   if (matchedGroup && Array.isArray(matchedGroup.keywords)) {
-    for (const k of matchedGroup.keywords.slice(0, 6)) {
-      if (k) kws.add(String(k).toLowerCase());
-    }
+    for (const k of matchedGroup.keywords.slice(0, 6)) addSafe(k);
   }
-  const partOrCause = String(ev.contextHint || '').trim().toLowerCase();
+  const partOrCause = String(ev.contextHint || '').trim();
   if (partOrCause && partOrCause.length >= 3 && partOrCause.length <= 45) {
-    kws.add(partOrCause);
+    addSafe(partOrCause);
   }
-  // Trích thêm các cụm từ chuyên ngành hay gặp trong comment cấp 2
   const domainHints = [
-    'càng chữ i', 'dtc', 'odo', 'trip', 'con lăn', 'câu bình', 'kích bình', 'chiến dịch', 'fam',
+    'càng chữ i', 'dtc', 'trip', 'con lăn', 'câu bình', 'kích bình', 'chiến dịch', 'fam',
     'phụ phí', 'điều phối', 'cao điểm', 'ban đêm', 'ngày lễ', 'biên bản', 'chữ ký', 'quyết toán',
-    'bckt', 'dtr', 'google maps', 'km', 'biển vàng', 'gsm', 'đăng ký xe', 'video', 'ảnh', 'serial', 'qr',
-    'giờ công', 'stp', 'ccc', 'quá hạn', 'hết hạn', 'tạo bù', 'lùi giờ', 'pin', 'ắc quy', '12v',
+    'google maps', 'biển vàng', 'gsm', 'đăng ký xe', 'serial', 'qr',
+    'giờ công', 'stp', 'ccc', 'quá hạn', 'hết hạn', 'tạo bù', 'lùi giờ', 'đi vòng', 'đường sửa', '12v',
   ];
   const lowerComment = String(ev.comment || '').toLowerCase();
   for (const h of domainHints) {
-    if (lowerComment.includes(h)) kws.add(h);
+    if (lowerComment.includes(h)) addSafe(h);
   }
   return Array.from(kws).slice(0, 8);
 }
 
+function parseRuleIds(ruleIdStr) {
+  return String(ruleIdStr || '')
+    .toUpperCase()
+    .match(/\b(?:WC|WT)-\d{2}\b/g) || [];
+}
+
 /**
  * Quét & trích xuất toàn bộ các ca bị Cấp 2 trả về / từ chối / hậu kiểm / khóa
- * từ danh sách WC + WT đã chuẩn hóa, trả về cả danh sách từng ca chi tiết lẫn bảng gom nhóm.
+ * từ danh sách WC + WT đã chuẩn hóa.
  */
 function extractTier2ReturnEvents(normalizedRecords, config = {}) {
   const events = [];
@@ -4020,7 +4080,6 @@ function extractTier2ReturnEvents(normalizedRecords, config = {}) {
     const history = Array.isArray(rec.approvalHistory) ? rec.approvalHistory : [];
     const matchedHistory = history.filter((h) => isTier2RejectionHistoryItem(h, rec));
 
-    // Nếu không có dòng rõ ràng trong history nhưng trạng thái/cờ DMS xác nhận bị cấp 2 trả về / hậu kiểm / khóa
     if (matchedHistory.length === 0) {
       const statusUpper = String(rec.status || '').toUpperCase();
       const raw = rec.raw || {};
@@ -4079,6 +4138,7 @@ function extractTier2ReturnEvents(normalizedRecords, config = {}) {
         timestamp: ev.timestamp ? new Date(ev.timestamp).toISOString() : null,
         group: groupName,
         ruleId,
+        triggerRuleIds: parseRuleIds(ruleId),
         isNewRuleNeeded,
         contextHint,
         suggestedKeywords: suggestKeywordsFromEvent({ comment, contextHint }, matchedGroup),
@@ -4113,7 +4173,6 @@ function extractTier2ReturnEvents(normalizedRecords, config = {}) {
     }
   }
 
-  // Sắp xếp từng ca mới nhất lên trên
   events.sort((a, b) => {
     const ta = a.timestamp ? new Date(a.timestamp).getTime() : 0;
     const tb = b.timestamp ? new Date(b.timestamp).getTime() : 0;
@@ -4141,9 +4200,6 @@ function extractTier2ReturnEvents(normalizedRecords, config = {}) {
   };
 }
 
-/**
- * Tạo ID ổn định cho 1 bài học rút ra tự động từ nhóm lỗi / comment cấp 2.
- */
 function slugifyMemoryKey(str) {
   return String(str || '')
     .toLowerCase()
@@ -4156,8 +4212,8 @@ function slugifyMemoryKey(str) {
 
 /**
  * Tự động rút kinh nghiệm từ danh sách lượt cấp 2 trả về và gộp vào Sổ tay ghi nhớ hiện có.
- * - Không xóa/ghi đè ghi nhớ thủ công (source === 'manual') hay trạng thái bật/tắt người dùng đã chỉnh.
- * - Cập nhật số lần bị trả về (hitCount), danh sách ví dụ mã, CVDV bị lỗi và comment gốc mới nhất.
+ * - Không bật alwaysRemind tràn lan cho bài học tự học (chỉ nhắc khi thật sự khớp lỗi/phụ tùng/nguyên nhân).
+ * - Không ghi đè ghi nhớ thủ công hoặc trạng thái bật/tắt người dùng đã chọn.
  */
 function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}) {
   const list = Array.isArray(existingMemories) ? existingMemories.map((m) => ({ ...m })) : [];
@@ -4165,7 +4221,6 @@ function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}
   let addedCount = 0;
   let updatedCount = 0;
 
-  // Gom các event theo khóa bài học (nếu khớp nhóm -> theo entityType + group; nếu lỗi mới -> theo entityType + comment ngắn)
   const grouped = new Map();
   for (const ev of events || []) {
     const keyBase = ev.isNewRuleNeeded
@@ -4177,9 +4232,10 @@ function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}
         id: keyBase,
         entityType: ev.entityType || 'BOTH',
         title: ev.isNewRuleNeeded
-          ? `[Lỗi cấp 2 mới] ${ev.comment.slice(0, 72)}${ev.comment.length > 72 ? '…' : ''}`
-          : `[Bài học cấp 2] ${ev.group}`,
+          ? `${ev.comment.slice(0, 72)}${ev.comment.length > 72 ? '…' : ''}`
+          : ev.group,
         ruleId: ev.ruleId || 'MEM-C2',
+        triggerRuleIds: new Set(ev.triggerRuleIds || parseRuleIds(ev.ruleId)),
         isNewRuleNeeded: Boolean(ev.isNewRuleNeeded),
         keywords: new Set(ev.suggestedKeywords || []),
         examples: new Set(),
@@ -4194,6 +4250,7 @@ function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}
     if (ev.cvdvFullName) g.cvdvs.add(ev.cvdvFullName);
     if (ev.comment) g.sampleComments.add(ev.comment);
     for (const kw of ev.suggestedKeywords || []) g.keywords.add(kw);
+    for (const rId of ev.triggerRuleIds || parseRuleIds(ev.ruleId)) g.triggerRuleIds.add(rId);
   }
 
   const nowIso = new Date().toISOString();
@@ -4203,6 +4260,7 @@ function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}
     const cvdvs = Array.from(g.cvdvs).slice(0, 8);
     const sampleComments = Array.from(g.sampleComments).slice(0, 4);
     const keywords = Array.from(g.keywords).slice(0, 8);
+    const triggerRuleIds = Array.from(g.triggerRuleIds);
 
     if (byId.has(g.id)) {
       const existing = byId.get(g.id);
@@ -4210,6 +4268,7 @@ function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}
       existing.examples = Array.from(new Set([...(existing.examples || []), ...examples])).slice(0, 6);
       existing.cvdvs = Array.from(new Set([...(existing.cvdvs || []), ...cvdvs])).slice(0, 8);
       existing.sampleComments = Array.from(new Set([...(existing.sampleComments || []), ...sampleComments])).slice(0, 4);
+      existing.triggerRuleIds = Array.from(new Set([...(existing.triggerRuleIds || []), ...triggerRuleIds]));
       if (!existing.keywords || existing.keywords.length === 0) {
         existing.keywords = keywords;
       }
@@ -4217,17 +4276,17 @@ function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}
       updatedCount += 1;
     } else {
       const firstComment = sampleComments[0] || g.title;
-      const reminderText = g.isNewRuleNeeded
-        ? `Cấp 2 từng trả về (${g.count} lần): "${firstComment}". Kiểm tra kỹ lỗi này trước khi duyệt cấp 1!`
-        : `Lỗi "${g.group}" đã từng bị cấp 2 trả về ${g.count} lần (VD comment: "${firstComment}"). Kiểm tra kỹ trước khi duyệt cấp 1!`;
+      const firstEx = examples[0] ? ` (như ca ${examples[0]})` : '';
+      const reminderText = `Đợt trước bị cấp 2 trả về lỗi này${firstEx}: "${firstComment}", check sửa kỹ lại giúp a để khỏi rớt cấp 2 nha.`;
 
       const mem = {
         id: g.id,
         source: 'auto',
         entityType: g.entityType,
         title: g.title,
+        triggerRuleIds,
         keywords,
-        alwaysRemind: keywords.length === 0,
+        alwaysRemind: false,
         reminderText,
         severity: 'yellow',
         enabled: true,
@@ -4252,7 +4311,7 @@ function learnMemoriesFromTier2Events(events, existingMemories = [], config = {}
 }
 
 /**
- * Tạo 1 mục ghi nhớ từ 1 ca cấp 2 trả về cụ thể (khi người duyệt bấm nút "📌 Ghi nhớ lỗi này").
+ * Tạo 1 mục ghi nhớ thủ công hoặc ghim từ 1 ca cấp 2 trả về cụ thể.
  */
 function createMemoryFromEvent(ev, overrides = {}) {
   const id = overrides.id || `manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -4265,15 +4324,18 @@ function createMemoryFromEvent(ev, overrides = {}) {
     (ev?.group && !ev.isNewRuleNeeded ? ev.group : comment.slice(0, 75) || 'Bài học cấp 2 mới');
   const reminderText =
     String(overrides.reminderText || '').trim() ||
-    (comment ? `Tránh lỗi cấp 2 từng trả về (${ev?.code || ''}): "${comment}".` : title);
+    (comment ? `Lỗi này giống ca ${ev?.code || 'đợt trước'} bị cấp 2 trả về ("${comment}"), check kỹ lại giúp a nha.` : title);
 
   return {
     id,
     source: 'manual',
     entityType: overrides.entityType || ev?.entityType || 'BOTH',
     title,
+    triggerRuleIds: Array.isArray(overrides.triggerRuleIds)
+      ? overrides.triggerRuleIds
+      : ev?.triggerRuleIds || parseRuleIds(ev?.ruleId),
     keywords,
-    alwaysRemind: overrides.alwaysRemind !== undefined ? Boolean(overrides.alwaysRemind) : keywords.length === 0,
+    alwaysRemind: overrides.alwaysRemind !== undefined ? Boolean(overrides.alwaysRemind) : false,
     reminderText,
     severity: overrides.severity === 'red' ? 'red' : 'yellow',
     enabled: true,
@@ -4287,16 +4349,12 @@ function createMemoryFromEvent(ev, overrides = {}) {
 }
 
 /**
- * Gom văn bản đặc trưng của 1 hồ sơ WC hoặc WT để so khớp từ khóa với Sổ tay ghi nhớ cấp 2.
+ * Gom văn bản nội dung thật của hồ sơ (phụ tùng, công việc, yêu cầu KH, nguyên nhân cứu hộ, ghi chú)
+ * để so khớp chính xác với các lỗi từng bị cấp 2 trả về.
  */
-function buildClaimSearchText(evalResult) {
+function buildClaimContentText(evalResult) {
   const rec = evalResult?.record || {};
   const parts = [
-    evalResult?.code,
-    evalResult?.workOrderNumber,
-    evalResult?.licensePlate,
-    evalResult?.vin,
-    evalResult?.cvdvFullName,
     rec.claimType,
     rec.warrantyType,
     rec.requestType,
@@ -4309,25 +4367,46 @@ function buildClaimSearchText(evalResult) {
     rec.costNote,
     rec.customerNote,
     rec.solutionRescue,
+    rec.locationAddress,
     rec.vehicleUsageText,
-    rec.isRescueBatteryDead ? 'hết pin battery dead' : '',
-    rec.isRescue12VBattery ? 'kích bình 12v câu bình' : '',
+    rec.isRescueBatteryDead ? 'hết pin' : '',
+    rec.isRescue12VBattery ? 'kích bình 12v' : '',
     ...(Array.isArray(rec.dtcCodes) ? rec.dtcCodes : []),
     ...(Array.isArray(rec.partLineItems) ? rec.partLineItems.map((p) => `${p.partCode || ''} ${p.partName || ''}`) : []),
     ...(Array.isArray(rec.workOrderLineItems) ? rec.workOrderLineItems.map((l) => `${l.laborCode || ''} ${l.laborName || ''}`) : []),
-    ...(Array.isArray(evalResult?.findings) ? evalResult.findings.map((f) => `${f.ruleId} ${f.message}`) : []),
   ];
   return parts.filter(Boolean).join(' ').toLowerCase();
 }
 
 /**
- * Đối chiếu Sổ tay ghi nhớ cấp 2 lên 1 hồ sơ WC hoặc WT đang chờ duyệt cấp 1.
+ * Soi thông minh: CHỈ khớp khi hồ sơ đang chờ cấp 1 THẬT SỰ có dấu hiệu sai / rủi ro giống các lần bị Cấp 2 trả về:
+ * 1. Đang bị lỗi (RED/YELLOW) trùng đúng rule mà cấp 2 từng trả về (VD: WC-03, WC-07, WT-02, WT-06, WT-08, WT-09).
+ * 2. Hoặc khớp từ khóa đặc thù trên nội dung hồ sơ (VD: càng chữ I, câu bình, con lăn, đi vòng, đường sửa, tên phụ tùng từng rớt cấp 2).
+ * 3. Hoặc người duyệt chủ động tick "Luôn nhắc" ở ghi nhớ thủ công.
  */
 function matchMemoriesForClaim(evalResult, memories = []) {
   if (!evalResult || !Array.isArray(memories) || memories.length === 0) return [];
   const type = evalResult.entityType;
-  const haystack = buildClaimSearchText(evalResult);
+  const contentHaystack = buildClaimContentText(evalResult);
   const cvdvLower = String(evalResult.cvdvFullName || '').trim().toLowerCase();
+
+  // Lấy danh sách ruleId đang bị lỗi thật (RED) hoặc cảnh báo cụ thể (trừ WC-11 STP chung chung & WT-10 đếm ảnh chung)
+  const activeRedRuleIds = new Set(
+    (evalResult.findings || [])
+      .filter((f) => !f.isTier2Memory && f.severity === SEVERITY.RED)
+      .map((f) => String(f.ruleId || '').toUpperCase())
+  );
+  const activeSpecificYellowRuleIds = new Set(
+    (evalResult.findings || [])
+      .filter(
+        (f) =>
+          !f.isTier2Memory &&
+          f.severity === SEVERITY.YELLOW &&
+          !/KHÔNG ĐỌC ĐƯỢC/i.test(String(f.message || '')) &&
+          !['WC-11', 'WC-06', 'WC-07', 'WC-08', 'WC-09', 'WT-02', 'WT-10'].includes(String(f.ruleId || '').toUpperCase())
+      )
+      .map((f) => String(f.ruleId || '').toUpperCase())
+  );
 
   const matched = [];
   for (const mem of memories) {
@@ -4335,54 +4414,112 @@ function matchMemoriesForClaim(evalResult, memories = []) {
     const memType = String(mem.entityType || 'BOTH').toUpperCase();
     if (memType !== 'BOTH' && memType !== type) continue;
 
-    const kws = Array.isArray(mem.keywords) ? mem.keywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean) : [];
-    const hitKeywords = kws.filter((kw) => haystack.includes(kw));
-    const hitCvdv =
+    const triggerRules = Array.isArray(mem.triggerRuleIds) && mem.triggerRuleIds.length > 0
+      ? mem.triggerRuleIds.map((r) => String(r).toUpperCase())
+      : parseRuleIds(mem.ruleId);
+
+    const hitRedRules = triggerRules.filter((r) => activeRedRuleIds.has(r));
+    const hitYellowRules = triggerRules.filter((r) => activeSpecificYellowRuleIds.has(r));
+
+    const kws = Array.isArray(mem.keywords)
+      ? mem.keywords
+          .map((k) => String(k).trim().toLowerCase())
+          .filter((k) => k.length >= 2 && !GENERIC_STOP_KEYWORDS.has(k))
+      : [];
+    const hitKeywords = kws.filter((kw) => contentHaystack.includes(kw));
+
+    // Kiểm tra đặc biệt cho bài học Càng chữ I / Chiến dịch: nếu đã chọn đúng Chiến dịch rồi thì không cần nhắc nữa
+    if (mem.id === 'seed_wc_campaign_cang_i') {
+      const claimTypeLower = String(evalResult.record?.claimType || '').toLowerCase();
+      if (/chiến dịch|campaign|continuous_improvement|con_improve/i.test(claimTypeLower)) {
+        continue;
+      }
+    }
+
+    // Kiểm tra đặc biệt cho bài học DTC: chỉ kích hoạt khi lỗi WC-07 thật sự liên quan DTC (không gắn nhầm vào thiếu DTR hay thiếu ảnh chung)
+    if (mem.id === 'seed_wc_dtc_time_of_fault') {
+      const hasDtcFinding = (evalResult.findings || []).some(
+        (f) =>
+          !f.isTier2Memory &&
+          String(f.ruleId || '').toUpperCase() === 'WC-07' &&
+          /\bdtc\b|chẩn đoán/i.test(`${f.message || ''} ${f.action || ''}`)
+      );
+      if (!hasDtcFinding && hitKeywords.length === 0) {
+        continue;
+      }
+    }
+
+    const isCvdvRepeat =
       Boolean(cvdvLower) &&
       Array.isArray(mem.cvdvs) &&
       mem.cvdvs.some((name) => String(name || '').trim().toLowerCase() === cvdvLower);
 
-    if (mem.alwaysRemind || hitKeywords.length > 0 || hitCvdv) {
-      let matchReason = '';
-      if (hitKeywords.length > 0) matchReason = `khớp từ khóa: ${hitKeywords.slice(0, 3).join(', ')}`;
-      else if (hitCvdv) matchReason = `CVDV ${evalResult.cvdvFullName} từng bị cấp 2 trả về lỗi này`;
-      else matchReason = 'luôn nhắc trước khi duyệt cấp 1';
+    const isMatched =
+      Boolean(mem.alwaysRemind) ||
+      hitRedRules.length > 0 ||
+      hitYellowRules.length > 0 ||
+      hitKeywords.length > 0;
 
-      matched.push({
-        memoryId: mem.id,
-        title: mem.title,
-        reminderText: mem.reminderText,
-        severity: mem.severity === 'red' ? SEVERITY.RED : SEVERITY.YELLOW,
-        hitCount: Number(mem.hitCount || 1),
-        examples: mem.examples || [],
-        sampleComments: mem.sampleComments || [],
-        ruleId: mem.ruleId || 'MEM-C2',
-        matchReason,
-      });
+    if (!isMatched) continue;
+
+    let matchReason = '';
+    if (hitRedRules.length > 0) {
+      matchReason = `trùng lỗi ${hitRedRules.join(', ')} từng bị cấp 2 trả về`;
+    } else if (hitKeywords.length > 0) {
+      matchReason = `có "${hitKeywords.slice(0, 2).join(', ')}" giống ca cấp 2 trả về`;
+    } else if (hitYellowRules.length > 0) {
+      matchReason = `nghi giống lỗi ${hitYellowRules.join(', ')} từng bị cấp 2 trả về`;
+    } else {
+      matchReason = 'ghi nhớ anh đã ghim luôn nhắc';
     }
+    if (isCvdvRepeat) {
+      matchReason += ` (${evalResult.cvdvFullName} từng gặp)`;
+    }
+
+    const exStr = (mem.examples || []).length > 0 ? mem.examples[0] : '';
+    const zaloHint = exStr
+      ? `Lỗi này giống ca ${exStr} đợt trước bị cấp 2 trả về: ${mem.reminderText}`
+      : mem.reminderText;
+
+    matched.push({
+      memoryId: mem.id,
+      title: mem.title,
+      reminderText: mem.reminderText,
+      zaloHint,
+      severity: mem.severity === 'red' ? SEVERITY.RED : SEVERITY.YELLOW,
+      hitCount: Number(mem.hitCount || 1),
+      examples: mem.examples || [],
+      sampleComments: mem.sampleComments || [],
+      ruleId: mem.ruleId || 'MEM-C2',
+      matchedRuleIds: [...hitRedRules, ...hitYellowRules],
+      matchReason,
+    });
   }
 
   return matched;
 }
 
 /**
- * Gắn các lời nhắc từ Sổ tay ghi nhớ cấp 2 vào kết quả đánh giá của 1 hồ sơ WC/WT.
- * - Có thể gọi lặp lại (idempotent): tự bỏ các finding `isTier2Memory` cũ trước khi gắn mới.
- * - Ghi nhớ mức 🟡 chỉ nhắc cảnh báo (không ép vào tin nhắn Zalo lỗi đỏ); mức 🔴 sẽ cộng thẳng vào Comment trả về & Zalo.
+ * Gắn lời nhắc tự động khi hồ sơ đang chờ cấp 1 có dấu hiệu giống Cấp 2 trả về.
+ * - Idempotent (gọi nhiều lần không nhân đôi finding).
+ * - Ghi nhớ mức 🟡 nhắc nổi bật trên bảng & màn hình xem ảnh (và nối ghi chú nhỏ vào Zalo nếu khớp cùng lỗi đỏ).
+ * - Ghi nhớ mức 🔴 tự chặn và đưa thẳng vào Comment trả về DMS & tin nhắn Zalo.
  */
 function applyTier2MemoryReminders(evalResult, memories = []) {
   if (!evalResult) return evalResult;
 
   const baseFindings = (evalResult.findings || []).filter((f) => !f.isTier2Memory);
-  const matched = matchMemoriesForClaim(evalResult, memories);
+  const baseEval = { ...evalResult, findings: baseFindings };
+  const matched = matchMemoriesForClaim(baseEval, memories);
+
   const addedFindings = matched.map((m) => {
-    const historyTag = m.hitCount > 0 ? ` (đã bị Cấp 2 trả về ${m.hitCount} lần${m.examples[0] ? ` – VD: ${m.examples[0]}` : ''})` : '';
+    const exTag = m.examples[0] ? ` (VD đợt trước: ${m.examples[0]}, từng rớt ${m.hitCount} lần)` : '';
     return {
       ruleId: 'MEM-C2',
       severity: m.severity,
-      message: `🧠 NHẮC CẤP 2 [${m.title}]${historyTag} (${m.matchReason}): ${m.reminderText}`,
+      message: `Giống lỗi cấp 2 trả về${exTag} – ${m.reminderText}`,
       action: m.reminderText,
-      commentItem: m.severity === SEVERITY.RED ? `[Kinh nghiệm cấp 2] ${m.reminderText}` : '',
+      commentItem: m.severity === SEVERITY.RED ? m.zaloHint : '',
       isTier2Memory: true,
       memoryId: m.memoryId,
     };
@@ -4423,6 +4560,34 @@ function formatDateVi(d) {
   return `${dd}/${mm}/${yyyy}`;
 }
 
+function formatShortDateVi(d) {
+  if (!d) return '';
+  const dt = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(dt.getTime())) return '';
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  return `${dd}/${mm}`;
+}
+
+/**
+ * Làm mềm câu chữ kỹ thuật cho tự nhiên khi gửi Zalo nhắc CVDV (bỏ mũi tên, ngoặc mã rule kiểu robot).
+ */
+function humanizeZaloFix(rawText) {
+  let s = String(rawText || '').trim();
+  if (!s) return '';
+  s = s
+    .replace(/^\[Kinh nghiệm cấp 2\]\s*/i, '')
+    .replace(/^\[Kiểm tra ảnh\/DTR\]\s*/i, '')
+    .replace(/\s*\((?:WC|WT)-\d{2}\)\.?$/i, '')
+    .replace(/\s*→\s*/g, ', ')
+    .replace(/\s*–\s*/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  // Bỏ dấu chấm thừa cuối nếu đã có "nha"
+  if (!/[.!?]$/.test(s)) s += '.';
+  return s;
+}
+
 /**
  * Tạo câu comment trả về soạn sẵn để dán thẳng vào ô "Trả về" trên DMS.
  * Viết ngắn, đánh số, mỗi ý 1 việc cụ thể.
@@ -4445,7 +4610,7 @@ function buildDmsReturnComment(evalResult) {
 
 /**
  * Gom danh sách đề xuất cần sửa theo HỌ TÊN ĐẦY ĐỦ của CVDV (tuyệt đối không viết tắt).
- * Trả về mảng các gói tin nhắn Zalo sẵn sàng copy-paste cho từng CVDV.
+ * Giọng nhắn Zalo tự nhiên, thân thiện kiểu quản lý xưởng nhắn nội bộ (không cứng kiểu AI).
  */
 function groupMessagesByCvdv(evalResults, options = {}) {
   const includeNeedPhoto = Boolean(options.includeNeedPhoto);
@@ -4456,7 +4621,7 @@ function groupMessagesByCvdv(evalResults, options = {}) {
     const isYellow = res.verdict === VERDICT.NEED_PHOTO;
     if (!isRed && !(includeNeedPhoto && isYellow)) continue;
 
-    // Giữ nguyên họ tên đầy đủ CVDV, không bao giờ viết tắt
+    // Giữ nguyên họ tên đầy đủ CVDV, không bao giờ viết tắt (tránh nhầm 3 anh Phúc)
     const cvdvName = String(res.cvdvFullName || MISSING_DATA_LABEL).trim() || MISSING_DATA_LABEL;
     if (!grouped.has(cvdvName)) {
       grouped.set(cvdvName, []);
@@ -4466,7 +4631,6 @@ function groupMessagesByCvdv(evalResults, options = {}) {
 
   const output = [];
   for (const [cvdvFullName, items] of grouped.entries()) {
-    // Tìm hạn gần nhất trong các đề xuất của CVDV này
     let earliestDeadline = null;
     for (const it of items) {
       const dl = it.deadline?.deadlineDate;
@@ -4474,36 +4638,80 @@ function groupMessagesByCvdv(evalResults, options = {}) {
         earliestDeadline = dl;
       }
     }
-    const deadlineText = earliestDeadline ? formatDateVi(earliestDeadline) : 'hôm nay / sớm nhất';
+    const dlShort = earliestDeadline ? formatShortDateVi(earliestDeadline) : '';
+    const countPhrase = items.length === 1 ? 'hồ sơ này' : `${items.length} hồ sơ này`;
+    const timePhrase = dlShort ? `trước ${dlShort}` : 'sớm';
 
     const lines = [];
     if (cvdvFullName === MISSING_DATA_LABEL) {
-      lines.push(`⚠️ [Chưa rõ tên CVDV – kiểm tra người tạo trên DMS], có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+      lines.push(`Chưa rõ tên CVDV (check lại người tạo trên DMS), có ${countPhrase} cần sửa ${timePhrase} để a duyệt nha:`);
     } else {
-      lines.push(`Anh/chị ${cvdvFullName} ơi, có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+      lines.push(`${cvdvFullName} ơi, check sửa dùm a ${countPhrase} ${timePhrase} để a duyệt lên cấp 2 nha:`);
     }
 
-    for (const it of items) {
-      const platePart = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? ` (${it.licensePlate})` : '';
-      const woPart = it.workOrderNumber && it.workOrderNumber !== MISSING_DATA_LABEL ? ` | WO: ${it.workOrderNumber}` : '';
-      const redFixes = (it.findings || [])
-        .filter((f) => f.severity === SEVERITY.RED)
-        .map((f) => f.commentItem || f.action || f.message)
-        .filter(Boolean);
+    items.forEach((it, itemIdx) => {
+      const platePart = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? it.licensePlate : '';
+      const woPart = it.workOrderNumber && it.workOrderNumber !== MISSING_DATA_LABEL ? `WO ${it.workOrderNumber}` : '';
+      const metaInner = [platePart, woPart].filter(Boolean).join(' - ');
+      const metaPart = metaInner ? ` (${metaInner})` : '';
+
+      const redFindings = (it.findings || []).filter((f) => f.severity === SEVERITY.RED);
+      const redFixes = [];
+      const seenFix = new Set();
+      const usedMemoryIds = new Set();
+
+      for (const f of redFindings) {
+        const clean = humanizeZaloFix(f.commentItem || f.action || f.message);
+        if (!clean || seenFix.has(clean)) continue;
+        seenFix.add(clean);
+        // Nếu lỗi đỏ này trùng đúng loại lỗi từng bị cấp 2 trả về -> nối nhắc tự nhiên ngay cuối dòng (mỗi bài học nhắc 1 lần/hồ sơ)
+        const matchedT2 = (it.tier2Reminders || []).find(
+          (m) =>
+            !usedMemoryIds.has(m.memoryId) &&
+            Array.isArray(m.matchedRuleIds) &&
+            m.matchedRuleIds.includes(String(f.ruleId || '').toUpperCase())
+        );
+        if (matchedT2 && !/cấp 2/i.test(clean)) {
+          usedMemoryIds.add(matchedT2.memoryId);
+          const ex = matchedT2.examples?.[0] ? ` như ca ${matchedT2.examples[0]}` : '';
+          const base = clean.replace(/\.$/, '');
+          redFixes.push(`${base}. Đợt trước cấp 2 từng trả về lỗi giống vầy${ex} đó.`);
+        } else {
+          redFixes.push(clean);
+        }
+      }
+
+      // Nếu không có lỗi đỏ nhưng có lời nhắc giống cấp 2 trả về (hoặc bật gồm CẦN XEM ẢNH)
+      const extraT2Notes = [];
+      for (const m of it.tier2Reminders || []) {
+        const alreadyCovered = redFindings.some(
+          (f) => f.isTier2Memory || (Array.isArray(m.matchedRuleIds) && m.matchedRuleIds.includes(String(f.ruleId || '').toUpperCase()))
+        );
+        if (!alreadyCovered) {
+          extraT2Notes.push(humanizeZaloFix(m.zaloHint || m.reminderText));
+        }
+      }
+
       const yellowFixes =
         redFixes.length === 0
-          ? (it.findings || [])
-              .filter((f) => f.severity === SEVERITY.YELLOW)
-              .map((f) => f.action || f.message)
-              .filter(Boolean)
-          : [];
+          ? [
+              ...extraT2Notes,
+              ...(it.findings || [])
+                .filter((f) => f.severity === SEVERITY.YELLOW && !f.isTier2Memory)
+                .map((f) => humanizeZaloFix(f.action || f.message))
+                .filter(Boolean),
+            ]
+          : extraT2Notes.slice(0, 1);
 
-      const fixList = (redFixes.length > 0 ? redFixes : yellowFixes).slice(0, 3);
-      const fixText = fixList.map((txt, idx) => `   ${idx + 1}) ${txt}`).join('\n');
+      const fixList = [...redFixes, ...yellowFixes].filter(Boolean).slice(0, 4);
 
-      lines.push(`• [${it.entityType}] ${it.code}${platePart}${woPart}:`);
-      if (fixText) lines.push(fixText);
-    }
+      lines.push(`${itemIdx + 1}. ${it.code}${metaPart}:`);
+      for (const txt of fixList) {
+        lines.push(`   - ${txt}`);
+      }
+    });
+
+    lines.push('Sửa xong báo lại a duyệt nha!');
 
     output.push({
       cvdvFullName,
@@ -4516,7 +4724,6 @@ function groupMessagesByCvdv(evalResults, options = {}) {
     });
   }
 
-  // Ưu tiên CVDV có nhiều lỗi đỏ nhất lên đầu
   output.sort((a, b) => b.redCount - a.redCount || b.count - a.count || a.cvdvFullName.localeCompare(b.cvdvFullName, 'vi'));
   return output;
 }
@@ -5016,6 +5223,47 @@ async function scanLevel1Queue(options = {}) {
     }
   }
 
+  // 3b. Tự động học ngầm từ các ca bị Cấp 2 trả về gần đây (tận dụng luôn danh sách WC/WT vừa tải, không phải quét lại từ đầu)
+  let activeMemories = Array.isArray(userInputs.tier2Memories) ? userInputs.tier2Memories : [];
+  let tier2AutoScan = null;
+  if (mode === 'pending_l1' && userInputs.shouldAutoRefreshTier2) {
+    try {
+      const cutoff = new Date();
+      cutoff.setMonth(cutoff.getMonth() - Number(config?.tier2Lessons?.defaultScanMonths || 6));
+      const t2WcCands = rawWcList.filter((r) => isWcTier2Candidate(r, cutoff)).slice(0, 15);
+      const t2WtCands = rawWtList.filter((r) => isWtTier2Candidate(r, cutoff)).slice(0, 15);
+      if (t2WcCands.length > 0 || t2WtCands.length > 0) {
+        onProgress(`Đang tự cập nhật kinh nghiệm Cấp 2 trả về (${t2WcCands.length} WC, ${t2WtCands.length} WT)...`);
+        const [t2WcDetails, t2WtDetails] = await Promise.all([
+          client.mapWithConcurrency(t2WcCands, async (item) => {
+            const id = getRecordId(item);
+            try {
+              const raw = id ? unwrapDetail(await client.getWarrantyClaimDetail(id)).record || item : item;
+              return normalizeWcRecord(raw);
+            } catch (_) {
+              return normalizeWcRecord(item);
+            }
+          }),
+          client.mapWithConcurrency(t2WtCands, async (item) => {
+            const id = getRecordId(item);
+            try {
+              const raw = id ? unwrapDetail(await client.getTowingDetail(id)).record || item : item;
+              return normalizeWtRecord(raw, { listItem: item });
+            } catch (_) {
+              return normalizeWtRecord(item, { listItem: item });
+            }
+          }),
+        ]);
+        tier2AutoScan = extractTier2ReturnEvents([...t2WcDetails, ...t2WtDetails], config);
+        tier2AutoScan.months = Number(config?.tier2Lessons?.defaultScanMonths || 6);
+        const learned = learnMemoriesFromTier2Events(tier2AutoScan.events || [], activeMemories, config);
+        activeMemories = learned.memories;
+      }
+    } catch (_) {
+      // Không để lỗi phụ cản trở việc quét chờ duyệt cấp 1
+    }
+  }
+
   // 4. Tải chi tiết & chấm điểm WC
   onProgress(`Đang kiểm tra ${targetWcs.length} đề xuất WC...`);
   const wcResults = await client.mapWithConcurrency(targetWcs, async (item, idx) => {
@@ -5077,8 +5325,8 @@ async function scanLevel1Queue(options = {}) {
     const evaluated = evaluateWcClaim(normalized, { historicalWcs, now: options.now || new Date() }, config);
     const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
     const withMedia = manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
-    return Array.isArray(userInputs.tier2Memories) && userInputs.tier2Memories.length > 0
-      ? applyTier2MemoryReminders(withMedia, userInputs.tier2Memories)
+    return activeMemories.length > 0
+      ? applyTier2MemoryReminders(withMedia, activeMemories)
       : withMedia;
   });
 
@@ -5131,8 +5379,8 @@ async function scanLevel1Queue(options = {}) {
     );
     const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
     const withMedia = manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
-    return Array.isArray(userInputs.tier2Memories) && userInputs.tier2Memories.length > 0
-      ? applyTier2MemoryReminders(withMedia, userInputs.tier2Memories)
+    return activeMemories.length > 0
+      ? applyTier2MemoryReminders(withMedia, activeMemories)
       : withMedia;
   });
 
@@ -5145,6 +5393,8 @@ async function scanLevel1Queue(options = {}) {
     totalRawWt: rawWtList.length,
     wcResults,
     wtResults,
+    tier2AutoScan,
+    updatedTier2Memories: tier2AutoScan ? activeMemories : null,
     errors,
   };
 }
@@ -5173,40 +5423,8 @@ async function scanTier2History(options = {}) {
     client.getAllTowings({}, { maxPages: 30 }),
   ]);
 
-  const inDateRange = (raw) => {
-    const dtStr = pickFirst(raw, ['updatedAt', 'submittedAt', 'submitAt', 'createdAt', 'claimDate']);
-    if (!dtStr) return true;
-    const dt = new Date(dtStr);
-    return Number.isNaN(dt.getTime()) || dt >= cutoff;
-  };
-
-  // Bắt chính xác tất cả dấu hiệu trả về / hậu kiểm / khóa ở cấp 2 trên dữ liệu thật của VinFast DMS S42001
-  const isWcTier2Candidate = (raw) => {
-    if (!inDateRange(raw)) return false;
-    const status = String(pickFirst(raw, ['status', 'claimStatus', 'approvalStatus']) || '').toUpperCase();
-    if (/(LEVEL_?2_RETURN|LEVEL_?2_REJECT|REJECT|RETURN|DECLIN|LOCK|CANCEL|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) {
-      return true;
-    }
-    if (Number(raw.isResubmissionLocked || 0) > 0 || raw.isResubmissionLocked === true) return true;
-    if (Number(raw.isAudit || 0) > 0 || raw.isAudit === true) return true;
-    if (raw.reason && String(raw.reason).trim()) return true;
-    // Các WC có approvalSequence >= 2 (từng đi qua vòng duyệt cấp 2 hoặc vòng nộp lại)
-    if (Number(raw.approvalSequence || 0) >= 2 && status !== 'APPROVED') return true;
-    return false;
-  };
-
-  const isWtTier2Candidate = (raw) => {
-    if (!inDateRange(raw)) return false;
-    const status = String(pickFirst(raw, ['status', 'towingStatus', 'approvalStatus']) || '').toUpperCase();
-    if (status === 'LEVEL_2_RETURNED') return true;
-    if (Number(raw.level2ReturnCount || 0) > 0) return true;
-    if (Boolean(raw.isSubmissionLocked)) return true;
-    if (/(LEVEL_?2|REJECT|LOCK|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) return true;
-    return false;
-  };
-
-  const wcCandidates = (wcPages.items || []).filter(isWcTier2Candidate);
-  const wtCandidates = (wtPages.items || []).filter(isWtTier2Candidate);
+  const wcCandidates = (wcPages.items || []).filter((r) => isWcTier2Candidate(r, cutoff));
+  const wtCandidates = (wtPages.items || []).filter((r) => isWtTier2Candidate(r, cutoff));
 
   onProgress(`Tìm thấy ${wcCandidates.length} WC & ${wtCandidates.length} WT có dấu hiệu cấp 2 trả về/khóa. Đang đọc chi tiết lịch sử duyệt...`);
 
@@ -5361,10 +5579,29 @@ function mountLevel1Assistant(CONFIG) {
     githubGistToken: String(saved.githubGistToken || ''),
     githubGistId: String(saved.githubGistId || ''),
     lastSyncedAt: saved.lastSyncedAt || null,
-    tier2Memories:
-      Array.isArray(saved.tier2Memories) && saved.tier2Memories.length > 0
-        ? saved.tier2Memories
-        : createDefaultSeededMemories(),
+    tier2Memories: (() => {
+      const defaults = createDefaultSeededMemories();
+      if (!Array.isArray(saved.tier2Memories) || saved.tier2Memories.length === 0) return defaults;
+      const defaultById = new Map(defaults.map((m) => [m.id, m]));
+      return saved.tier2Memories.map((m) => {
+        if (m && m.source === 'seed' && defaultById.has(m.id)) {
+          const fresh = defaultById.get(m.id);
+          return {
+            ...fresh,
+            enabled: m.enabled !== undefined ? m.enabled : fresh.enabled,
+            severity: m.severity || fresh.severity,
+            hitCount: Math.max(Number(m.hitCount || 0), Number(fresh.hitCount || 0)),
+            examples: Array.isArray(m.examples) && m.examples.length > 0 ? m.examples : fresh.examples,
+            cvdvs: Array.isArray(m.cvdvs) ? m.cvdvs : fresh.cvdvs,
+            sampleComments:
+              Array.isArray(m.sampleComments) && m.sampleComments.length > 0
+                ? m.sampleComments
+                : fresh.sampleComments,
+          };
+        }
+        return m;
+      });
+    })(),
     tier2Live: saved.tier2Live || null,
     tier2ScanMonths: Number(saved.tier2ScanMonths || 6),
     tier2FilterType: 'ALL',
@@ -5662,8 +5899,8 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.4.0</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • 🧠 Ghi nhớ Cấp 2 trả về • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo</div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.4.1</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự soi giống Cấp 2 trả về • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo tự nhiên</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
@@ -6554,7 +6791,8 @@ function mountLevel1Assistant(CONFIG) {
           .map(
             (f) => {
               const pillCls = f.isTier2Memory ? (f.severity === SEVERITY.RED ? 'red' : 'purple') : f.severity === SEVERITY.RED ? 'red' : 'yellow';
-              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
+              const pillLabel = f.isTier2Memory ? 'Giống Cấp 2 trả về' : f.ruleId;
+              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(pillLabel)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
             }
           )
           .join('');
@@ -6631,7 +6869,8 @@ function mountLevel1Assistant(CONFIG) {
           .map(
             (f) => {
               const pillCls = f.isTier2Memory ? (f.severity === SEVERITY.RED ? 'red' : 'purple') : f.severity === SEVERITY.RED ? 'red' : 'yellow';
-              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
+              const pillLabel = f.isTier2Memory ? 'Giống Cấp 2 trả về' : f.ruleId;
+              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(pillLabel)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
             }
           )
           .join('');
@@ -6815,7 +7054,7 @@ function mountLevel1Assistant(CONFIG) {
           <div>
             <strong style="font-size:14px;">🧠 Học từ Cấp 2 trả về &amp; Tự động nhắc lần sau (để không rớt Cấp 2)</strong>
             <div style="font-size:12px;color:#475569;margin-top:2px;">
-              Quét toàn bộ WC &amp; WT bị <strong>Cấp 2 / VF / BHTC / Hậu kiểm trả về hoặc khóa</strong> → tự rút bài học lưu bền vào Sổ tay → tự động hiện thẻ <span class="s42-pill purple">MEM-C2</span> nhắc ngay khi anh duyệt cấp 1 &amp; đưa vào prompt cho 🤖 AI soi ảnh!
+              App tự cập nhật lịch sử <strong>Cấp 2 / VF / BHTC / Hậu kiểm trả về hoặc khóa</strong> khi quét chờ cấp 1 → chỉ bật thẻ <span class="s42-pill purple">Giống Cấp 2 trả về</span> &amp; lồng vào tin nhắn Zalo <strong>khi hồ sơ thật sự có dấu hiệu sai giống đợt trước</strong> (không nhắc tràn lan).
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -7507,6 +7746,10 @@ function mountLevel1Assistant(CONFIG) {
     statusEl.textContent = mode === 'recent_5' ? 'Đang quét 5 WC + 5 WT gần nhất...' : 'Đang tự động kiểm tra lệnh chờ duyệt cấp 1...';
 
     try {
+      const lastT2Time = state.tier2Live?.scannedAt ? new Date(state.tier2Live.scannedAt).getTime() : 0;
+      const shouldAutoRefreshTier2 =
+        mode === 'pending_l1' && (!lastT2Time || Number.isNaN(lastT2Time) || Date.now() - lastT2Time > 6 * 3600 * 1000);
+
       const res = await scanLevel1Queue({
         config: getEffectiveConfig(),
         mode,
@@ -7515,6 +7758,7 @@ function mountLevel1Assistant(CONFIG) {
           checkedPhotosByCode: state.checkedPhotosByCode,
           mediaDefectsByCode: state.mediaDefectsByCode,
           tier2Memories: state.tier2Memories,
+          shouldAutoRefreshTier2,
           a1: state.a1,
         },
         onProgress: (msg) => {
@@ -7522,6 +7766,15 @@ function mountLevel1Assistant(CONFIG) {
         },
       });
       state.lastScan = res;
+      if (res.tier2AutoScan) {
+        state.tier2Live = res.tier2AutoScan;
+      }
+      if (Array.isArray(res.updatedTier2Memories) && res.updatedTier2Memories.length > 0) {
+        state.tier2Memories = res.updatedTier2Memories;
+        persistState();
+      } else if (res.tier2AutoScan) {
+        persistState();
+      }
       if (state.syncEnabled && state.githubGistToken) {
         await syncScanToMobile(true);
       }

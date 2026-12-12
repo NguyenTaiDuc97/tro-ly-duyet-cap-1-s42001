@@ -178,17 +178,68 @@ test('applyTier2MemoryReminders reminds on matching claims, escalates RED memori
   assert.match(aiPrompt, /Kiểm tra ảnh QR càng chữ I/);
 });
 
-test('applyTier2MemoryReminders triggers alwaysRemind memories on WT claims', () => {
+test('applyTier2MemoryReminders does NOT spam clean WT, and triggers smart reminder + natural Zalo note when WT matches past Level-2 mistakes', () => {
   const seeded = createDefaultSeededMemories();
-  const wt = normalizeWtRecord({
+
+  // 1. WT sạch (km khớp, đúng giờ 10:00 giờ bình thường, đúng CPCH = (850k+200k)*1.15 = 1.207.500đ) -> KHÔNG spam nhắc cấp 2
+  const cleanWt = normalizeWtRecord({
     wtCode: 'S42001-WT-26-12-0010',
+    plateNumber: '66A12345',
     rsaNumber: '261210YARN7B',
+    rsaCreatedDate: '2026-12-10T10:00:00', // 10:00 giờ bình thường (D = 1)
+    rescuerArrivalTime: '2026-12-10T10:30:00',
     distanceTraveled: '18',
-    totalProposedAmount: '1200000',
+    rescueCostUnder10km: '850000',
+    rescueCostOver10km: '200000',
+    dispatchSurcharge: '157500',
+    totalProposedAmount: '1207500',
+    dealerNote: 'CPCH = 850k (10km đầu) + 200k (8km vượt x 25k) + 157.5k (điều phối)',
     documents: [{ fileName: 'odo.jpg', docType: 'odoImages' }],
   });
-  const baseEval = evaluateWtClaim(wt, { gmapsKm: 18, a1: 25000 }, CONFIG);
-  const withMem = applyTier2MemoryReminders(baseEval, seeded);
-  assert.ok(withMem.tier2Reminders.length >= 2, 'WT luôn được nhắc 2 bài học ghim sẵn (thời gian tiếp cận + km Google Maps)');
-  assert.ok(withMem.findings.some((f) => f.ruleId === 'MEM-C2' && f.severity === SEVERITY.YELLOW));
+  const cleanEval = evaluateWtClaim(cleanWt, { gmapsKm: 18, a1: 25000 }, CONFIG);
+  const cleanWithMem = applyTier2MemoryReminders(cleanEval, seeded);
+  assert.equal(cleanWithMem.tier2Reminders.length, 0, 'WT sạch không được spam thẻ nhắc Cấp 2');
+
+  // 2. WT có lỗi thật giống các lần cấp 2 trả về (đi trễ + vẫn tính phụ phí điều phối & khai km cao hơn Google Maps với lý do "đi vòng")
+  const riskyWt = normalizeWtRecord(
+    {
+      wtCode: 'S42001-WT-26-12-0011',
+      plateNumber: '66A99999',
+      rsaNumber: '261211YARN7B',
+      rsaCreatedDate: '2026-12-11T03:00:00.000Z',
+      rescuerArrivalTime: '2026-12-11T05:00:00.000Z', // 120 phút > 60 phút cho phép
+      distanceTraveled: '58',
+      causeOfRescue: 'Khách báo đường sửa đi vòng',
+      rescueCostUnder10km: '850000',
+      rescueCostOver10km: '1200000',
+      dispatchSurcharge: '307500',
+      totalProposedAmount: '2357500',
+      documents: [{ fileName: 'odo.jpg', docType: 'odoImages' }],
+    },
+    { listItem: { submittedBy: 'Nguyễn Hoàng Phúc' } }
+  );
+  const riskyEval = evaluateWtClaim(riskyWt, { gmapsKm: 18, a1: 25000 }, CONFIG);
+  const riskyWithMem = applyTier2MemoryReminders(riskyEval, seeded);
+
+  assert.ok(
+    riskyWithMem.tier2Reminders.some((r) => r.memoryId === 'seed_wt_late_no_surcharge'),
+    'Phải khớp nhắc nhở trễ giờ + phụ phí (WT-06)'
+  );
+  assert.ok(
+    riskyWithMem.tier2Reminders.some((r) => r.memoryId === 'seed_wt_km_gmaps_shortest'),
+    'Phải khớp nhắc nhở khai km lệch / đi vòng (WT-02)'
+  );
+  assert.ok(riskyWithMem.findings.some((f) => f.ruleId === 'MEM-C2' && f.severity === SEVERITY.YELLOW));
+
+  // Kiểm tra tin nhắn Zalo phải tự nhiên, đầy đủ họ tên CVDV, KHÔNG dùng kiểu AI robot ("→", "[WT]") và có lồng nhắc cấp 2
+  const zaloList = groupMessagesByCvdv([riskyWithMem]);
+  assert.equal(zaloList.length, 1);
+  assert.equal(zaloList[0].cvdvFullName, 'Nguyễn Hoàng Phúc');
+  const msg = zaloList[0].zaloMessage;
+  assert.match(msg, /^Nguyễn Hoàng Phúc ơi, check sửa dùm a /);
+  assert.match(msg, /đợt trước cấp 2 từng trả về lỗi giống vầy/i);
+  assert.match(msg, /Sửa xong báo lại a duyệt nha!$/);
+  assert.doesNotMatch(msg, /→/);
+  assert.doesNotMatch(msg, /—/);
+  assert.doesNotMatch(msg, /\[WT\]/);
 });

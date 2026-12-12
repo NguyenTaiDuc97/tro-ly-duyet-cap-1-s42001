@@ -21,6 +21,34 @@ function formatDateVi(d) {
   return `${dd}/${mm}/${yyyy}`;
 }
 
+function formatShortDateVi(d) {
+  if (!d) return '';
+  const dt = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(dt.getTime())) return '';
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  return `${dd}/${mm}`;
+}
+
+/**
+ * Làm mềm câu chữ kỹ thuật cho tự nhiên khi gửi Zalo nhắc CVDV (bỏ mũi tên, ngoặc mã rule kiểu robot).
+ */
+export function humanizeZaloFix(rawText) {
+  let s = String(rawText || '').trim();
+  if (!s) return '';
+  s = s
+    .replace(/^\[Kinh nghiệm cấp 2\]\s*/i, '')
+    .replace(/^\[Kiểm tra ảnh\/DTR\]\s*/i, '')
+    .replace(/\s*\((?:WC|WT)-\d{2}\)\.?$/i, '')
+    .replace(/\s*→\s*/g, ', ')
+    .replace(/\s*–\s*/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  // Bỏ dấu chấm thừa cuối nếu đã có "nha"
+  if (!/[.!?]$/.test(s)) s += '.';
+  return s;
+}
+
 /**
  * Tạo câu comment trả về soạn sẵn để dán thẳng vào ô "Trả về" trên DMS.
  * Viết ngắn, đánh số, mỗi ý 1 việc cụ thể.
@@ -43,7 +71,7 @@ export function buildDmsReturnComment(evalResult) {
 
 /**
  * Gom danh sách đề xuất cần sửa theo HỌ TÊN ĐẦY ĐỦ của CVDV (tuyệt đối không viết tắt).
- * Trả về mảng các gói tin nhắn Zalo sẵn sàng copy-paste cho từng CVDV.
+ * Giọng nhắn Zalo tự nhiên, thân thiện kiểu quản lý xưởng nhắn nội bộ (không cứng kiểu AI).
  */
 export function groupMessagesByCvdv(evalResults, options = {}) {
   const includeNeedPhoto = Boolean(options.includeNeedPhoto);
@@ -54,7 +82,7 @@ export function groupMessagesByCvdv(evalResults, options = {}) {
     const isYellow = res.verdict === VERDICT.NEED_PHOTO;
     if (!isRed && !(includeNeedPhoto && isYellow)) continue;
 
-    // Giữ nguyên họ tên đầy đủ CVDV, không bao giờ viết tắt
+    // Giữ nguyên họ tên đầy đủ CVDV, không bao giờ viết tắt (tránh nhầm 3 anh Phúc)
     const cvdvName = String(res.cvdvFullName || MISSING_DATA_LABEL).trim() || MISSING_DATA_LABEL;
     if (!grouped.has(cvdvName)) {
       grouped.set(cvdvName, []);
@@ -64,7 +92,6 @@ export function groupMessagesByCvdv(evalResults, options = {}) {
 
   const output = [];
   for (const [cvdvFullName, items] of grouped.entries()) {
-    // Tìm hạn gần nhất trong các đề xuất của CVDV này
     let earliestDeadline = null;
     for (const it of items) {
       const dl = it.deadline?.deadlineDate;
@@ -72,36 +99,80 @@ export function groupMessagesByCvdv(evalResults, options = {}) {
         earliestDeadline = dl;
       }
     }
-    const deadlineText = earliestDeadline ? formatDateVi(earliestDeadline) : 'hôm nay / sớm nhất';
+    const dlShort = earliestDeadline ? formatShortDateVi(earliestDeadline) : '';
+    const countPhrase = items.length === 1 ? 'hồ sơ này' : `${items.length} hồ sơ này`;
+    const timePhrase = dlShort ? `trước ${dlShort}` : 'sớm';
 
     const lines = [];
     if (cvdvFullName === MISSING_DATA_LABEL) {
-      lines.push(`⚠️ [Chưa rõ tên CVDV – kiểm tra người tạo trên DMS], có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+      lines.push(`Chưa rõ tên CVDV (check lại người tạo trên DMS), có ${countPhrase} cần sửa ${timePhrase} để a duyệt nha:`);
     } else {
-      lines.push(`Anh/chị ${cvdvFullName} ơi, có ${items.length} đề xuất cần sửa trước ${deadlineText}:`);
+      lines.push(`${cvdvFullName} ơi, check sửa dùm a ${countPhrase} ${timePhrase} để a duyệt lên cấp 2 nha:`);
     }
 
-    for (const it of items) {
-      const platePart = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? ` (${it.licensePlate})` : '';
-      const woPart = it.workOrderNumber && it.workOrderNumber !== MISSING_DATA_LABEL ? ` | WO: ${it.workOrderNumber}` : '';
-      const redFixes = (it.findings || [])
-        .filter((f) => f.severity === SEVERITY.RED)
-        .map((f) => f.commentItem || f.action || f.message)
-        .filter(Boolean);
+    items.forEach((it, itemIdx) => {
+      const platePart = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? it.licensePlate : '';
+      const woPart = it.workOrderNumber && it.workOrderNumber !== MISSING_DATA_LABEL ? `WO ${it.workOrderNumber}` : '';
+      const metaInner = [platePart, woPart].filter(Boolean).join(' - ');
+      const metaPart = metaInner ? ` (${metaInner})` : '';
+
+      const redFindings = (it.findings || []).filter((f) => f.severity === SEVERITY.RED);
+      const redFixes = [];
+      const seenFix = new Set();
+      const usedMemoryIds = new Set();
+
+      for (const f of redFindings) {
+        const clean = humanizeZaloFix(f.commentItem || f.action || f.message);
+        if (!clean || seenFix.has(clean)) continue;
+        seenFix.add(clean);
+        // Nếu lỗi đỏ này trùng đúng loại lỗi từng bị cấp 2 trả về -> nối nhắc tự nhiên ngay cuối dòng (mỗi bài học nhắc 1 lần/hồ sơ)
+        const matchedT2 = (it.tier2Reminders || []).find(
+          (m) =>
+            !usedMemoryIds.has(m.memoryId) &&
+            Array.isArray(m.matchedRuleIds) &&
+            m.matchedRuleIds.includes(String(f.ruleId || '').toUpperCase())
+        );
+        if (matchedT2 && !/cấp 2/i.test(clean)) {
+          usedMemoryIds.add(matchedT2.memoryId);
+          const ex = matchedT2.examples?.[0] ? ` như ca ${matchedT2.examples[0]}` : '';
+          const base = clean.replace(/\.$/, '');
+          redFixes.push(`${base}. Đợt trước cấp 2 từng trả về lỗi giống vầy${ex} đó.`);
+        } else {
+          redFixes.push(clean);
+        }
+      }
+
+      // Nếu không có lỗi đỏ nhưng có lời nhắc giống cấp 2 trả về (hoặc bật gồm CẦN XEM ẢNH)
+      const extraT2Notes = [];
+      for (const m of it.tier2Reminders || []) {
+        const alreadyCovered = redFindings.some(
+          (f) => f.isTier2Memory || (Array.isArray(m.matchedRuleIds) && m.matchedRuleIds.includes(String(f.ruleId || '').toUpperCase()))
+        );
+        if (!alreadyCovered) {
+          extraT2Notes.push(humanizeZaloFix(m.zaloHint || m.reminderText));
+        }
+      }
+
       const yellowFixes =
         redFixes.length === 0
-          ? (it.findings || [])
-              .filter((f) => f.severity === SEVERITY.YELLOW)
-              .map((f) => f.action || f.message)
-              .filter(Boolean)
-          : [];
+          ? [
+              ...extraT2Notes,
+              ...(it.findings || [])
+                .filter((f) => f.severity === SEVERITY.YELLOW && !f.isTier2Memory)
+                .map((f) => humanizeZaloFix(f.action || f.message))
+                .filter(Boolean),
+            ]
+          : extraT2Notes.slice(0, 1);
 
-      const fixList = (redFixes.length > 0 ? redFixes : yellowFixes).slice(0, 3);
-      const fixText = fixList.map((txt, idx) => `   ${idx + 1}) ${txt}`).join('\n');
+      const fixList = [...redFixes, ...yellowFixes].filter(Boolean).slice(0, 4);
 
-      lines.push(`• [${it.entityType}] ${it.code}${platePart}${woPart}:`);
-      if (fixText) lines.push(fixText);
-    }
+      lines.push(`${itemIdx + 1}. ${it.code}${metaPart}:`);
+      for (const txt of fixList) {
+        lines.push(`   - ${txt}`);
+      }
+    });
+
+    lines.push('Sửa xong báo lại a duyệt nha!');
 
     output.push({
       cvdvFullName,
@@ -114,7 +185,6 @@ export function groupMessagesByCvdv(evalResults, options = {}) {
     });
   }
 
-  // Ưu tiên CVDV có nhiều lỗi đỏ nhất lên đầu
   output.sort((a, b) => b.redCount - a.redCount || b.count - a.count || a.cvdvFullName.localeCompare(b.cvdvFullName, 'vi'));
   return output;
 }
