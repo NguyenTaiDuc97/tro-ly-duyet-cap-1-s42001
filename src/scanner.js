@@ -16,7 +16,13 @@ import { evaluateWcClaim } from './rules_wc.js';
 import { evaluateWtClaim } from './rules_wt.js';
 import { analyzeTier2Lessons } from './report.js';
 import { applyManualMediaDefects, extractMediaItems } from './media.js';
-import { applyTier2MemoryReminders, extractTier2ReturnEvents } from './tier2-memory.js';
+import {
+  applyTier2MemoryReminders,
+  extractTier2ReturnEvents,
+  isWcTier2Candidate,
+  isWtTier2Candidate,
+  learnMemoriesFromTier2Events,
+} from './tier2-memory.js';
 
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
@@ -156,6 +162,47 @@ export async function scanLevel1Queue(options = {}) {
     }
   }
 
+  // 3b. Tự động học ngầm từ các ca bị Cấp 2 trả về gần đây (tận dụng luôn danh sách WC/WT vừa tải, không phải quét lại từ đầu)
+  let activeMemories = Array.isArray(userInputs.tier2Memories) ? userInputs.tier2Memories : [];
+  let tier2AutoScan = null;
+  if (mode === 'pending_l1' && userInputs.shouldAutoRefreshTier2) {
+    try {
+      const cutoff = new Date();
+      cutoff.setMonth(cutoff.getMonth() - Number(config?.tier2Lessons?.defaultScanMonths || 6));
+      const t2WcCands = rawWcList.filter((r) => isWcTier2Candidate(r, cutoff)).slice(0, 15);
+      const t2WtCands = rawWtList.filter((r) => isWtTier2Candidate(r, cutoff)).slice(0, 15);
+      if (t2WcCands.length > 0 || t2WtCands.length > 0) {
+        onProgress(`Đang tự cập nhật kinh nghiệm Cấp 2 trả về (${t2WcCands.length} WC, ${t2WtCands.length} WT)...`);
+        const [t2WcDetails, t2WtDetails] = await Promise.all([
+          client.mapWithConcurrency(t2WcCands, async (item) => {
+            const id = getRecordId(item);
+            try {
+              const raw = id ? unwrapDetail(await client.getWarrantyClaimDetail(id)).record || item : item;
+              return normalizeWcRecord(raw);
+            } catch (_) {
+              return normalizeWcRecord(item);
+            }
+          }),
+          client.mapWithConcurrency(t2WtCands, async (item) => {
+            const id = getRecordId(item);
+            try {
+              const raw = id ? unwrapDetail(await client.getTowingDetail(id)).record || item : item;
+              return normalizeWtRecord(raw, { listItem: item });
+            } catch (_) {
+              return normalizeWtRecord(item, { listItem: item });
+            }
+          }),
+        ]);
+        tier2AutoScan = extractTier2ReturnEvents([...t2WcDetails, ...t2WtDetails], config);
+        tier2AutoScan.months = Number(config?.tier2Lessons?.defaultScanMonths || 6);
+        const learned = learnMemoriesFromTier2Events(tier2AutoScan.events || [], activeMemories, config);
+        activeMemories = learned.memories;
+      }
+    } catch (_) {
+      // Không để lỗi phụ cản trở việc quét chờ duyệt cấp 1
+    }
+  }
+
   // 4. Tải chi tiết & chấm điểm WC
   onProgress(`Đang kiểm tra ${targetWcs.length} đề xuất WC...`);
   const wcResults = await client.mapWithConcurrency(targetWcs, async (item, idx) => {
@@ -217,8 +264,8 @@ export async function scanLevel1Queue(options = {}) {
     const evaluated = evaluateWcClaim(normalized, { historicalWcs, now: options.now || new Date() }, config);
     const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
     const withMedia = manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
-    return Array.isArray(userInputs.tier2Memories) && userInputs.tier2Memories.length > 0
-      ? applyTier2MemoryReminders(withMedia, userInputs.tier2Memories)
+    return activeMemories.length > 0
+      ? applyTier2MemoryReminders(withMedia, activeMemories)
       : withMedia;
   });
 
@@ -271,8 +318,8 @@ export async function scanLevel1Queue(options = {}) {
     );
     const manualMedia = userInputs.mediaDefectsByCode ? userInputs.mediaDefectsByCode[normalized.code] : null;
     const withMedia = manualMedia ? applyManualMediaDefects(evaluated, manualMedia) : evaluated;
-    return Array.isArray(userInputs.tier2Memories) && userInputs.tier2Memories.length > 0
-      ? applyTier2MemoryReminders(withMedia, userInputs.tier2Memories)
+    return activeMemories.length > 0
+      ? applyTier2MemoryReminders(withMedia, activeMemories)
       : withMedia;
   });
 
@@ -285,6 +332,8 @@ export async function scanLevel1Queue(options = {}) {
     totalRawWt: rawWtList.length,
     wcResults,
     wtResults,
+    tier2AutoScan,
+    updatedTier2Memories: tier2AutoScan ? activeMemories : null,
     errors,
   };
 }
@@ -313,40 +362,8 @@ export async function scanTier2History(options = {}) {
     client.getAllTowings({}, { maxPages: 30 }),
   ]);
 
-  const inDateRange = (raw) => {
-    const dtStr = pickFirst(raw, ['updatedAt', 'submittedAt', 'submitAt', 'createdAt', 'claimDate']);
-    if (!dtStr) return true;
-    const dt = new Date(dtStr);
-    return Number.isNaN(dt.getTime()) || dt >= cutoff;
-  };
-
-  // Bắt chính xác tất cả dấu hiệu trả về / hậu kiểm / khóa ở cấp 2 trên dữ liệu thật của VinFast DMS S42001
-  const isWcTier2Candidate = (raw) => {
-    if (!inDateRange(raw)) return false;
-    const status = String(pickFirst(raw, ['status', 'claimStatus', 'approvalStatus']) || '').toUpperCase();
-    if (/(LEVEL_?2_RETURN|LEVEL_?2_REJECT|REJECT|RETURN|DECLIN|LOCK|CANCEL|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) {
-      return true;
-    }
-    if (Number(raw.isResubmissionLocked || 0) > 0 || raw.isResubmissionLocked === true) return true;
-    if (Number(raw.isAudit || 0) > 0 || raw.isAudit === true) return true;
-    if (raw.reason && String(raw.reason).trim()) return true;
-    // Các WC có approvalSequence >= 2 (từng đi qua vòng duyệt cấp 2 hoặc vòng nộp lại)
-    if (Number(raw.approvalSequence || 0) >= 2 && status !== 'APPROVED') return true;
-    return false;
-  };
-
-  const isWtTier2Candidate = (raw) => {
-    if (!inDateRange(raw)) return false;
-    const status = String(pickFirst(raw, ['status', 'towingStatus', 'approvalStatus']) || '').toUpperCase();
-    if (status === 'LEVEL_2_RETURNED') return true;
-    if (Number(raw.level2ReturnCount || 0) > 0) return true;
-    if (Boolean(raw.isSubmissionLocked)) return true;
-    if (/(LEVEL_?2|REJECT|LOCK|TRẢ VỀ|TỪ CHỐI|KHÓA)/i.test(status)) return true;
-    return false;
-  };
-
-  const wcCandidates = (wcPages.items || []).filter(isWcTier2Candidate);
-  const wtCandidates = (wtPages.items || []).filter(isWtTier2Candidate);
+  const wcCandidates = (wcPages.items || []).filter((r) => isWcTier2Candidate(r, cutoff));
+  const wtCandidates = (wtPages.items || []).filter((r) => isWtTier2Candidate(r, cutoff));
 
   onProgress(`Tìm thấy ${wcCandidates.length} WC & ${wtCandidates.length} WT có dấu hiệu cấp 2 trả về/khóa. Đang đọc chi tiết lịch sử duyệt...`);
 

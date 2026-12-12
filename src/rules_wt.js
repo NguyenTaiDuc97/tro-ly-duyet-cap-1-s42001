@@ -263,14 +263,14 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
   // WT-01: Mã RSA 12 ký tự & RSA tạo bù
   const expectedRsaLen = Number(config?.wt?.rsaCodeLength ?? 12);
   if (!wt.rsaCode) {
-    add('WT-01', SEVERITY.RED, `Mã RSA: ${MISSING_DATA_LABEL}.`, 'Bổ sung mã RSA (12 ký tự) khớp VIN và biển số.', 'Bổ sung mã RSA (12 ký tự) khớp VIN/biển số.');
+    add('WT-01', SEVERITY.RED, `Mã RSA: ${MISSING_DATA_LABEL}.`, 'Bổ sung mã RSA (12 ký tự) khớp VIN và biển số.', 'Thiếu mã RSA (12 ký tự), bổ sung đúng mã khớp VIN với biển số nha.');
   } else if (wt.rsaCode.length !== expectedRsaLen) {
     add(
       'WT-01',
       SEVERITY.RED,
       `Mã RSA "${wt.rsaCode}" có ${wt.rsaCode.length} ký tự (chuẩn ${expectedRsaLen} ký tự).`,
       'Kiểm tra và nhập đúng mã RSA 12 ký tự khớp VIN và biển số.',
-      `Kiểm tra lại mã RSA "${wt.rsaCode}" (chuẩn 12 ký tự, khớp VIN/biển số).`
+      `Mã RSA "${wt.rsaCode}" bị sai số ký tự (chuẩn 12 ký tự), check sửa lại cho khớp xe nha.`
     );
   }
   if (wt.plateMatchesAsset === false) {
@@ -279,7 +279,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Biển số xe trên WT KHÔNG khớp hồ sơ xe trên hệ thống (plateMatchesAsset = false).',
       'Kiểm tra và chỉnh lại biển số / VIN khớp đúng hồ sơ xe.',
-      'Biển số xe trên WT không khớp hồ sơ xe (VIN) → kiểm tra và sửa lại.'
+      'Biển số xe trên WT đang lệch với hồ sơ xe (VIN), check sửa lại giúp a nha.'
     );
   }
   if (/tạo bù|tao_?bu|backfill/i.test(`${wt.costNote} ${wt.towingReason} ${wt.customerNote}`)) {
@@ -289,7 +289,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
         SEVERITY.RED,
         'RSA tạo bù nhưng ô "Khách hàng ghi chú" thiếu từ khóa "RSA tạo bù".',
         'Bổ sung đúng cụm từ "RSA tạo bù" vào ô Khách hàng ghi chú và đính kèm ảnh CSKH VF xác nhận.',
-        'Bổ sung từ khóa "RSA tạo bù" vào ô Khách hàng ghi chú và ảnh CSKH VF xác nhận.'
+        'RSA tạo bù thì ghi rõ chữ "RSA tạo bù" vô ô Khách hàng ghi chú với kèm ảnh CSKH VinFast xác nhận nha.'
       );
     }
   }
@@ -310,7 +310,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       `Km khai DMS (${wt.kmDms} km) cao hơn Google Maps (${manualGmapsKm} km) là +${kmCheck.diffPercent.toFixed(1)}% (vượt ±${kmTolerance}%).`,
       `Sửa km tính phí thành B = ${kmCheck.recommendedB} km (không chấp nhận lý do đường sửa/đi vòng).`,
-      `Km Google Maps ${manualGmapsKm} km, WT khai ${wt.kmDms} km → sửa B = ${kmCheck.recommendedB}, tính lại CPCH.`
+      `Đo Google Maps có ${manualGmapsKm} km mà WT đang khai ${wt.kmDms} km, sửa lại thành ${kmCheck.recommendedB} km rồi tính lại tiền cứu hộ giúp a nha (cấp 2 không duyệt lý do đi vòng đâu).`
     );
   } else if (kmCheck.status === 'UNDER_CLAIMED') {
     add(
@@ -338,7 +338,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Có đại lý gần hơn nhưng ô "Nguyên nhân cứu hộ" thiếu ghi chú "+ĐL gần nhất x km".',
       'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.',
-      'Bổ sung "+ĐL gần nhất x km" vào ô Nguyên nhân cứu hộ.'
+      'Có đại lý khác gần hơn thì ghi thêm "+ĐL gần nhất x km" vô ô Nguyên nhân cứu hộ nha.'
     );
   }
 
@@ -356,7 +356,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Xe GSM / biển vàng doanh nghiệp KHÔNG được áp dụng miễn phí kích bình 12V và kéo xe hết pin.',
       'Kiểm tra đăng ký xe (chỉ trừ xe biển trắng cho khách thuê); không duyệt miễn phí nếu là xe dịch vụ/biển vàng.',
-      'Xe GSM / biển vàng doanh nghiệp không được miễn phí kéo hết pin / kích bình 12V (WT-04).'
+      'Xe GSM/biển vàng doanh nghiệp không được miễn phí kéo hết pin với kích bình 12V, check lại đăng ký xe giúp a nha.'
     );
   }
 
@@ -367,7 +367,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO trên WT (${wt.odoWt} km) không khớp ODO trên WO (${wt.odoWo} km).`,
       `Sửa lại ODO khớp với ảnh ODO thực tế và WO (${wt.odoWo} km).`,
-      `Sửa ODO trên WT (${wt.odoWt}) khớp WO/ảnh ODO (${wt.odoWo}).`
+      `Số ODO trên WT (${wt.odoWt}) lệch với WO (${wt.odoWo}), sửa lại cho khớp ảnh ODO giúp a nha.`
     );
   }
   const activeOdo = wt.odoWt ?? wt.odoWo;
@@ -377,7 +377,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       `ODO (${activeOdo} km) nhỏ hơn ODO lần vào xưởng trước (${wt.previousOdo} km).`,
       'Kiểm tra lại ảnh ODO (đảm bảo không chụp nhầm Trip A/B).',
-      `Kiểm tra lại ảnh ODO (số hiện tại ${activeOdo} nhỏ hơn lần trước ${wt.previousOdo}, lưu ý không chụp Trip A/B).`
+      `Số ODO (${activeOdo} km) nhỏ hơn lần vào xưởng trước (${wt.previousOdo} km), check lại ảnh ODO kẻo chụp nhầm Trip A/B nha.`
     );
   }
 
@@ -420,7 +420,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
     const hasDelayProof = Boolean(context.hasCustomerDelayProof);
     if (!hasDelayProof) {
       arrivalPassed = false;
-      const isAbnormalGap = actualMinutes >= 1440; // >= 24 giờ: rất dễ là nhập nhầm ngày/tháng trên DMS
+      const isAbnormalGap = actualMinutes >= 1440;
       const durText = formatDurationVi(actualMinutes);
 
       if (claimedSurcharges.length > 0) {
@@ -431,7 +431,9 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
           isAbnormalGap
             ? `Kiểm tra lại ngày/giờ tạo RSA & CHV tới trên DMS; nếu thực tế trễ giờ thì bỏ toàn bộ phụ phí (${claimedSurcharges.join(', ')}) hoặc bổ sung bằng chứng khách đồng ý lùi giờ.`
             : `Bỏ toàn bộ phụ phí (${claimedSurcharges.join(', ')}) (D = 1, E = 1), hoặc bổ sung bằng chứng khách đồng ý lùi giờ.`,
-          `CHV tới nơi sau ${durText} > ${allowedMinutes}p cho phép${timePairText} nhưng vẫn tính phụ phí (${claimedSurcharges.join(', ')}) → bỏ toàn bộ phụ phí${isAbnormalGap ? ' (hoặc kiểm tra lại ngày/giờ nhập nhầm trên DMS)' : ' hoặc bổ sung bằng chứng khách đồng ý lùi giờ'}.`
+          isAbnormalGap
+            ? `Giờ tạo RSA với giờ CHV tới đang lệch tận ${durText} mà còn tính phụ phí ${claimedSurcharges.join(', ')}, check lại xem có nhập nhầm ngày không nha, còn nếu tới trễ thật thì bỏ phụ phí ra giúp a.`
+            : `CHV tới trễ ${actualMinutes} phút (quy định ${allowedMinutes} phút) mà vẫn tính phụ phí ${claimedSurcharges.join(', ')}, bỏ phụ phí ra giúp a nha (nếu khách hẹn lùi giờ thì chụp tin nhắn đính kèm lên).`
         );
       } else if (isAbnormalGap) {
         add(
@@ -480,10 +482,10 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       : { cpch: null, missingA1: false };
 
   if (wt.pullFee > Number(config?.wt?.pricing?.maxPullFeeVnd ?? 1000000)) {
-    add('WT-07', SEVERITY.RED, `Phí kéo xe (${wt.pullFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 1.000.000đ.`, 'Giảm phí kéo xe ≤ 1.000.000đ.', 'Điều chỉnh phí kéo xe ≤ 1.000.000đ.');
+    add('WT-07', SEVERITY.RED, `Phí kéo xe (${wt.pullFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 1.000.000đ.`, 'Giảm phí kéo xe ≤ 1.000.000đ.', 'Phí kéo xe đang quá mức tối đa 1 triệu, chỉnh lại ≤ 1 triệu giúp a nha.');
   }
   if (wt.craneFee > Number(config?.wt?.pricing?.maxCraneFeeVnd ?? 3000000)) {
-    add('WT-07', SEVERITY.RED, `Phí cẩu xe (${wt.craneFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 3.000.000đ.`, 'Giảm phí cẩu xe ≤ 3.000.000đ.', 'Điều chỉnh phí cẩu xe ≤ 3.000.000đ.');
+    add('WT-07', SEVERITY.RED, `Phí cẩu xe (${wt.craneFee.toLocaleString('vi-VN')}đ) vượt mức tối đa 3.000.000đ.`, 'Giảm phí cẩu xe ≤ 3.000.000đ.', 'Phí cẩu xe đang quá mức tối đa 3 triệu, chỉnh lại ≤ 3 triệu giúp a nha.');
   }
 
   if (cpchResult.missingA1) {
@@ -502,7 +504,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
         SEVERITY.RED,
         `Số tiền XDV đề xuất (${wt.totalAmount.toLocaleString('vi-VN')}đ) lệch ${diff.toLocaleString('vi-VN')}đ so với CPCH tính đúng (${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT).`,
         `Sửa lại tổng CPCH trước VAT thành ${cpchResult.cpch.toLocaleString('vi-VN')}đ (${cpchResult.noteFormula}).`,
-        `Tính lại CPCH đúng = ${cpchResult.cpch.toLocaleString('vi-VN')}đ trước VAT (${cpchResult.noteFormula}), hiện đề xuất ${wt.totalAmount.toLocaleString('vi-VN')}đ.`
+        `Tiền cứu hộ trước VAT đang khai ${wt.totalAmount.toLocaleString('vi-VN')}đ, tính đúng là ${cpchResult.cpch.toLocaleString('vi-VN')}đ (${cpchResult.noteFormula}), sửa lại giúp a nha.`
       );
     }
   }
@@ -522,7 +524,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Ghi chú có nhắc con lăn nhưng ô chi phí con lăn đang bằng 0 (nghi nhập sai ô như ca WT-26-09-0013).',
       'Kiểm tra và nhập chi phí con lăn (100.000đ/cái) vào đúng ô Con lăn.',
-      'Nhập chi phí con lăn (100k/cái) vào đúng ô Con lăn.'
+      'Tiền con lăn (100k/cái) đang nhập sai ô, nhập lại vô đúng ô Con lăn giúp a nha.'
     );
   }
 
@@ -534,7 +536,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Có khoản chi phí câu bình (không nằm trong danh mục được phép, dễ bị cấp 2 từ chối như ca WT-26-08-0002).',
       'Loại bỏ chi phí câu bình khỏi đề xuất WT.',
-      'Loại bỏ chi phí câu bình khỏi đề xuất (không được cấp 2 duyệt).'
+      'Bỏ khoản câu bình ra giúp a nha, khoản này cấp 2 không duyệt đâu.'
     );
   }
 
@@ -548,7 +550,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
       SEVERITY.RED,
       'Không đọc được file ảnh/video đính kèm nào trên WT (cần đủ 9 mục bắt buộc).',
       'Bổ sung đủ 9 mục ảnh/video và biên bản giao nhận đủ 3 chữ ký (KH – XDV – ĐV cứu hộ).',
-      'Bổ sung đầy đủ 9 mục ảnh/video cứu hộ và biên bản giao nhận đủ 3 chữ ký.'
+      'Chưa thấy up ảnh/video cứu hộ với biên bản giao nhận đủ 3 chữ ký, up bổ sung lên giúp a nha.'
     );
   } else {
     const presentDocTypes = new Set(attachments.map((a) => a.docType).filter(Boolean));
@@ -568,7 +570,7 @@ export function evaluateWtClaim(wt, context = {}, config = {}) {
           SEVERITY.RED,
           `Thiếu ảnh/video ở ${missingSlots.length} mục bắt buộc trên DMS: ${missingSlots.join(', ')}.`,
           `Bổ sung ảnh/video cho các mục còn thiếu: ${missingSlots.join(', ')}.`,
-          `Bổ sung ảnh/video còn thiếu: ${missingSlots.join(', ')}.`
+          `Còn thiếu: ${missingSlots.join(', ')}, up bổ sung lên giúp a nha.`
         );
       }
     }

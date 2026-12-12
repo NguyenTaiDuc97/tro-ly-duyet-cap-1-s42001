@@ -134,10 +134,29 @@ export function mountLevel1Assistant(CONFIG) {
     githubGistToken: String(saved.githubGistToken || ''),
     githubGistId: String(saved.githubGistId || ''),
     lastSyncedAt: saved.lastSyncedAt || null,
-    tier2Memories:
-      Array.isArray(saved.tier2Memories) && saved.tier2Memories.length > 0
-        ? saved.tier2Memories
-        : createDefaultSeededMemories(),
+    tier2Memories: (() => {
+      const defaults = createDefaultSeededMemories();
+      if (!Array.isArray(saved.tier2Memories) || saved.tier2Memories.length === 0) return defaults;
+      const defaultById = new Map(defaults.map((m) => [m.id, m]));
+      return saved.tier2Memories.map((m) => {
+        if (m && m.source === 'seed' && defaultById.has(m.id)) {
+          const fresh = defaultById.get(m.id);
+          return {
+            ...fresh,
+            enabled: m.enabled !== undefined ? m.enabled : fresh.enabled,
+            severity: m.severity || fresh.severity,
+            hitCount: Math.max(Number(m.hitCount || 0), Number(fresh.hitCount || 0)),
+            examples: Array.isArray(m.examples) && m.examples.length > 0 ? m.examples : fresh.examples,
+            cvdvs: Array.isArray(m.cvdvs) ? m.cvdvs : fresh.cvdvs,
+            sampleComments:
+              Array.isArray(m.sampleComments) && m.sampleComments.length > 0
+                ? m.sampleComments
+                : fresh.sampleComments,
+          };
+        }
+        return m;
+      });
+    })(),
     tier2Live: saved.tier2Live || null,
     tier2ScanMonths: Number(saved.tier2ScanMonths || 6),
     tier2FilterType: 'ALL',
@@ -435,8 +454,8 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.4.0</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự động kiểm tra • 🧠 Ghi nhớ Cấp 2 trả về • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo</div>
+          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.4.1</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự soi giống Cấp 2 trả về • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo tự nhiên</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
@@ -1327,7 +1346,8 @@ export function mountLevel1Assistant(CONFIG) {
           .map(
             (f) => {
               const pillCls = f.isTier2Memory ? (f.severity === SEVERITY.RED ? 'red' : 'purple') : f.severity === SEVERITY.RED ? 'red' : 'yellow';
-              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
+              const pillLabel = f.isTier2Memory ? 'Giống Cấp 2 trả về' : f.ruleId;
+              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(pillLabel)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
             }
           )
           .join('');
@@ -1404,7 +1424,8 @@ export function mountLevel1Assistant(CONFIG) {
           .map(
             (f) => {
               const pillCls = f.isTier2Memory ? (f.severity === SEVERITY.RED ? 'red' : 'purple') : f.severity === SEVERITY.RED ? 'red' : 'yellow';
-              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(f.ruleId)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
+              const pillLabel = f.isTier2Memory ? 'Giống Cấp 2 trả về' : f.ruleId;
+              return `<div style="margin-bottom:4px;"><span class="s42-pill ${pillCls}">${esc(pillLabel)}</span> ${esc(f.message)}${f.action && !f.isTier2Memory ? `<br/><em>→ ${esc(f.action)}</em>` : ''}</div>`;
             }
           )
           .join('');
@@ -1588,7 +1609,7 @@ export function mountLevel1Assistant(CONFIG) {
           <div>
             <strong style="font-size:14px;">🧠 Học từ Cấp 2 trả về &amp; Tự động nhắc lần sau (để không rớt Cấp 2)</strong>
             <div style="font-size:12px;color:#475569;margin-top:2px;">
-              Quét toàn bộ WC &amp; WT bị <strong>Cấp 2 / VF / BHTC / Hậu kiểm trả về hoặc khóa</strong> → tự rút bài học lưu bền vào Sổ tay → tự động hiện thẻ <span class="s42-pill purple">MEM-C2</span> nhắc ngay khi anh duyệt cấp 1 &amp; đưa vào prompt cho 🤖 AI soi ảnh!
+              App tự cập nhật lịch sử <strong>Cấp 2 / VF / BHTC / Hậu kiểm trả về hoặc khóa</strong> khi quét chờ cấp 1 → chỉ bật thẻ <span class="s42-pill purple">Giống Cấp 2 trả về</span> &amp; lồng vào tin nhắn Zalo <strong>khi hồ sơ thật sự có dấu hiệu sai giống đợt trước</strong> (không nhắc tràn lan).
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -2280,6 +2301,10 @@ export function mountLevel1Assistant(CONFIG) {
     statusEl.textContent = mode === 'recent_5' ? 'Đang quét 5 WC + 5 WT gần nhất...' : 'Đang tự động kiểm tra lệnh chờ duyệt cấp 1...';
 
     try {
+      const lastT2Time = state.tier2Live?.scannedAt ? new Date(state.tier2Live.scannedAt).getTime() : 0;
+      const shouldAutoRefreshTier2 =
+        mode === 'pending_l1' && (!lastT2Time || Number.isNaN(lastT2Time) || Date.now() - lastT2Time > 6 * 3600 * 1000);
+
       const res = await scanLevel1Queue({
         config: getEffectiveConfig(),
         mode,
@@ -2288,6 +2313,7 @@ export function mountLevel1Assistant(CONFIG) {
           checkedPhotosByCode: state.checkedPhotosByCode,
           mediaDefectsByCode: state.mediaDefectsByCode,
           tier2Memories: state.tier2Memories,
+          shouldAutoRefreshTier2,
           a1: state.a1,
         },
         onProgress: (msg) => {
@@ -2295,6 +2321,15 @@ export function mountLevel1Assistant(CONFIG) {
         },
       });
       state.lastScan = res;
+      if (res.tier2AutoScan) {
+        state.tier2Live = res.tier2AutoScan;
+      }
+      if (Array.isArray(res.updatedTier2Memories) && res.updatedTier2Memories.length > 0) {
+        state.tier2Memories = res.updatedTier2Memories;
+        persistState();
+      } else if (res.tier2AutoScan) {
+        persistState();
+      }
       if (state.syncEnabled && state.githubGistToken) {
         await syncScanToMobile(true);
       }
