@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.5.0
+// @version      1.5.1
 // @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng Thường/VOR/Urgent VOR, săn WO quên tạo WC, xe nằm xưởng, đếm ngược 3 ngày trả về, sót bảng kê WCS, kho thu hồi WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -241,12 +241,12 @@ const CONFIG = {
     "kpiDefaultDays": 30
   },
   "parts": {
-    "customOrderEndpoint": "",
+    "customOrderEndpoint": "purchase-orders",
     "customInventoryEndpoint": "",
     "candidateOrderEndpoints": [
+      "purchase-orders",
       "parts/orders",
       "part-orders",
-      "purchase-orders",
       "spare-parts/orders",
       "inventory/purchase-orders",
       "orders/parts"
@@ -257,6 +257,8 @@ const CONFIG = {
       "spare-parts/inventory",
       "parts/stock"
     ],
+    "statusCodeMap": {},
+    "activeEtaWindowDays": 21,
     "cutoffTime": {
       "vor": "14:30",
       "urgentVor": "15:30",
@@ -5671,6 +5673,18 @@ async function discoverPartsApi({
     }
   }
 
+  // Đọc thử 1 đơn chi tiết (CHỈ ĐỌC GET) để lấy schema mục items[] bên trong đơn PO
+  let orderDetailSampleSchema = null;
+  if (winningOrderEndpoint && !sessionExpired && orderItems.length > 0 && orderItems[0]?.id) {
+    try {
+      const detailPayload = await client.get(`${winningOrderEndpoint}/${encodeURIComponent(orderItems[0].id)}`);
+      const detailRec = unwrapDetail(detailPayload).record;
+      if (detailRec) orderDetailSampleSchema = buildSchemaTree([detailRec]);
+    } catch (_) {
+      // Không bắt buộc nếu endpoint không hỗ trợ detail
+    }
+  }
+
   return {
     discoveredAt: new Date().toISOString(),
     sessionExpired,
@@ -5688,7 +5702,9 @@ async function discoverPartsApi({
       observedDmsApiPaths: observed.allPaths,
       triedOrders,
       triedInventory,
+      orderDistinctEnums: orderItems.length > 0 ? collectDistinctEnums(orderItems) : {},
       orderSampleSchema: orderRawSample ? buildSchemaTree(orderRawSample) : null,
+      orderDetailSampleSchema,
       inventorySampleSchema: inventoryRawSample ? buildSchemaTree(inventoryRawSample) : null,
     },
   };
@@ -5696,27 +5712,44 @@ async function discoverPartsApi({
 
 /**
  * Chuẩn hóa loại đơn đặt hàng phụ tùng: URGENT_VOR | VOR | STOCK | OTHER.
+ * Hỗ trợ đầy đủ mã SAP/VinFast DMS thật: ZVOR (VOR), ZVOP (Đơn thường), ZVOU/ZUVO/ZVUR (Urgent VOR) & purchaseOrderCategory (STOCK / CUSTOMER).
  */
-function classifyPartOrderType(rawTypeText) {
+function classifyPartOrderType(rawTypeText, categoryText = '', deliveryPriority = '') {
   const s = String(rawTypeText || '').trim().toUpperCase();
-  if (!s) return { code: 'OTHER', label: 'Khác / Chưa rõ' };
-  if (/(URGENT[\s_-]*VOR|UREN[\s_-]*VOR|U-?VOR|EMERGENCY|KHẨN|URGENT)/i.test(s)) {
-    return { code: 'URGENT_VOR', label: 'Urgent VOR' };
+  const cat = String(categoryText || '').trim().toUpperCase();
+  const prio = String(deliveryPriority || '').trim().toUpperCase();
+
+  if (/(ZVOU|ZUVO|ZUVR|ZVUR|URGENT[\s_-]*VOR|UREN[\s_-]*VOR|U-?VOR|EMERGENCY|KHẨN|URGENT)/i.test(`${s} ${prio}`)) {
+    return { code: 'URGENT_VOR', label: s ? `Urgent VOR (${s})` : 'Urgent VOR' };
   }
-  if (/\bVOR\b|VEHICLE[\s_-]*OFF[\s_-]*ROAD/i.test(s)) {
-    return { code: 'VOR', label: 'VOR' };
+  if (/(^ZVOR$|\bVOR\b|VEHICLE[\s_-]*OFF[\s_-]*ROAD)/i.test(s)) {
+    return { code: 'VOR', label: s === 'ZVOR' ? 'VOR (ZVOR)' : 'VOR' };
   }
-  if (/(STOCK|NORMAL|STANDARD|REGULAR|ROUTINE|THƯỜNG|DỰ TRỮ|TỒN KHO|REPLENISH)/i.test(s)) {
-    return { code: 'STOCK', label: 'Đơn thường' };
+  if (/(^ZVOP$|^ZSTO$|^ZSTD$|^ZNOR$|STOCK|NORMAL|STANDARD|REGULAR|ROUTINE|THƯỜNG|DỰ TRỮ|TỒN KHO|REPLENISH)/i.test(s)) {
+    return { code: 'STOCK', label: s === 'ZVOP' ? 'Đơn thường (ZVOP)' : 'Đơn thường' };
   }
+  if (cat === 'CUSTOMER') {
+    return { code: 'VOR', label: s ? `Đơn theo xe (${s})` : 'VOR (Theo xe)' };
+  }
+  if (cat === 'STOCK') {
+    return { code: 'STOCK', label: s ? `Đơn thường (${s})` : 'Đơn thường' };
+  }
+  if (!s) return { code: 'OTHER', label: 'Chưa rõ loại đơn' };
   return { code: 'OTHER', label: String(rawTypeText).trim() };
 }
 
 /**
  * Chuẩn hóa trạng thái đơn đặt hàng phụ tùng.
+ * Hỗ trợ cả chữ (DRAFT/ORDERED/RECEIVED...) và bảng map mã số status của DMS (`config.parts.statusCodeMap`).
  */
-function classifyPartOrderStatus(rawStatus) {
-  const s = String(rawStatus || '').trim().toUpperCase();
+function classifyPartOrderStatus(rawStatus, raw = {}, config = {}) {
+  if (raw?.cancelledDate || raw?.cancelledReason) return 'CANCELLED';
+
+  const rawStr = String(rawStatus ?? '').trim();
+  const customMap = config?.parts?.statusCodeMap || {};
+  const mapped = customMap[rawStr] || customMap[rawStr.toUpperCase()];
+  const s = String(mapped || rawStr).trim().toUpperCase();
+
   if (/(CANCEL|VOID|REJECT|DELETED|HỦY|TỪ CHỐI)/i.test(s)) return 'CANCELLED';
   if (/(RECEIVED|DELIVERED|COMPLETED|GRN|IN_STOCK|ARRIVED|CLOSED|ĐÃ NHẬN|ĐÃ NHẬP|HOÀN THÀNH)/i.test(s)) return 'RECEIVED';
   if (/(BACKORDER|BACK_ORDER|\bBO\b|OUT_OF_STOCK|SHORTAGE|CHỜ HÀNG|THIẾU HÀNG)/i.test(s)) return 'BACKORDER';
@@ -5725,14 +5758,18 @@ function classifyPartOrderStatus(rawStatus) {
   return 'ORDERED';
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
- * Chuẩn hóa 1 bản ghi đơn đặt hàng phụ tùng từ JSON thô của DMS.
+ * Chuẩn hóa 1 bản ghi đơn đặt hàng phụ tùng từ JSON thô của DMS (`purchase-orders`).
  */
-function normalizePartOrderRecord(raw) {
+function normalizePartOrderRecord(raw, config = {}) {
   if (!raw || typeof raw !== 'object') return null;
 
+  // Ưu tiên `purchaseNumber` (VD: S42001PO26121210) — tránh rơi xuống UUID dài `id`
   const orderNumber = String(
     pickFirst(raw, [
+      'purchaseNumber',
       'orderNumber',
       'poNumber',
       'purchaseOrderNumber',
@@ -5742,45 +5779,55 @@ function normalizePartOrderRecord(raw) {
       'id',
     ]) || MISSING_DATA_LABEL
   ).trim();
+  const isUuidFallback = UUID_RE.test(orderNumber);
 
   const rawType = pickFirst(raw, [
+    'salesOrderType',
     'orderType',
     'purchaseOrderType',
     'partOrderType',
     'type',
     'priority',
-    'orderCategory',
     'orderTypeLabel',
   ]);
-  const typeInfo = classifyPartOrderType(rawType);
+  const orderCategory = String(pickFirst(raw, ['purchaseOrderCategory', 'orderCategory']) || '').trim().toUpperCase();
+  const deliveryPriority = String(pickFirst(raw, ['deliveryPriority']) || '').trim();
+  const typeInfo = classifyPartOrderType(rawType, orderCategory, deliveryPriority);
 
   const rawStatus = String(
-    pickFirst(raw, ['status', 'orderStatus', 'poStatus', 'deliveryStatus', 'approvalStatus']) || ''
+    pickFirst(raw, ['status', 'orderStatus', 'poStatus', 'deliveryStatus', 'approvalStatus']) ?? ''
   ).trim();
-  const statusGroup = classifyPartOrderStatus(rawStatus);
+  const statusIsNumericCode = /^\d+$/.test(rawStatus) && !config?.parts?.statusCodeMap?.[rawStatus];
+  const statusGroup = classifyPartOrderStatus(rawStatus, raw, config);
 
   const workOrderNumber = String(
-    pickFirst(raw, ['workOrderNumber', 'woNumber', 'repairOrderNumber', 'workOrder.workOrderNumber']) || ''
+    pickFirst(raw, [
+      'referenceWorkOrderNumber',
+      'workOrderNumber',
+      'woNumber',
+      'repairOrderNumber',
+      'workOrder.workOrderNumber',
+    ]) || ''
   ).trim();
   const vin = String(pickFirst(raw, ['vin', 'vehicleVin', 'asset.vin', 'workOrder.vin']) || '').trim().toUpperCase();
   const licensePlate = String(
     pickFirst(raw, ['licensePlate', 'plateNumber', 'vehiclePlate', 'workOrder.licensePlate']) || ''
   ).trim();
 
-  const cvdvFullName = String(
+  // Tách rạch ròi Người tạo đơn PO (Phụ tùng) vs CVDV phụ trách xe
+  const orderCreatorName = String(pickFirst(raw, ['createdByName', 'updatedByName', 'requestedByName']) || '').trim();
+  const explicitCvdv = String(
     pickFirst(raw, [
       'assignedServiceAdvisorName',
       'serviceAdvisorName',
       'workOrder.assignedServiceAdvisorName',
       'advisorName',
-      'requestedByName',
-      'createdByName',
-    ]) || MISSING_DATA_LABEL
+    ]) || ''
   ).trim();
 
   const createdAt = toDateOrNull(pickFirst(raw, ['createdAt', 'orderDate', 'orderedAt', 'submittedAt']));
   const etaDate = toDateOrNull(
-    pickFirst(raw, ['etaDate', 'expectedDeliveryDate', 'estimatedDeliveryDate', 'eta', 'promisedDate'])
+    pickFirst(raw, ['expectedDeliveryDate', 'requestDeliveryDate', 'etaDate', 'estimatedDeliveryDate', 'eta', 'promisedDate'])
   );
   const receivedAt = toDateOrNull(
     pickFirst(raw, ['receivedAt', 'deliveredAt', 'grnDate', 'goodsReceivedDate', 'actualDeliveryDate'])
@@ -5815,20 +5862,29 @@ function normalizePartOrderRecord(raw) {
   return {
     id: raw.id || orderNumber,
     orderNumber,
+    isUuidFallback,
     orderType: typeInfo.code,
     orderTypeLabel: typeInfo.label,
+    salesOrderType: String(rawType || '').trim().toUpperCase(),
+    orderCategory,
+    deliveryPriority,
     rawStatus,
+    statusIsNumericCode,
     statusGroup,
     workOrderNumber,
     vin,
     licensePlate,
-    cvdvFullName,
+    orderCreatorName: orderCreatorName || MISSING_DATA_LABEL,
+    cvdvFullName: explicitCvdv || '',
     createdAt,
     etaDate,
     receivedAt,
     items,
-    totalAmount: toNumberOrNull(pickFirst(raw, ['totalAmount', 'totalPrice', 'grandTotal'])),
-    note: String(pickFirst(raw, ['note', 'remarks', 'dealerNote']) || '').trim(),
+    totalOrderQuantity: toNumberOrNull(pickFirst(raw, ['totalOrderQuantity', 'totalQuantity'])),
+    totalAmount: toNumberOrNull(
+      pickFirst(raw, ['estimatedWholesalesAmount', 'totalRetailBasePrice', 'totalAmount', 'totalPrice', 'grandTotal'])
+    ),
+    note: String(pickFirst(raw, ['description', 'note', 'remarks', 'dealerNote']) || '').trim(),
     raw,
   };
 }
@@ -5883,9 +5939,27 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
       ? context.inventoryMap
       : buildInventoryStockMap(context.rawInventoryList || []);
 
+  const activeEtaWindowDays = Number(partsCfg?.activeEtaWindowDays ?? 21);
+
   const orders = (rawOrders || [])
-    .map((r) => (r && r.statusGroup && r.orderTypeLabel && Array.isArray(r.items) ? r : normalizePartOrderRecord(r)))
-    .filter(Boolean);
+    .map((r) => (r && r.statusGroup && r.orderTypeLabel && Array.isArray(r.items) ? r : normalizePartOrderRecord(r, config)))
+    .filter(Boolean)
+    .map((ord) => {
+      // Làm giàu biển số / VIN / họ tên đầy đủ CVDV thật từ lệnh sửa chữa liên kết (referenceWorkOrderNumber)
+      const linkedWo = ord.workOrderNumber ? woByNumber.get(ord.workOrderNumber.toUpperCase()) : null;
+      if (!linkedWo) return ord;
+      const woPlate = String(pickFirst(linkedWo, ['licensePlate', 'plateNumber', 'vehiclePlate']) || '').trim();
+      const woVin = String(pickFirst(linkedWo, ['vin', 'vehicleVin']) || '').trim().toUpperCase();
+      const woCvdv = String(
+        pickFirst(linkedWo, ['assignedServiceAdvisorName', 'serviceAdvisorName', 'advisorName']) || ''
+      ).trim();
+      return {
+        ...ord,
+        licensePlate: ord.licensePlate || woPlate,
+        vin: ord.vin || woVin,
+        cvdvFullName: ord.cvdvFullName || woCvdv,
+      };
+    });
 
   // Lập index phát hiện đặt trùng mã PT trên cùng VIN hoặc WO trong 14 ngày (PT-02)
   const dupGroups = new Map();
@@ -5922,22 +5996,30 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
     const linkedWoClosed = Boolean(
       linkedWo && (/(CLOSED|COMPLETED|INVOICED|CANCEL|ĐÓNG|HOÀN THÀNH)/i.test(linkedWoStatus) || linkedWo.invoicedDate)
     );
+    const waitDays = ord.createdAt ? partsDiffDays(ord.createdAt, now) : null;
+    const overdueEtaDays = ord.etaDate ? partsDiffDays(ord.etaDate, now) : null;
+    // Nếu status của DMS là mã số chưa ánh xạ ("2", "3"...) và WO đã đóng hoặc đơn cũ hơn activeEtaWindowDays → coi là đơn lịch sử đã xử lý để tránh báo đỏ oan
+    const isLikelyHistoricalFulfilled =
+      Boolean(ord.statusIsNumericCode) &&
+      (linkedWoClosed ||
+        (overdueEtaDays !== null && overdueEtaDays > activeEtaWindowDays) ||
+        (waitDays !== null && waitDays > activeEtaWindowDays));
 
     // PT-01: Kiểm soát đúng loại đơn VOR / Urgent VOR
-    if (isVorFamily) {
-      if (!ord.workOrderNumber || !ord.vin) {
+    if (isVorFamily && !isLikelyHistoricalFulfilled) {
+      if (!ord.workOrderNumber) {
         add(
           'PT-01',
           SEVERITY.RED,
-          `Đơn ${ord.orderTypeLabel} nhưng thiếu ${!ord.workOrderNumber ? 'mã WO' : ''}${!ord.workOrderNumber && !ord.vin ? ' và ' : ''}${!ord.vin ? 'số VIN' : ''}.`,
-          `Đơn ${ord.orderTypeLabel} bắt buộc gắn đúng WO xe đang nằm xưởng với VIN nha, không đúng là dễ bị hãng phạt đó.`
+          `Đơn ${ord.orderTypeLabel} nhưng thiếu mã lệnh sửa chữa (WO).`,
+          `Đơn ${ord.orderNumber} (${ord.orderTypeLabel}) bắt buộc gắn đúng mã WO xe đang nằm xưởng nha, không gắn WO là dễ bị hãng phạt đó.`
         );
-      } else if (linkedWo && linkedWoClosed && ord.statusGroup !== 'RECEIVED') {
+      } else if (linkedWo && linkedWoClosed && !ord.statusIsNumericCode && ord.statusGroup !== 'RECEIVED') {
         add(
           'PT-01',
           SEVERITY.RED,
           `Đơn ${ord.orderTypeLabel} gắn WO ${ord.workOrderNumber} nhưng WO này đã đóng (${linkedWoStatus || 'INVOICED'}).`,
-          `WO ${ord.workOrderNumber} đã đóng rồi mà vẫn đang treo đơn ${ord.orderTypeLabel}, check lại kẻo đặt nhầm nha.`
+          `WO ${ord.workOrderNumber} đã đóng rồi mà vẫn đang treo đơn ${ord.orderNumber} (${ord.orderTypeLabel}), check lại kẻo đặt nhầm nha.`
         );
       }
 
@@ -5949,14 +6031,14 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
           'PT-01',
           SEVERITY.YELLOW,
           `Đơn ${ord.orderTypeLabel} có mã nghi hàng bảo dưỡng thường (${routineHits.map((x) => x.partName || x.partCode).slice(0, 2).join(', ')}).`,
-          `Soát lại mấy mã bảo dưỡng thường trên đơn ${ord.orderTypeLabel} xem có thật sự xe nằm xưởng không nha, tránh bị cắt hỗ trợ VOR.`
+          `Soát lại mấy mã bảo dưỡng thường trên đơn ${ord.orderNumber} (${ord.orderTypeLabel}) xem có thật sự xe nằm xưởng không nha, tránh bị cắt hỗ trợ VOR.`
         );
       }
     }
 
     // PT-02: Đặt trùng mã phụ tùng trên cùng VIN/WO trong 14 ngày
     const entityKey = ord.vin || (ord.workOrderNumber ? `WO:${ord.workOrderNumber.toUpperCase()}` : '');
-    if (entityKey) {
+    if (entityKey && !isLikelyHistoricalFulfilled) {
       for (const li of ord.items) {
         if (!li.partCode) continue;
         const siblings = (dupGroups.get(`${entityKey}::${li.partCode}`) || []).filter((other) => {
@@ -5969,7 +6051,7 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
             'PT-02',
             SEVERITY.RED,
             `Đặt trùng mã ${li.partCode}${li.partName ? ` (${li.partName})` : ''} với đơn ${siblings[0].orderNumber} trên cùng xe.`,
-            `Mã ${li.partCode} đang bị đặt trùng với đơn ${siblings[0].orderNumber}, check hủy bớt 1 đơn giúp a kẻo dư tồn kho nha.`
+            `Mã ${li.partCode} đang bị đặt trùng giữa đơn ${ord.orderNumber} với đơn ${siblings[0].orderNumber}, check hủy bớt 1 đơn giúp a kẻo dư tồn kho nha.`
           );
           break;
         }
@@ -5977,7 +6059,7 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
     }
 
     // PT-03: Kho S42001 đang có tồn nhưng vẫn đặt VOR / Urgent VOR
-    if (isVorFamily && ord.statusGroup !== 'RECEIVED' && stockMap.size > 0) {
+    if (isVorFamily && ord.statusGroup !== 'RECEIVED' && !isLikelyHistoricalFulfilled && stockMap.size > 0) {
       const inStockParts = ord.items.filter((li) => li.partCode && (stockMap.get(li.partCode) || 0) > 0);
       if (inStockParts.length > 0) {
         const desc = inStockParts
@@ -5988,7 +6070,7 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
           'PT-03',
           SEVERITY.RED,
           `Kho S42001 đang còn tồn ${desc} nhưng lại đặt đơn ${ord.orderTypeLabel}.`,
-          `Kho mình đang còn tồn ${desc}, check lấy hàng kho ra lắp trước chứ đừng đẩy ${ord.orderTypeLabel} nha.`
+          `Kho mình đang còn tồn ${desc}, check lấy hàng kho ra lắp trước chứ đừng đẩy đơn ${ord.orderNumber} (${ord.orderTypeLabel}) nha.`
         );
       }
     }
@@ -6017,33 +6099,32 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
       }
     }
 
-    // PT-05: Quá ETA hoặc Backorder treo lâu
-    const waitDays = ord.createdAt ? partsDiffDays(ord.createdAt, now) : null;
-    if (ord.statusGroup === 'ORDERED' || ord.statusGroup === 'BACKORDER') {
-      const overdueEtaDays = ord.etaDate ? partsDiffDays(ord.etaDate, now) : null;
+    // PT-05: Quá ETA hoặc Backorder treo lâu (chỉ báo đơn đang hoạt động, bỏ qua đơn lịch sử đã đóng/quá cũ khi status là mã số)
+    if ((ord.statusGroup === 'ORDERED' || ord.statusGroup === 'BACKORDER') && !isLikelyHistoricalFulfilled) {
       const limitDays = maxWait[ord.orderType] ?? 4;
       const isBackorder =
         ord.statusGroup === 'BACKORDER' ||
         ord.items.some((li) => li.backorderQty > 0 || /BACKORDER|\bBO\b/i.test(li.lineStatus));
 
       if (overdueEtaDays !== null && overdueEtaDays > 0) {
+        const cvdvNote = ord.cvdvFullName ? ` và báo ${ord.cvdvFullName} gọi cập nhật khách` : '';
         add(
           'PT-05',
           SEVERITY.RED,
-          `Đơn ${ord.orderTypeLabel} quá hạn ETA ${overdueEtaDays} ngày (ETA ${partsFmtDateShort(ord.etaDate)}).`,
-          `Hối kho VinFast đơn ${ord.orderNumber} (quá ETA ${overdueEtaDays} ngày) và báo CVDV ${ord.cvdvFullName} gọi cập nhật khách nha.`,
-          'BOTH'
+          `Quá hạn ETA ${overdueEtaDays} ngày (ETA ${partsFmtDateShort(ord.etaDate)}).`,
+          `Check tiến độ đơn ${ord.orderNumber} (${ord.orderTypeLabel}, quá ETA ${overdueEtaDays} ngày) với kho hãng${cvdvNote} nha.`,
+          isVorFamily || ord.workOrderNumber ? 'BOTH' : 'PARTS'
         );
-      } else if (isBackorder || (waitDays !== null && waitDays > limitDays)) {
+      } else if (isBackorder || (!ord.statusIsNumericCode && waitDays !== null && waitDays > limitDays)) {
         const reason = isBackorder
           ? `đang Backorder (chờ hàng hãng${waitDays !== null ? `, mở ${waitDays} ngày` : ''})`
-          : `đã đặt ${waitDays} ngày (> ngưỡng ${limitDays} ngày của ${ord.orderTypeLabel}) chưa thấy hàng về`;
+          : `đã đặt ${waitDays} ngày (> ngưỡng ${limitDays} ngày) chưa thấy hàng về`;
         add(
           'PT-05',
           SEVERITY.RED,
-          `Đơn ${ord.orderTypeLabel} ${reason}.`,
-          `Check lại tiến độ giao hàng đơn ${ord.orderNumber} (${reason}) với kho hãng, nhớ báo trước cho khách khỏi gọi tổng đài khiếu nại nha.`,
-          'BOTH'
+          `${reason}.`,
+          `Check lại tiến độ đơn ${ord.orderNumber} (${ord.orderTypeLabel}, ${reason}) với kho hãng giúp a nha.`,
+          isVorFamily || ord.workOrderNumber ? 'BOTH' : 'PARTS'
         );
       }
     }
@@ -6053,11 +6134,12 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
       const daysInStock = partsDiffDays(ord.receivedAt, now);
       if (daysInStock !== null && daysInStock >= receivedWarnDays && (ord.workOrderNumber || ord.vin)) {
         const sev = daysInStock >= receivedRedDays ? SEVERITY.RED : SEVERITY.YELLOW;
+        const carRef = ord.licensePlate || ord.workOrderNumber || ord.vin;
         add(
           'PT-06',
           sev,
           `Hàng đã về kho ${daysInStock} ngày (từ ${partsFmtDateShort(ord.receivedAt)}) nhưng WO ${ord.workOrderNumber || '--'} chưa đóng/chưa xuất lắp.`,
-          `Phụ tùng xe ${ord.licensePlate || ord.vin} (${ord.orderNumber}) về kho ${daysInStock} ngày rồi, gọi hẹn khách vào lắp sớm kẻo tồn kho với kéo dài ngày lưu xưởng nha.`,
+          `Đơn ${ord.orderNumber} (${carRef}) về kho ${daysInStock} ngày rồi, gọi hẹn khách vô lắp sớm kẻo tồn kho với kéo dài ngày lưu xưởng nha.`,
           'CVDV'
         );
       }
@@ -6070,9 +6152,11 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
     results.push({
       ...ord,
       waitDays,
+      overdueEtaDays,
+      isLikelyHistoricalFulfilled,
       severity,
       findings,
-      topIssue: findings[0]?.message || 'Đang đúng tiến độ',
+      topIssue: findings[0]?.message || (isLikelyHistoricalFulfilled ? 'Đơn cũ / WO đã đóng' : 'Đang đúng tiến độ'),
     });
   }
 
@@ -6083,26 +6167,34 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
     return (typeRank[a.orderType] ?? 9) - (typeRank[b.orderType] ?? 9);
   });
 
-  // Gom tin nhắn Zalo cho Bộ phận Phụ tùng
+  // Gom tin nhắn Zalo cho Bộ phận Phụ tùng (dùng mã đơn hàng gọn đẹp như S42001PO26121210)
   const partsTeamIssues = results.filter((r) =>
     r.findings.some((f) => (f.target === 'PARTS' || f.target === 'BOTH') && f.severity === SEVERITY.RED)
   );
   const partsLines = [];
   if (partsTeamIssues.length > 0) {
-    partsLines.push(`Bộ phận Phụ tùng ơi, check xử lý gấp dùm a ${partsTeamIssues.length} đơn đặt hàng này nha:`);
-    partsTeamIssues.slice(0, 10).forEach((ord, idx) => {
-      const meta = [ord.orderTypeLabel, ord.licensePlate || ord.vin, ord.workOrderNumber ? `WO ${ord.workOrderNumber}` : '']
+    partsLines.push(`Bộ phận Phụ tùng ơi, check xử lý dùm a ${partsTeamIssues.length} đơn đặt hàng này nha:`);
+    partsTeamIssues.slice(0, 12).forEach((ord, idx) => {
+      const meta = [
+        ord.orderTypeLabel,
+        ord.licensePlate || (ord.workOrderNumber ? `WO ${ord.workOrderNumber}` : ''),
+      ]
         .filter(Boolean)
         .join(' - ');
       const act = ord.findings.find((f) => f.severity === SEVERITY.RED)?.action || ord.topIssue;
-      partsLines.push(`${idx + 1}. ${ord.orderNumber} (${meta}): ${act}`);
+      partsLines.push(`${idx + 1}. Đơn ${ord.orderNumber}${meta ? ` (${meta})` : ''}: ${act}`);
     });
-    partsLines.push('Xử lý xong báo lại a để cập nhật cho CVDV với khách nha!');
+    if (partsTeamIssues.length > 12) {
+      partsLines.push(`(...và còn ${partsTeamIssues.length - 12} đơn nữa trong bảng Phụ tùng)`);
+    }
+    partsLines.push('Check xong báo lại a để cập nhật cho CVDV với khách nha!');
   }
 
-  // Gom tin nhắn Zalo cho từng CVDV (HỌ TÊN ĐẦY ĐỦ): hàng về chưa lắp (PT-06) + hàng trễ ETA cần báo khách (PT-05)
+  // Gom tin nhắn Zalo cho từng CVDV (CHỈ các đơn theo xe VOR/Urgent VOR/có WO có họ tên CVDV thật, KHÔNG gán nhầm đơn STOCK vào nhân viên Phụ tùng)
   const cvdvMap = new Map();
   for (const ord of results) {
+    const isCustomerCarOrder = ord.orderType === 'VOR' || ord.orderType === 'URGENT_VOR' || Boolean(ord.workOrderNumber || ord.licensePlate || ord.vin);
+    if (!isCustomerCarOrder) continue;
     const cvdvFindings = ord.findings.filter(
       (f) => (f.target === 'CVDV' || f.target === 'BOTH') && (f.severity === SEVERITY.RED || f.ruleId === 'PT-06')
     );
@@ -6116,20 +6208,25 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
   for (const [cvdvFullName, entries] of cvdvMap.entries()) {
     const lines = [];
     if (cvdvFullName === MISSING_DATA_LABEL) {
-      lines.push(`Có ${entries.length} đơn phụ tùng cần CVDV theo dõi khách (chưa rõ tên CVDV, anh em nhận giùm a):`);
+      lines.push(`Mấy đơn phụ tùng theo xe này đang chậm / cần hẹn khách (anh em CVDV phụ trách nhận xử lý giúp a nha):`);
     } else {
-      lines.push(`${cvdvFullName} ơi, check phụ tùng mấy xe này để báo khách giúp a nha:`);
+      lines.push(`${cvdvFullName} ơi, check phụ tùng mấy đơn này để báo khách giúp a nha:`);
     }
-    entries.forEach(({ ord, findings }, idx) => {
-      const carTxt = ord.licensePlate || ord.vin || ord.workOrderNumber || ord.orderNumber;
-      const partName = ord.items[0]?.partName || ord.items[0]?.partCode || 'phụ tùng';
+    entries.slice(0, 10).forEach(({ ord, findings }, idx) => {
+      const carMeta = [ord.licensePlate, ord.workOrderNumber ? `WO ${ord.workOrderNumber}` : ''].filter(Boolean).join(' - ');
+      const partTxt = ord.items[0]?.partName || ord.items[0]?.partCode || (ord.totalOrderQuantity ? `${ord.totalOrderQuantity} món` : '');
+      const header = `Đơn ${ord.orderNumber}${carMeta ? ` (${carMeta})` : ''}${partTxt ? ` - ${partTxt}` : ''}`;
       const f = findings[0];
       if (f.ruleId === 'PT-06') {
-        lines.push(`${idx + 1}. Xe ${carTxt} (${ord.orderNumber} - ${partName}): hàng về kho mấy ngày rồi, gọi hẹn khách vô lắp sớm giúp a nha.`);
+        lines.push(`${idx + 1}. ${header}: hàng về kho mấy ngày rồi, gọi hẹn khách vô lắp sớm giúp a nha.`);
       } else {
-        lines.push(`${idx + 1}. Xe ${carTxt} (${ord.orderNumber} - ${partName}): hàng đang chậm (${f.message}), gọi báo trước cho khách yên tâm kẻo khách gọi tổng đài nha.`);
+        const cleanMsg = String(f.message || '').replace(/\.$/, '');
+        lines.push(`${idx + 1}. ${header}: ${ord.orderTypeLabel} đang ${cleanMsg.toLowerCase()}, gọi báo trước cho khách yên tâm kẻo khách gọi tổng đài nha.`);
       }
     });
+    if (entries.length > 10) {
+      lines.push(`(...và còn ${entries.length - 10} đơn nữa trong bảng Phụ tùng)`);
+    }
     lines.push('Gọi khách xong nhắn lại a nắm nha!');
     zaloByCvdv.push({ cvdvFullName, count: entries.length, zaloMessage: lines.join('\n') });
   }
@@ -6137,6 +6234,7 @@ function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput 
   return {
     scannedAt: now.toISOString(),
     total: results.length,
+    hasUnmappedNumericStatus: results.some((r) => r.statusIsNumericCode),
     byType: {
       URGENT_VOR: results.filter((r) => r.orderType === 'URGENT_VOR').length,
       VOR: results.filter((r) => r.orderType === 'VOR').length,
@@ -7657,7 +7755,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.5.0</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.5.1</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • Kho WC-13 • KPI CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -9126,7 +9224,7 @@ function mountLevel1Assistant(CONFIG) {
           </div>
           <div class="s42-table-wrap">
             <table class="s42-table">
-              <thead><tr><th>Mã đơn</th><th>Loại đơn</th><th>Trạng thái</th><th>WO / Xe</th><th>CVDV</th><th>Phụ tùng</th><th>Cảnh báo &amp; Cần xử lý</th></tr></thead>
+              <thead><tr><th>Mã đơn hàng</th><th>Loại đơn</th><th>ETA / SL</th><th>WO / Xe</th><th>CVDV / Người đặt</th><th>Phụ tùng</th><th>Cảnh báo &amp; Cần xử lý</th></tr></thead>
               <tbody>
                 ${
                   filtered
@@ -9140,18 +9238,23 @@ function mountLevel1Assistant(CONFIG) {
                                   `<div style="margin-bottom:3px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}</div>`
                               )
                               .join('')
-                          : '<span style="color:#0d8a55;">Đúng quy chuẩn</span>';
+                          : `<span style="color:#0d8a55;">${esc(ord.topIssue || 'Đúng quy chuẩn')}</span>`;
                       const partTxt =
                         ord.items
                           .slice(0, 2)
                           .map((i) => `${i.partCode || ''} ${i.partName || ''}`.trim())
-                          .join('; ') || '--';
+                          .join('; ') || (ord.totalOrderQuantity ? `${ord.totalOrderQuantity} món` : '--');
+                      const etaStr = ord.etaDate ? formatDateTimeVi(ord.etaDate).split(' ')[0] : '--';
+                      const statusNote = ord.statusIsNumericCode ? `TT #${ord.rawStatus}` : (ord.rawStatus || ord.statusGroup);
+                      const personHtml = ord.cvdvFullName
+                        ? `<strong>${esc(ord.cvdvFullName)}</strong><div style="font-size:10.5px;color:#64748b;">Đặt: ${esc(ord.orderCreatorName || '--')}</div>`
+                        : `<span style="color:#475569;">Đặt: ${esc(ord.orderCreatorName || '--')}</span>`;
                       return `<tr>
-                        <td><code>${esc(ord.orderNumber)}</code></td>
+                        <td><strong><code>${esc(ord.orderNumber)}</code></strong><div style="font-size:10.5px;color:#64748b;">${esc(statusNote)}</div></td>
                         <td><span class="s42-pill ${typeCls}">${esc(ord.orderTypeLabel)}</span></td>
-                        <td><span style="font-size:11.5px;">${esc(ord.rawStatus || ord.statusGroup)}</span></td>
+                        <td style="font-size:11.5px;">${esc(etaStr)}${ord.totalOrderQuantity ? `<div style="color:#64748b;">SL: ${ord.totalOrderQuantity}</div>` : ''}</td>
                         <td>${ord.workOrderNumber ? `<code>${esc(ord.workOrderNumber)}</code>` : '--'}<div style="font-size:11px;color:#64748b;">${esc(ord.licensePlate || ord.vin || '')}</div></td>
-                        <td><strong>${esc(ord.cvdvFullName)}</strong></td>
+                        <td style="font-size:11.5px;">${personHtml}</td>
                         <td style="font-size:11.5px;">${esc(partTxt)}</td>
                         <td style="min-width:220px;">${fHtml}</td>
                       </tr>`;

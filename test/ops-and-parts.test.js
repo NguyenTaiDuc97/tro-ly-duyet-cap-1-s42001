@@ -331,3 +331,83 @@ test('Stage 3B & 1D: buildCvdvKpiBoard computes per-CVDV full-name KPIs and buil
   assert.doesNotMatch(briefing.morningZaloMessage, /→/);
   assert.doesNotMatch(briefing.morningZaloMessage, /—/);
 });
+
+test('Stage 2 real DMS purchase-orders schema: shows purchaseNumber (never UUID), maps ZVOR/ZVOP, enriches CVDV from WO, and excludes STOCK from CVDV Zalo', () => {
+  const now = new Date('2026-12-14T10:00:00');
+  const rawWos = [
+    {
+      workOrderNumber: 'S42001-WO-261210-0001',
+      licensePlate: '66A54880',
+      vin: 'RLLV1234567890001',
+      assignedServiceAdvisorName: 'Nguyễn Hoàng Phúc',
+      status: 'IN_PROGRESS',
+    },
+    {
+      workOrderNumber: 'S42001-WO-261101-0002',
+      licensePlate: '66A11111',
+      assignedServiceAdvisorName: 'Lê Hồ Hồng Phúc',
+      status: 'INVOICED',
+      invoicedDate: '2026-11-05T08:00:00',
+    },
+  ];
+  const rawPurchaseOrders = [
+    // Đơn VOR đang mở quá ETA 2 ngày -> hiện mã S42001PO26121210, lấy đúng CVDV Nguyễn Hoàng Phúc từ WO
+    {
+      id: 'ab7f063b-5d02-4883-82ad-8f47972a2745',
+      purchaseNumber: 'S42001PO26121210',
+      salesOrderType: 'ZVOR',
+      purchaseOrderCategory: 'CUSTOMER',
+      referenceWorkOrderNumber: 'S42001-WO-261210-0001',
+      status: '2',
+      createdAt: '2026-12-10T03:00:00.000Z',
+      expectedDeliveryDate: '2026-12-12',
+      createdByName: 'TRẦN NHỰT LONG',
+      totalOrderQuantity: 2,
+      items: [],
+    },
+    // Đơn thường STOCK (ZVOP) đặt dự trữ kho -> KHÔNG đẩy vào tin nhắn CVDV (không gán TRẦN NHỰT LONG là CVDV)
+    {
+      id: 'b49d03ad-15f4-4c07-8062-7898d253e22a',
+      purchaseNumber: 'S42001PO26121209',
+      salesOrderType: 'ZVOP',
+      purchaseOrderCategory: 'STOCK',
+      referenceWorkOrderNumber: null,
+      status: '2',
+      createdAt: '2026-12-11T03:00:00.000Z',
+      expectedDeliveryDate: '2026-12-12',
+      createdByName: 'TRẦN NHỰT LONG',
+      totalOrderQuantity: 10,
+      items: [],
+    },
+    // Đơn cũ có WO đã đóng -> KHÔNG báo đỏ oan
+    {
+      id: '31bfecc4-9d4a-40b0-98f3-f20ea90a8235',
+      purchaseNumber: 'S42001PO26110101',
+      salesOrderType: 'ZVOR',
+      purchaseOrderCategory: 'CUSTOMER',
+      referenceWorkOrderNumber: 'S42001-WO-261101-0002',
+      status: '2',
+      createdAt: '2026-11-01T03:00:00.000Z',
+      expectedDeliveryDate: '2026-11-04',
+      createdByName: 'Huỳnh Chí Nguyện',
+      totalOrderQuantity: 1,
+      items: [],
+    },
+  ];
+
+  const audit = evaluatePartOrders(rawPurchaseOrders, { rawWoList: rawWos }, CONFIG, now);
+  assert.equal(audit.total, 3);
+  assert.equal(audit.byType.VOR, 2);
+  assert.equal(audit.byType.STOCK, 1);
+
+  const oldOrd = audit.items.find((x) => x.orderNumber === 'S42001PO26110101');
+  assert.equal(oldOrd.severity, SEVERITY.GREEN, 'Đơn cũ có WO đã đóng không được báo đỏ oan');
+
+  assert.equal(audit.zaloByCvdv.length, 1, 'Chỉ nhắc đúng CVDV của xe VOR, không nhắc đơn STOCK vào CVDV');
+  assert.equal(audit.zaloByCvdv[0].cvdvFullName, 'Nguyễn Hoàng Phúc');
+  assert.match(audit.zaloByCvdv[0].zaloMessage, /Đơn S42001PO26121210/);
+  assert.match(audit.zaloByCvdv[0].zaloMessage, /66A54880/);
+  assert.doesNotMatch(audit.zaloByCvdv[0].zaloMessage, /ab7f063b/);
+  assert.doesNotMatch(audit.zaloForPartsTeam, /ab7f063b/);
+  assert.match(audit.zaloForPartsTeam, /Đơn S42001PO26121210/);
+});

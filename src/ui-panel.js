@@ -480,7 +480,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.5.0</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.5.1</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • Kho WC-13 • KPI CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -1949,7 +1949,7 @@ export function mountLevel1Assistant(CONFIG) {
           </div>
           <div class="s42-table-wrap">
             <table class="s42-table">
-              <thead><tr><th>Mã đơn</th><th>Loại đơn</th><th>Trạng thái</th><th>WO / Xe</th><th>CVDV</th><th>Phụ tùng</th><th>Cảnh báo &amp; Cần xử lý</th></tr></thead>
+              <thead><tr><th>Mã đơn hàng</th><th>Loại đơn</th><th>ETA / SL</th><th>WO / Xe</th><th>CVDV / Người đặt</th><th>Phụ tùng</th><th>Cảnh báo &amp; Cần xử lý</th></tr></thead>
               <tbody>
                 ${
                   filtered
@@ -1963,18 +1963,23 @@ export function mountLevel1Assistant(CONFIG) {
                                   `<div style="margin-bottom:3px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}</div>`
                               )
                               .join('')
-                          : '<span style="color:#0d8a55;">Đúng quy chuẩn</span>';
+                          : `<span style="color:#0d8a55;">${esc(ord.topIssue || 'Đúng quy chuẩn')}</span>`;
                       const partTxt =
                         ord.items
                           .slice(0, 2)
                           .map((i) => `${i.partCode || ''} ${i.partName || ''}`.trim())
-                          .join('; ') || '--';
+                          .join('; ') || (ord.totalOrderQuantity ? `${ord.totalOrderQuantity} món` : '--');
+                      const etaStr = ord.etaDate ? formatDateTimeVi(ord.etaDate).split(' ')[0] : '--';
+                      const statusNote = ord.statusIsNumericCode ? `TT #${ord.rawStatus}` : (ord.rawStatus || ord.statusGroup);
+                      const personHtml = ord.cvdvFullName
+                        ? `<strong>${esc(ord.cvdvFullName)}</strong><div style="font-size:10.5px;color:#64748b;">Đặt: ${esc(ord.orderCreatorName || '--')}</div>`
+                        : `<span style="color:#475569;">Đặt: ${esc(ord.orderCreatorName || '--')}</span>`;
                       return `<tr>
-                        <td><code>${esc(ord.orderNumber)}</code></td>
+                        <td><strong><code>${esc(ord.orderNumber)}</code></strong><div style="font-size:10.5px;color:#64748b;">${esc(statusNote)}</div></td>
                         <td><span class="s42-pill ${typeCls}">${esc(ord.orderTypeLabel)}</span></td>
-                        <td><span style="font-size:11.5px;">${esc(ord.rawStatus || ord.statusGroup)}</span></td>
+                        <td style="font-size:11.5px;">${esc(etaStr)}${ord.totalOrderQuantity ? `<div style="color:#64748b;">SL: ${ord.totalOrderQuantity}</div>` : ''}</td>
                         <td>${ord.workOrderNumber ? `<code>${esc(ord.workOrderNumber)}</code>` : '--'}<div style="font-size:11px;color:#64748b;">${esc(ord.licensePlate || ord.vin || '')}</div></td>
-                        <td><strong>${esc(ord.cvdvFullName)}</strong></td>
+                        <td style="font-size:11.5px;">${personHtml}</td>
                         <td style="font-size:11.5px;">${esc(partTxt)}</td>
                         <td style="min-width:220px;">${fHtml}</td>
                       </tr>`;
