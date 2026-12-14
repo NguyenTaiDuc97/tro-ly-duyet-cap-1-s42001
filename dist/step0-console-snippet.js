@@ -233,12 +233,12 @@ const CONFIG = {
     "kpiDefaultDays": 30
   },
   "parts": {
-    "customOrderEndpoint": "",
+    "customOrderEndpoint": "purchase-orders",
     "customInventoryEndpoint": "",
     "candidateOrderEndpoints": [
+      "purchase-orders",
       "parts/orders",
       "part-orders",
-      "purchase-orders",
       "spare-parts/orders",
       "inventory/purchase-orders",
       "orders/parts"
@@ -249,6 +249,8 @@ const CONFIG = {
       "spare-parts/inventory",
       "parts/stock"
     ],
+    "statusCodeMap": {},
+    "activeEtaWindowDays": 21,
     "cutoffTime": {
       "vor": "14:30",
       "urgentVor": "15:30",
