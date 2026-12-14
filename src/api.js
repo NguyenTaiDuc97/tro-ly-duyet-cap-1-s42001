@@ -305,6 +305,7 @@ export function createDmsClient(options = {}) {
     getTowingDetail: (id) => get(`warranty/towings/${encodeURIComponent(id)}`),
 
     getWorkOrders: (query = {}) => get('work-orders', { limit: defaultLimit, ...query }),
+    getAllWorkOrders: (query = {}, opts = {}) => getAllPages('work-orders', query, opts),
     getWorkOrderDetail: (id) => get(`work-orders/${encodeURIComponent(id)}`),
 
     getAssetsByVin: (vin) => get('assets', { search: vin }),

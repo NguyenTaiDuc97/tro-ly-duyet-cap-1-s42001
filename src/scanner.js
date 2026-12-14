@@ -23,6 +23,15 @@ import {
   isWtTier2Candidate,
   learnMemoriesFromTier2Events,
 } from './tier2-memory.js';
+import {
+  analyzeRetentionParts,
+  analyzeReturnedWatchlist,
+  analyzeUnbilledApproved,
+  analyzeWorkOrdersOps,
+  buildCvdvKpiBoard,
+  buildMorningBriefing,
+} from './ops-control.js';
+import { discoverPartsApi, evaluatePartOrders } from './parts-control.js';
 
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
@@ -323,6 +332,41 @@ export async function scanLevel1Queue(options = {}) {
       : withMedia;
   });
 
+  // 5. Quét thêm danh sách WO gần đây & chạy bộ kiểm soát vận hành DMS (Giai đoạn 1 & 3)
+  let rawWoList = [];
+  if (mode === 'pending_l1' && typeof client.getAllWorkOrders === 'function') {
+    try {
+      const woMaxPages = Number(config?.opsControl?.woScanMaxPages || 4);
+      onProgress(`Đang quét lệnh sửa chữa (WO) để săn sót WC & xe nằm xưởng...`);
+      const woPages = await client.getAllWorkOrders({}, { maxPages: woMaxPages });
+      rawWoList = woPages.items || [];
+    } catch (err) {
+      errors.push({ scope: 'WO_LIST', message: err.message, status: err.status || null });
+    }
+  }
+
+  const returnedWatch = analyzeReturnedWatchlist(rawWcList, rawWtList, config);
+  const woOps = analyzeWorkOrdersOps(rawWoList, rawWcList, config);
+  const unbilled = analyzeUnbilledApproved(rawWcList, rawWtList);
+  const retentionParts = analyzeRetentionParts(rawWcList, config);
+  const cvdvKpi = buildCvdvKpiBoard({
+    rawWcList,
+    rawWtList,
+    wcResults,
+    wtResults,
+    tier2Events: tier2AutoScan?.events || userInputs.tier2Events || [],
+    missingWcAlerts: woOps.missingWcAlerts,
+    config,
+  });
+  const morningBriefing = buildMorningBriefing({
+    wcResults,
+    wtResults,
+    returnedWatch,
+    woOps,
+    unbilled,
+    partsAudit: userInputs.partsAudit || null,
+  });
+
   onProgress(`Hoàn tất! Tìm thấy ${wcResults.length} WC và ${wtResults.length} WT.`);
 
   return {
@@ -330,11 +374,87 @@ export async function scanLevel1Queue(options = {}) {
     mode,
     totalRawWc: rawWcList.length,
     totalRawWt: rawWtList.length,
+    totalRawWo: rawWoList.length,
+    rawWoList,
     wcResults,
     wtResults,
+    opsControl: {
+      returnedWatch,
+      woOps,
+      unbilled,
+      retentionParts,
+      cvdvKpi,
+      morningBriefing,
+    },
     tier2AutoScan,
     updatedTier2Memories: tier2AutoScan ? activeMemories : null,
     errors,
+  };
+}
+
+/**
+ * Giai đoạn 2: Dò API & Quét kiểm soát Đặt hàng Phụ tùng (Đơn thường – VOR – Urgent VOR – Tồn kho).
+ */
+export async function scanPartsOrders(options = {}) {
+  const config = options.config || {};
+  const client = options.client || createDmsClient({
+    baseUrl: config?.api?.baseUrl,
+    pageLimit: config?.api?.pageLimit || 50,
+    maxConcurrency: config?.api?.maxConcurrency || 5,
+    fetchFn: options.fetchFn,
+  });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const discovery = await discoverPartsApi({
+    client,
+    config,
+    customOrderEndpoint: options.customOrderEndpoint,
+    customInventoryEndpoint: options.customInventoryEndpoint,
+    onProgress,
+  });
+
+  let allOrders = discovery.orderItems || [];
+  if (discovery.winningOrderEndpoint && !discovery.sessionExpired) {
+    try {
+      onProgress(`Đang tải đơn đặt hàng phụ tùng từ ${discovery.winningOrderEndpoint}...`);
+      const pages = await client.getAllPages(discovery.winningOrderEndpoint, {}, { maxPages: 4, limit: 50 });
+      if ((pages.items || []).length > 0) allOrders = pages.items;
+    } catch (_) {
+      // Giữ lại danh sách trang đầu từ bước dò
+    }
+  }
+
+  let allInventory = discovery.inventoryItems || [];
+  if (discovery.winningInventoryEndpoint && !discovery.sessionExpired) {
+    try {
+      onProgress(`Đang đọc tồn kho phụ tùng từ ${discovery.winningInventoryEndpoint}...`);
+      const invPages = await client.getAllPages(discovery.winningInventoryEndpoint, {}, { maxPages: 4, limit: 50 });
+      if ((invPages.items || []).length > 0) allInventory = invPages.items;
+    } catch (_) {
+      // Giữ lại danh sách trang đầu từ bước dò
+    }
+  }
+
+  let rawWoList = Array.isArray(options.rawWoList) ? options.rawWoList : [];
+  if (rawWoList.length === 0 && typeof client.getAllWorkOrders === 'function' && !discovery.sessionExpired) {
+    try {
+      const woPages = await client.getAllWorkOrders({}, { maxPages: 3 });
+      rawWoList = woPages.items || [];
+    } catch (_) {
+      rawWoList = [];
+    }
+  }
+
+  const audit =
+    allOrders.length > 0
+      ? evaluatePartOrders(allOrders, { rawWoList, rawInventoryList: allInventory }, config)
+      : null;
+
+  return {
+    discovery,
+    audit,
+    rawOrderCount: allOrders.length,
+    rawInventoryCount: allInventory.length,
   };
 }
 
