@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         S42001 – Trợ lý duyệt cấp 1 (WC & WT) Tự động check & Nhắn CVDV
+// @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.4.1
-// @description  Tự động đọc lệnh WC/WT chờ duyệt cấp 1 trên VinFast DMS (CHỈ ĐỌC GET), tự soi & nhắc ngay khi lỗi giống Cấp 2 từng trả về, xem ảnh/video DTR inline, AI gợi ý soi ảnh & PDF, soạn tin nhắn Zalo tự nhiên theo họ tên đầy đủ CVDV.
+// @version      1.5.0
+// @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng Thường/VOR/Urgent VOR, săn WO quên tạo WC, xe nằm xưởng, đếm ngược 3 ngày trả về, sót bảng kê WCS, kho thu hồi WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
 // @grant        GM_xmlhttpRequest
@@ -226,6 +226,58 @@ const CONFIG = {
         "issue": "Ảnh ODO không đạt; lệch km > ±2%; lùi giờ không có bằng chứng khách đồng ý",
         "ruleId": "WT-05 / WT-02 / WT-06"
       }
+    ]
+  },
+  "opsControl": {
+    "woScanMaxPages": 4,
+    "woMissingWcLookbackDays": 14,
+    "woMissingWcWarnDays": 2,
+    "woMissingWcUrgentRemainingDays": 2,
+    "woAgingWarnDays": 3,
+    "woAgingRedDays": 5,
+    "woAgingCriticalDays": 10,
+    "returnedUrgentRemainingDays": 1,
+    "retentionLookbackDays": 90,
+    "kpiDefaultDays": 30
+  },
+  "parts": {
+    "customOrderEndpoint": "",
+    "customInventoryEndpoint": "",
+    "candidateOrderEndpoints": [
+      "parts/orders",
+      "part-orders",
+      "purchase-orders",
+      "spare-parts/orders",
+      "inventory/purchase-orders",
+      "orders/parts"
+    ],
+    "candidateInventoryEndpoints": [
+      "parts/inventory",
+      "inventory/parts",
+      "spare-parts/inventory",
+      "parts/stock"
+    ],
+    "cutoffTime": {
+      "vor": "14:30",
+      "urgentVor": "15:30",
+      "stock": "16:30"
+    },
+    "maxWaitDays": {
+      "urgentVor": 2,
+      "vor": 4,
+      "stock": 10
+    },
+    "receivedUninstalledWarnDays": 2,
+    "receivedUninstalledRedDays": 4,
+    "duplicateWindowDays": 14,
+    "routineMaintenanceKeywords": [
+      "lọc gió",
+      "lọc điều hòa",
+      "gạt mưa",
+      "nước rửa kính",
+      "dầu phanh",
+      "nước làm mát",
+      "bảo dưỡng định kỳ"
     ]
   }
 };
@@ -564,6 +616,7 @@ function createDmsClient(options = {}) {
     getTowingDetail: (id) => get(`warranty/towings/${encodeURIComponent(id)}`),
 
     getWorkOrders: (query = {}) => get('work-orders', { limit: defaultLimit, ...query }),
+    getAllWorkOrders: (query = {}, opts = {}) => getAllPages('work-orders', query, opts),
     getWorkOrderDetail: (id) => get(`work-orders/${encodeURIComponent(id)}`),
 
     getAssetsByVin: (vin) => get('assets', { search: vin }),
@@ -4538,6 +4591,1572 @@ function applyTier2MemoryReminders(evalResult, memories = []) {
   };
 }
 
+// === src/ops-control.js ===
+/**
+ * Module Kiểm soát Vận hành DMS toàn diện – XDV VinFast S42001 (CHỈ ĐỌC – GET ONLY).
+ *
+ * Giai đoạn 1 & Giai đoạn 3:
+ * 1. Đếm ngược 3 ngày cho WC/WT đang BỊ TRẢ VỀ (chống khóa tự động + đếm số lần trả về /3).
+ * 2. Săn WO bảo hành đã hoàn thành nhưng QUÊN TẠO WC (trước hạn 7 ngày WC-02) & Xe nằm xưởng lâu ngày (WIP Aging).
+ * 3. Soát WC/WT đã duyệt (APPROVED) nhưng CHƯA LÊN BẢNG KÊ thanh toán (WCS/WTS) + cảnh báo kẹt bảng kê.
+ * 4. Sổ theo dõi Kho phụ tùng thu hồi & lưu kho hậu kiểm (WC-13: thu hồi cấm hủy / ắc quy 12V 30 ngày / thường 60 ngày).
+ * 5. Bảng KPI giao ban theo HỌ TÊN ĐẦY ĐỦ từng CVDV + tỷ lệ duyệt cấp 1 đúng hạn 3 ngày (mục tiêu >= 95%).
+ * 6. Màn hình "☀️ Việc gấp hôm nay" & tin nhắn Zalo giao việc sáng tự nhiên.
+ */
+
+
+const OPS_MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function opsStartOfDay(dt) {
+  const d = new Date(dt);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+function opsDiffDays(fromDt, toDt) {
+  if (!fromDt || !toDt) return null;
+  return Math.floor((opsStartOfDay(toDt).getTime() - opsStartOfDay(fromDt).getTime()) / OPS_MS_PER_DAY);
+}
+
+function opsAddDays(dt, days) {
+  const d = new Date(dt);
+  d.setDate(d.getDate() + days);
+  return d;
+}
+
+function opsFmtDateShort(dt) {
+  if (!dt) return '';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  return `${dd}/${mm}`;
+}
+
+function opsFmtDateFull(dt) {
+  if (!dt) return '';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  return `${dd}/${mm}/${d.getFullYear()}`;
+}
+
+function opsFmtMoneyShort(n) {
+  const v = toNumberOrNull(n);
+  if (v === null) return '';
+  return `${Math.round(v).toLocaleString('vi-VN')}đ`;
+}
+
+function extractCvdvName(raw, type = 'WC') {
+  const candidates =
+    type === 'WO'
+      ? [
+          'assignedServiceAdvisorName',
+          'serviceAdvisorName',
+          'serviceAdvisor.fullName',
+          'serviceAdvisor.name',
+          'advisorName',
+          'createdByName',
+        ]
+      : type === 'WT'
+      ? [
+          'submittedBy',
+          'submittedByName',
+          'assignedServiceAdvisorName',
+          'serviceAdvisorName',
+          'createdByName',
+          'updatedByName',
+        ]
+      : [
+          'assignedServiceAdvisorName',
+          'serviceAdvisorName',
+          'submittedByName',
+          'createdByName',
+          'updatedByName',
+        ];
+  const val = pickFirst(raw, candidates);
+  if (!val || typeof val !== 'string' || !val.trim()) return MISSING_DATA_LABEL;
+  return val.trim();
+}
+
+function isReturnedStatus(status) {
+  const s = String(status || '').toUpperCase();
+  return /(LEVEL_?1_RETURN|LEVEL_?2_RETURN|RETURNED|REJECTED|NEED_REVISION|TRẢ VỀ)/i.test(s);
+}
+
+function isLockedRecord(raw) {
+  const s = String(raw?.status || '').toUpperCase();
+  return (
+    Boolean(raw?.isResubmissionLocked) ||
+    Boolean(raw?.isSubmissionLocked) ||
+    Boolean(raw?.recordUnlock?.isLocked) ||
+    /LOCKED|KHÓA/i.test(s)
+  );
+}
+
+/**
+ * 1A. Quét toàn bộ WC & WT đang bị trả về (Cấp 1 / Cấp 2) hoặc bị khóa
+ * để đếm ngược hạn 3 ngày nộp lại & số lần bị trả về (tối đa 3 lần/cấp).
+ */
+function analyzeReturnedWatchlist(rawWcList = [], rawWtList = [], config = {}, nowInput = new Date()) {
+  const now = toDateOrNull(nowInput) || new Date();
+  const resubmitDays = Number(config?.wc?.deadlines?.resubmitDays ?? 3);
+  const maxReject = Number(config?.wc?.deadlines?.maxRejectPerLevel ?? 3);
+  const urgentRemaining = Number(config?.opsControl?.returnedUrgentRemainingDays ?? 1);
+
+  const items = [];
+
+  const pushRecord = (raw, entityType) => {
+    if (!raw || typeof raw !== 'object') return;
+    const status = String(raw.status || raw.claimStatus || raw.towingStatus || '').toUpperCase();
+    const locked = isLockedRecord(raw);
+    const returned = isReturnedStatus(status);
+    if (!returned && !locked) return;
+    if (/CANCELLED|APPROVED/i.test(status) && !locked) return;
+
+    const code =
+      pickFirst(raw, entityType === 'WT' ? ['wtCode', 'towingNumber', 'code'] : ['warrantyClaimNumber', 'claimNumber', 'code']) ||
+      String(raw.id || MISSING_DATA_LABEL);
+    const woNumber = pickFirst(raw, ['workOrderNumber', 'woNumber']) || '';
+    const plate = pickFirst(raw, ['plateNumber', 'licensePlate', 'vehiclePlate']) || '';
+    const vin = pickFirst(raw, ['vin', 'vehicleVin']) || '';
+    const cvdvFullName = extractCvdvName(raw, entityType);
+    const amount = toNumberOrNull(
+      pickFirst(
+        raw,
+        entityType === 'WT'
+          ? ['totalProposedAmount', 'totalAmount']
+          : ['totalRequestedAmountInclTax', 'totalRequestedAmountExclTax', 'totalAmount']
+      )
+    );
+
+    const returnedAt = toDateOrNull(pickFirst(raw, ['returnedAt', 'resubmissionLockedTime', 'updatedAt']));
+    const deadlineDate =
+      toDateOrNull(pickFirst(raw, ['recordReopen.resubmitDeadline', 'resubmitDeadline'])) ||
+      (returnedAt ? opsAddDays(returnedAt, resubmitDays) : null);
+
+    const daysElapsed = returnedAt ? opsDiffDays(returnedAt, now) : null;
+    const remainingDays = deadlineDate ? opsDiffDays(now, deadlineDate) : null;
+
+    const isLevel2 = /LEVEL_?2/i.test(status) || Number(raw.level2ReturnCount || 0) > 0;
+    const returnCount = Number(
+      pickFirst(raw, [
+        isLevel2 ? 'level2ReturnCount' : 'recordReopen.level1ReturnCount',
+        'level1ReturnCount',
+        'returnCount',
+      ]) || (returned ? 1 : 0)
+    );
+    const reason = String(pickFirst(raw, ['reason', 'returnReason', 'remarks', 'cancellationReason']) || '').trim();
+
+    let severity = SEVERITY.YELLOW;
+    if (locked || (remainingDays !== null && remainingDays <= urgentRemaining) || returnCount >= maxReject - 1) {
+      severity = SEVERITY.RED;
+    }
+
+    items.push({
+      entityType,
+      code,
+      workOrderNumber: woNumber,
+      licensePlate: plate,
+      vin,
+      cvdvFullName,
+      status,
+      levelLabel: isLevel2 ? 'Cấp 2 trả về' : 'Cấp 1 trả về',
+      isLocked: locked,
+      amount,
+      returnedAt: returnedAt ? returnedAt.toISOString() : null,
+      deadlineDate: deadlineDate ? deadlineDate.toISOString() : null,
+      daysElapsed,
+      remainingDays,
+      returnCount,
+      maxReject,
+      reason,
+      severity,
+    });
+  };
+
+  for (const r of rawWcList || []) pushRecord(r, 'WC');
+  for (const r of rawWtList || []) pushRecord(r, 'WT');
+
+  items.sort((a, b) => {
+    if (a.isLocked !== b.isLocked) return a.isLocked ? -1 : 1;
+    const ra = a.remainingDays ?? 99;
+    const rb = b.remainingDays ?? 99;
+    return ra - rb;
+  });
+
+  // Gom tin nhắn Zalo tự nhiên nhắc từng CVDV nộp lại trước khi bị khóa 3 ngày
+  const byCvdvMap = new Map();
+  for (const it of items) {
+    if (!byCvdvMap.has(it.cvdvFullName)) byCvdvMap.set(it.cvdvFullName, []);
+    byCvdvMap.get(it.cvdvFullName).push(it);
+  }
+  const zaloByCvdv = [];
+  for (const [cvdvFullName, list] of byCvdvMap.entries()) {
+    const lines = [];
+    if (cvdvFullName === MISSING_DATA_LABEL) {
+      lines.push(`Có ${list.length} hồ sơ bị trả về sắp chạm hạn 3 ngày (chưa rõ tên CVDV, check lại giúp a):`);
+    } else {
+      lines.push(`${cvdvFullName} ơi, sửa nộp lại gấp dùm a ${list.length === 1 ? 'hồ sơ bị trả về này' : `${list.length} hồ sơ bị trả về này`} kẻo quá 3 ngày DMS khóa nha:`);
+    }
+    list.forEach((it, idx) => {
+      const meta = [it.licensePlate, it.workOrderNumber ? `WO ${it.workOrderNumber}` : ''].filter(Boolean).join(' - ');
+      const metaTxt = meta ? ` (${meta})` : '';
+      let deadlineTxt = '';
+      if (it.isLocked) {
+        deadlineTxt = 'đã bị khóa rồi, làm đề nghị mở khóa sớm giúp a';
+      } else if (it.remainingDays !== null && it.remainingDays < 0) {
+        deadlineTxt = `quá hạn ${Math.abs(it.remainingDays)} ngày rồi, kiểm tra liền kẻo khóa`;
+      } else if (it.remainingDays === 0) {
+        deadlineTxt = 'hôm nay là hạn cuối 3 ngày rồi, nộp lại liền trong ngày nha';
+      } else if (it.remainingDays !== null) {
+        deadlineTxt = `còn ${it.remainingDays} ngày (hạn ${opsFmtDateShort(it.deadlineDate)})`;
+      } else {
+        deadlineTxt = 'check hạn nộp lại trên DMS nha';
+      }
+      const turnWarn = it.returnCount >= maxReject - 1 ? `, đã trả về ${it.returnCount}/${maxReject} lần nên soát thật kỹ trước khi nộp` : '';
+      const reasonTxt = it.reason ? ` (${it.reason})` : '';
+      lines.push(`${idx + 1}. ${it.code}${metaTxt}: ${it.levelLabel}, ${deadlineTxt}${turnWarn}${reasonTxt}.`);
+    });
+    lines.push('Nộp lại xong nhắn a vào duyệt liền nha!');
+    zaloByCvdv.push({ cvdvFullName, count: list.length, zaloMessage: lines.join('\n') });
+  }
+
+  return {
+    total: items.length,
+    lockedCount: items.filter((i) => i.isLocked).length,
+    urgentCount: items.filter((i) => !i.isLocked && i.remainingDays !== null && i.remainingDays <= urgentRemaining).length,
+    items,
+    zaloByCvdv,
+  };
+}
+
+function isWoClosedOrCancelled(raw) {
+  const s = String(raw?.status || raw?.workOrderStatus || '').toUpperCase();
+  if (/(CANCEL|VOID|DELETED|HỦY)/i.test(s)) return { closed: true, cancelled: true };
+  if (/(CLOSED|COMPLETED|INVOICED|SETTLED|FINISHED|DONE|ĐÓNG|HOÀN THÀNH|QUYẾT TOÁN)/i.test(s)) {
+    return { closed: true, cancelled: false };
+  }
+  if (raw?.invoicedDate) return { closed: true, cancelled: false };
+  return { closed: false, cancelled: false };
+}
+
+function detectWoWarrantyIndicator(raw) {
+  const lineItems = [
+    ...(Array.isArray(raw?.lineItems) ? raw.lineItems : []),
+    ...(Array.isArray(raw?.workOrderLineItems) ? raw.workOrderLineItems : []),
+    ...(Array.isArray(raw?.partLineItems) ? raw.partLineItems : []),
+    ...(Array.isArray(raw?.laborItems) ? raw.laborItems : []),
+    ...(Array.isArray(raw?.parts) ? raw.parts : []),
+  ];
+
+  for (const li of lineItems) {
+    const bc = String(li?.billClassification || li?.paymentType || li?.payType || li?.chargeType || '').trim().toUpperCase();
+    if (bc === 'W' || bc === 'WARRANTY' || bc === 'CAMPAIGN' || bc === 'RECALL' || bc === 'BẢO HÀNH') {
+      return { isWarranty: true, label: bc === 'CAMPAIGN' || bc === 'RECALL' ? 'Chiến dịch' : 'Hạng mục W (Bảo hành)' };
+    }
+    if (Array.isArray(li?.campaigns) && li.campaigns.length > 0) {
+      return { isWarranty: true, label: `Chiến dịch (${li.campaigns[0]?.campaignNumber || 'FAM'})` };
+    }
+  }
+
+  const metaText = [
+    raw?.workType,
+    raw?.orderType,
+    raw?.serviceType,
+    raw?.repairType,
+    raw?.billClassification,
+    raw?.paymentType,
+    raw?.warrantyType,
+    raw?.serviceCampaignNo,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (/(warranty|bảo hành|campaign|chiến dịch|recall|fam)/i.test(metaText) || String(raw?.billClassification || '').toUpperCase() === 'W') {
+    return { isWarranty: true, label: /campaign|chiến dịch|recall|fam/i.test(metaText) ? 'Chiến dịch' : 'Lệnh Bảo hành' };
+  }
+
+  if (raw?.isWarranty === true || raw?.hasWarranty === true) {
+    return { isWarranty: true, label: 'Lệnh Bảo hành' };
+  }
+
+  return { isWarranty: false, label: '' };
+}
+
+function classifyWoAgingReason(raw) {
+  const s = String(raw?.status || raw?.workOrderStatus || '').toUpperCase();
+  const txt = [
+    s,
+    raw?.subStatus,
+    raw?.holdReason,
+    raw?.note,
+    raw?.remark,
+    raw?.customerRequest,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  if (raw?.serviceEndTime && !raw?.invoicedDate) {
+    return { code: 'DONE_UNCLOSED', label: 'Đã xong sửa chữa nhưng chưa đóng lệnh / xuất HĐ' };
+  }
+  if (/(wait.*part|chờ phụ tùng|vor|backorder|thiếu phụ tùng|đặt hàng)/i.test(txt)) {
+    return { code: 'WAIT_PARTS', label: 'Đang chờ phụ tùng (VOR/BO)' };
+  }
+  if (/(wait.*warranty|dtr|bảo hành|chờ duyệt|approval|vf)/i.test(txt)) {
+    return { code: 'WAIT_WARRANTY', label: 'Đang chờ duyệt bảo hành / DTR' };
+  }
+  if (/(insurance|bảo hiểm|giám định)/i.test(txt)) {
+    return { code: 'WAIT_INSURANCE', label: 'Đang chờ bảo hiểm / thanh toán' };
+  }
+  return { code: 'OPEN_LONG', label: 'Đang mở lâu trên DMS (cần check tiến độ)' };
+}
+
+/**
+ * 1B. Săn WO bảo hành đã hoàn thành nhưng QUÊN TẠO WC (trước hạn 7 ngày WC-02)
+ * & Liệt kê xe nằm xưởng lâu ngày (WIP Aging).
+ */
+function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowInput = new Date()) {
+  const now = toDateOrNull(nowInput) || new Date();
+  const firstSubmitDays = Number(config?.wc?.deadlines?.firstSubmitDays ?? 7);
+  const lookbackDays = Number(config?.opsControl?.woMissingWcLookbackDays ?? 14);
+  const missingWarnDays = Number(config?.opsControl?.woMissingWcWarnDays ?? 2);
+  const missingUrgentRemaining = Number(config?.opsControl?.woMissingWcUrgentRemainingDays ?? 2);
+  const agingWarnDays = Number(config?.opsControl?.woAgingWarnDays ?? 3);
+  const agingRedDays = Number(config?.opsControl?.woAgingRedDays ?? 5);
+  const agingCriticalDays = Number(config?.opsControl?.woAgingCriticalDays ?? 10);
+
+  // Tập các WO đã có đề xuất WC (không tính WC đã CANCELLED)
+  const linkedWoNumbers = new Set();
+  const linkedWoIds = new Set();
+  for (const wc of rawWcList || []) {
+    const st = String(wc?.status || '').toUpperCase();
+    if (/CANCELLED/i.test(st)) continue;
+    const woNo = pickFirst(wc, ['workOrderNumber', 'woNumber']);
+    const woId = pickFirst(wc, ['workOrderId', 'woId']);
+    if (woNo) linkedWoNumbers.add(String(woNo).trim().toUpperCase());
+    if (woId) linkedWoIds.add(String(woId).trim());
+  }
+
+  const missingWcAlerts = [];
+  const agingWos = [];
+
+  for (const wo of rawWoList || []) {
+    if (!wo || typeof wo !== 'object') continue;
+    const woNumber = String(pickFirst(wo, ['workOrderNumber', 'woNumber', 'code']) || '').trim();
+    const woId = wo.id ? String(wo.id).trim() : '';
+    const plate = String(pickFirst(wo, ['licensePlate', 'plateNumber', 'vehiclePlate']) || '').trim();
+    const vin = String(pickFirst(wo, ['vin', 'vehicleVin']) || '').trim();
+    const cvdvFullName = extractCvdvName(wo, 'WO');
+    const status = String(wo.status || wo.workOrderStatus || '').toUpperCase();
+    const { closed, cancelled } = isWoClosedOrCancelled(wo);
+    if (cancelled) continue;
+
+    const openedAt = toDateOrNull(pickFirst(wo, ['repairOrderOpenedAt', 'openedAt', 'createdAt']));
+    const completedAt = toDateOrNull(pickFirst(wo, ['serviceEndTime', 'invoicedDate', 'completedAt', 'closedAt']));
+    const hasLinkedWc =
+      (woNumber && linkedWoNumbers.has(woNumber.toUpperCase())) ||
+      (woId && linkedWoIds.has(woId));
+
+    // (1) Săn WO bảo hành đã hoàn thành mà quên lên WC
+    const warrantyInfo = detectWoWarrantyIndicator(wo);
+    if (warrantyInfo.isWarranty && !hasLinkedWc && (completedAt || closed)) {
+      const baseDt = completedAt || toDateOrNull(wo.updatedAt);
+      const daysSinceCompleted = baseDt ? opsDiffDays(baseDt, now) : null;
+      if (daysSinceCompleted !== null && daysSinceCompleted >= missingWarnDays && daysSinceCompleted <= lookbackDays) {
+        const deadlineDate = opsAddDays(baseDt, firstSubmitDays);
+        const remainingDays = opsDiffDays(now, deadlineDate);
+        const severity = remainingDays <= missingUrgentRemaining ? SEVERITY.RED : SEVERITY.YELLOW;
+        missingWcAlerts.push({
+          workOrderNumber: woNumber || woId || MISSING_DATA_LABEL,
+          licensePlate: plate || MISSING_DATA_LABEL,
+          vin: vin || MISSING_DATA_LABEL,
+          cvdvFullName,
+          warrantyLabel: warrantyInfo.label,
+          completedAt: baseDt.toISOString(),
+          deadlineDate: deadlineDate.toISOString(),
+          daysSinceCompleted,
+          remainingDays,
+          severity,
+          customerRequest: String(wo.customerRequest || '').trim().slice(0, 100),
+        });
+      }
+    }
+
+    // (2) Xe nằm xưởng lâu ngày (WO đang mở)
+    if (!closed && openedAt) {
+      const openDays = opsDiffDays(openedAt, now);
+      if (openDays !== null && openDays >= agingWarnDays) {
+        const reason = classifyWoAgingReason(wo);
+        const severity = openDays >= agingRedDays ? SEVERITY.RED : SEVERITY.YELLOW;
+        agingWos.push({
+          workOrderNumber: woNumber || woId || MISSING_DATA_LABEL,
+          licensePlate: plate || MISSING_DATA_LABEL,
+          vin: vin || MISSING_DATA_LABEL,
+          cvdvFullName,
+          status,
+          openedAt: openedAt.toISOString(),
+          openDays,
+          isCritical: openDays >= agingCriticalDays,
+          reasonCode: reason.code,
+          reasonLabel: reason.label,
+          severity,
+          customerRequest: String(wo.customerRequest || '').trim().slice(0, 100),
+        });
+      }
+    }
+  }
+
+  missingWcAlerts.sort((a, b) => a.remainingDays - b.remainingDays);
+  agingWos.sort((a, b) => b.openDays - a.openDays);
+
+  // Gom tin nhắn Zalo tự nhiên nhắc từng CVDV về WO quên lên WC & xe nằm xưởng lâu
+  const cvdvBucket = new Map();
+  const ensure = (name) => {
+    if (!cvdvBucket.has(name)) cvdvBucket.set(name, { missing: [], aging: [] });
+    return cvdvBucket.get(name);
+  };
+  for (const m of missingWcAlerts) ensure(m.cvdvFullName).missing.push(m);
+  for (const a of agingWos.filter((x) => x.severity === SEVERITY.RED)) ensure(a.cvdvFullName).aging.push(a);
+
+  const zaloByCvdv = [];
+  for (const [cvdvFullName, grp] of cvdvBucket.entries()) {
+    const lines = [];
+    if (cvdvFullName === MISSING_DATA_LABEL) {
+      lines.push('Mấy lệnh WO này chưa rõ tên CVDV, anh em check lại giúp a nha:');
+    } else {
+      lines.push(`${cvdvFullName} ơi, check xử lý dùm a mấy lệnh WO này nha:`);
+    }
+    let idx = 1;
+    for (const m of grp.missing) {
+      const dlTxt =
+        m.remainingDays < 0
+          ? `quá hạn 7 ngày mất ${Math.abs(m.remainingDays)} ngày rồi`
+          : m.remainingDays === 0
+          ? 'hôm nay là hạn chót 7 ngày rồi'
+          : `còn ${m.remainingDays} ngày trước hạn 7 ngày (hạn ${opsFmtDateShort(m.deadlineDate)})`;
+      lines.push(`${idx++}. WO ${m.workOrderNumber} (${m.licensePlate}): có ${m.warrantyLabel}, xong ${m.daysSinceCompleted} ngày rồi mà chưa thấy lên WC, tạo liền kẻo trễ (${dlTxt}).`);
+    }
+    for (const a of grp.aging) {
+      lines.push(`${idx++}. WO ${a.workOrderNumber} (${a.licensePlate}): xe mở lệnh ${a.openDays} ngày rồi (${a.reasonLabel}), cập nhật tiến độ hoặc đóng lệnh giúp a nha.`);
+    }
+    lines.push('Xong báo lại a nắm nha!');
+    zaloByCvdv.push({
+      cvdvFullName,
+      missingCount: grp.missing.length,
+      agingCount: grp.aging.length,
+      zaloMessage: lines.join('\n'),
+    });
+  }
+
+  return {
+    scannedWoCount: (rawWoList || []).length,
+    missingWcAlerts,
+    agingWos,
+    zaloByCvdv,
+  };
+}
+
+/**
+ * 1C. Soát WC & WT đã APPROVED nhưng chưa gom vào bảng kê thanh toán (WCS / WTS)
+ * & cảnh báo WC đang nằm trong bảng kê nhưng bị hậu kiểm / trả về.
+ */
+function analyzeUnbilledApproved(rawWcList = [], rawWtList = []) {
+  const unbilledWc = [];
+  const unbilledWt = [];
+  const atRiskWcs = [];
+
+  for (const wc of rawWcList || []) {
+    if (!wc || typeof wc !== 'object') continue;
+    const status = String(wc.status || '').toUpperCase();
+    const code = pickFirst(wc, ['warrantyClaimNumber', 'claimNumber', 'code']) || String(wc.id || '');
+    const wcsNumber = pickFirst(wc, ['linkedWcsNumber', 'wcsNumber']);
+    const wcsId = pickFirst(wc, ['linkedWcsId', 'wcsId']);
+    const amount = toNumberOrNull(pickFirst(wc, ['totalRequestedAmountInclTax', 'totalRequestedAmountExclTax'])) || 0;
+    const cvdvFullName = extractCvdvName(wc, 'WC');
+    const approvedAt = toDateOrNull(pickFirst(wc, ['approvedDate', 'updatedAt']));
+
+    if (status === 'APPROVED' && !wcsNumber && !wcsId) {
+      unbilledWc.push({
+        entityType: 'WC',
+        code,
+        workOrderNumber: pickFirst(wc, ['workOrderNumber']) || '',
+        vin: pickFirst(wc, ['vin']) || '',
+        cvdvFullName,
+        amount,
+        approvedAt: approvedAt ? approvedAt.toISOString() : null,
+      });
+    }
+
+    if ((wcsNumber || wcsId) && (Boolean(wc.isAudit) || isReturnedStatus(status) || isLockedRecord(wc))) {
+      atRiskWcs.push({
+        code,
+        wcsNumber: wcsNumber || String(wcsId),
+        status,
+        isAudit: Boolean(wc.isAudit),
+        cvdvFullName,
+        amount,
+      });
+    }
+  }
+
+  for (const wt of rawWtList || []) {
+    if (!wt || typeof wt !== 'object') continue;
+    const status = String(wt.status || '').toUpperCase();
+    const code = pickFirst(wt, ['wtCode', 'towingNumber', 'code']) || String(wt.id || '');
+    const wtsCode = pickFirst(wt, ['linkedWtsCode', 'wtsCode']);
+    const wtsId = pickFirst(wt, ['linkedWtsId', 'wtsId']);
+    const amount = toNumberOrNull(pickFirst(wt, ['totalProposedAmount', 'totalAmount'])) || 0;
+    const cvdvFullName = extractCvdvName(wt, 'WT');
+    const approvedAt = toDateOrNull(pickFirst(wt, ['approvedAt', 'level2ApprovedAt', 'updatedAt']));
+
+    if (status === 'APPROVED' && !wtsCode && !wtsId) {
+      unbilledWt.push({
+        entityType: 'WT',
+        code,
+        licensePlate: pickFirst(wt, ['plateNumber', 'licensePlate']) || '',
+        vin: pickFirst(wt, ['vin']) || '',
+        cvdvFullName,
+        amount,
+        approvedAt: approvedAt ? approvedAt.toISOString() : null,
+      });
+    }
+  }
+
+  const totalUnbilledWcVnd = unbilledWc.reduce((sum, x) => sum + x.amount, 0);
+  const totalUnbilledWtVnd = unbilledWt.reduce((sum, x) => sum + x.amount, 0);
+
+  const lines = [];
+  if (unbilledWc.length > 0 || unbilledWt.length > 0 || atRiskWcs.length > 0) {
+    lines.push('Nhờ bộ phận Bảo hành / Kế toán soát bảng kê thanh toán S42001 giúp a nha:');
+    if (unbilledWc.length > 0) {
+      lines.push(`- Đang có ${unbilledWc.length} WC đã duyệt (tổng ${opsFmtMoneyShort(totalUnbilledWcVnd)}) chưa gom vào bảng kê WCS.`);
+    }
+    if (unbilledWt.length > 0) {
+      lines.push(`- Đang có ${unbilledWt.length} WT đã duyệt (tổng ${opsFmtMoneyShort(totalUnbilledWtVnd)}) chưa gom vào bảng kê WTS.`);
+    }
+    if (atRiskWcs.length > 0) {
+      lines.push(`- Chú ý có ${atRiskWcs.length} WC đang nằm trong bảng kê (${atRiskWcs.map((x) => `${x.code} ở ${x.wcsNumber}`).slice(0, 3).join(', ')}) bị hậu kiểm/trả về, check sớm kẻo kẹt xuất bảng kê nha!`);
+    }
+  }
+
+  return {
+    unbilledWc,
+    unbilledWt,
+    atRiskWcs,
+    totalUnbilledWcVnd,
+    totalUnbilledWtVnd,
+    totalUnbilledVnd: totalUnbilledWcVnd + totalUnbilledWtVnd,
+    zaloMessage: lines.join('\n'),
+  };
+}
+
+/**
+ * 3A. Sổ theo dõi Kho phụ tùng thu hồi & Lưu kho hậu kiểm (WC-13).
+ * - Pin lithium/cao áp, túi khí, động cơ, PDU, bộ sạc: Cấm hủy, chờ VinFast thu hồi.
+ * - Ắc quy 12V: lưu tối thiểu 30 ngày từ ngày duyệt.
+ * - Phụ tùng khác: lưu tối thiểu 60 ngày từ ngày duyệt.
+ */
+function analyzeRetentionParts(rawWcList = [], config = {}, nowInput = new Date()) {
+  const now = toDateOrNull(nowInput) || new Date();
+  const lookbackDays = Number(config?.opsControl?.retentionLookbackDays ?? 90);
+  const defaultHoldDays = Number(config?.wc?.partRetentionDays?.default ?? 60);
+  const battery12VHoldDays = Number(config?.wc?.partRetentionDays?.battery12V ?? 30);
+  const recallKeywords = (config?.wc?.recallPartKeywords || [
+    'pin lithium', 'pin cao áp', 'hv battery', 'túi khí', 'airbag', 'động cơ', 'motor', 'pdu', 'bộ sạc', 'obc', 'charger',
+  ]).map((k) => String(k).toLowerCase());
+
+  const items = [];
+  for (const wc of rawWcList || []) {
+    if (!wc || typeof wc !== 'object') continue;
+    const status = String(wc.status || '').toUpperCase();
+    if (status !== 'APPROVED') continue;
+
+    const approvedAt = toDateOrNull(pickFirst(wc, ['approvedDate', 'updatedAt', 'createdAt']));
+    if (!approvedAt) continue;
+    const daysSinceApproved = opsDiffDays(approvedAt, now);
+    if (daysSinceApproved === null || daysSinceApproved > lookbackDays) continue;
+
+    const code = pickFirst(wc, ['warrantyClaimNumber', 'claimNumber', 'code']) || String(wc.id || '');
+    const partNames = [
+      wc.mainPartName,
+      wc.mainPart,
+      ...(Array.isArray(wc.partLineItems) ? wc.partLineItems.map((p) => p.partName || p.partCode) : []),
+      wc.requestType,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    const hay = partNames.toLowerCase();
+
+    const isRecall =
+      String(wc.requestType || '').toUpperCase() === 'HV_BATTERY' ||
+      recallKeywords.some((kw) => hay.includes(kw));
+    const isBattery12V = !isRecall && /(ắc quy|ac quy|12v|bình 12v)/i.test(hay);
+
+    let category = 'STANDARD_60D';
+    let categoryLabel = `Lưu tối thiểu ${defaultHoldDays} ngày`;
+    let holdDays = defaultHoldDays;
+    let holdUntilDate = opsAddDays(approvedAt, defaultHoldDays);
+    let remainingHoldDays = opsDiffDays(now, holdUntilDate);
+
+    if (isRecall) {
+      category = 'RECALL_HOLD';
+      categoryLabel = '🔴 Cấm hủy – Chờ VinFast thu hồi';
+      holdDays = null;
+      holdUntilDate = null;
+      remainingHoldDays = null;
+    } else if (isBattery12V) {
+      category = 'BATTERY_12V';
+      categoryLabel = `🟡 Ắc quy 12V – Lưu ${battery12VHoldDays} ngày`;
+      holdDays = battery12VHoldDays;
+      holdUntilDate = opsAddDays(approvedAt, battery12VHoldDays);
+      remainingHoldDays = opsDiffDays(now, holdUntilDate);
+    }
+
+    const inHoldPeriod = isRecall || (remainingHoldDays !== null && remainingHoldDays > 0);
+    if (!inHoldPeriod && daysSinceApproved > defaultHoldDays + 15) continue;
+
+    items.push({
+      code,
+      workOrderNumber: pickFirst(wc, ['workOrderNumber']) || '',
+      vin: pickFirst(wc, ['vin']) || '',
+      cvdvFullName: extractCvdvName(wc, 'WC'),
+      partSummary: wc.mainPartName || (Array.isArray(wc.partLineItems) && wc.partLineItems[0]?.partName) || wc.requestType || 'Phụ tùng bảo hành',
+      approvedAt: approvedAt.toISOString(),
+      approvedDateText: opsFmtDateFull(approvedAt),
+      category,
+      categoryLabel,
+      holdDays,
+      holdUntilDate: holdUntilDate ? holdUntilDate.toISOString() : null,
+      holdUntilText: holdUntilDate ? opsFmtDateFull(holdUntilDate) : 'Chờ lệnh thu hồi VF',
+      remainingHoldDays,
+      inHoldPeriod,
+    });
+  }
+
+  items.sort((a, b) => {
+    const order = { RECALL_HOLD: 0, BATTERY_12V: 1, STANDARD_60D: 2 };
+    if (order[a.category] !== order[b.category]) return order[a.category] - order[b.category];
+    return (a.remainingHoldDays ?? -1) - (b.remainingHoldDays ?? -1);
+  });
+
+  return {
+    total: items.length,
+    recallCount: items.filter((x) => x.category === 'RECALL_HOLD').length,
+    battery12VCount: items.filter((x) => x.category === 'BATTERY_12V' && x.inHoldPeriod).length,
+    standardHoldCount: items.filter((x) => x.category === 'STANDARD_60D' && x.inHoldPeriod).length,
+    readyToDisposeCount: items.filter((x) => !x.inHoldPeriod).length,
+    items,
+  };
+}
+
+/**
+ * 3B. Bảng KPI giao ban theo HỌ TÊN ĐẦY ĐỦ từng CVDV + tỷ lệ duyệt cấp 1 đúng hạn 3 ngày (KPI >= 95%).
+ */
+function buildCvdvKpiBoard({
+  rawWcList = [],
+  rawWtList = [],
+  wcResults = [],
+  wtResults = [],
+  tier2Events = [],
+  missingWcAlerts = [],
+  config = {},
+  nowInput = new Date(),
+  days = null,
+} = {}) {
+  const now = toDateOrNull(nowInput) || new Date();
+  const windowDays = Number(days || config?.opsControl?.kpiDefaultDays || 30);
+  const cutoff = new Date(now.getTime() - windowDays * OPS_MS_PER_DAY);
+  const gddvDays = Number(config?.wc?.deadlines?.gddvApproveDays ?? 3);
+  const onTimeTarget = Number(config?.wc?.deadlines?.onTimeTargetPercent ?? 95);
+  const hoTarget = Number(config?.wc?.postAudit?.hoRejectRateTargetPercent ?? 1);
+
+  const byCvdv = new Map();
+  const getRow = (name) => {
+    const key = String(name || MISSING_DATA_LABEL).trim() || MISSING_DATA_LABEL;
+    if (!byCvdv.has(key)) {
+      byCvdv.set(key, {
+        cvdvFullName: key,
+        wcCount: 0,
+        wtCount: 0,
+        totalClaims: 0,
+        l1ReturnedCount: 0,
+        l2ReturnedCount: 0,
+        currentPendingRed: 0,
+        missingWcCount: 0,
+        issueCounts: new Map(),
+      });
+    }
+    return byCvdv.get(key);
+  };
+
+  let onTimeChecked = 0;
+  let onTimePassed = 0;
+
+  const processRaw = (raw, type) => {
+    if (!raw || typeof raw !== 'object') return;
+    const dt = toDateOrNull(pickFirst(raw, ['createdAt', 'submitedAt', 'submitAt', 'updatedAt']));
+    if (dt && dt < cutoff) return;
+    const status = String(raw.status || '').toUpperCase();
+    if (/DRAFT|CANCELLED/i.test(status)) return;
+
+    const row = getRow(extractCvdvName(raw, type));
+    if (type === 'WC') row.wcCount += 1;
+    else row.wtCount += 1;
+    row.totalClaims += 1;
+
+    if (/LEVEL_?1_RETURN/i.test(status)) row.l1ReturnedCount += 1;
+    if (/LEVEL_?2_RETURN/i.test(status) || Number(raw.level2ReturnCount || 0) > 0 || Boolean(raw.isAudit)) {
+      row.l2ReturnedCount += 1;
+    }
+
+    // Kiểm tra KPI duyệt cấp 1 đúng hạn 3 ngày (khi có cả mốc tạo/nộp và mốc duyệt cấp 1)
+    const startDt = toDateOrNull(pickFirst(raw, ['submitedAt', 'submitAt', 'createdAt']));
+    const l1ApprovedDt = toDateOrNull(pickFirst(raw, ['level1ApprovedAt', 'approvedDate']));
+    if (startDt && l1ApprovedDt && l1ApprovedDt >= startDt) {
+      onTimeChecked += 1;
+      const diff = (l1ApprovedDt.getTime() - startDt.getTime()) / OPS_MS_PER_DAY;
+      if (diff <= gddvDays) onTimePassed += 1;
+    }
+  };
+
+  for (const r of rawWcList || []) processRaw(r, 'WC');
+  for (const r of rawWtList || []) processRaw(r, 'WT');
+
+  // Cộng thêm số ca lỗi đỏ đang chờ cấp 1 hiện tại + top lỗi
+  for (const res of [...(wcResults || []), ...(wtResults || [])]) {
+    const row = getRow(res.cvdvFullName);
+    if (res.verdict === VERDICT.NOT_OK) {
+      row.currentPendingRed += 1;
+      for (const f of (res.findings || []).filter((x) => x.severity === SEVERITY.RED && !x.isTier2Memory)) {
+        const key = f.ruleId || 'Lỗi khác';
+        row.issueCounts.set(key, (row.issueCounts.get(key) || 0) + 1);
+      }
+    }
+  }
+
+  // Cộng lịch sử cấp 2 trả về trong khoảng thời gian windowDays
+  for (const ev of tier2Events || []) {
+    const evDt = toDateOrNull(ev.at);
+    if (evDt && evDt < cutoff) continue;
+    const row = getRow(ev.cvdvFullName);
+    const key = ev.group || ev.ruleId || 'Cấp 2 trả về';
+    row.issueCounts.set(key, (row.issueCounts.get(key) || 0) + 1);
+  }
+
+  for (const m of missingWcAlerts || []) {
+    const row = getRow(m.cvdvFullName);
+    row.missingWcCount += 1;
+  }
+
+  const rows = [...byCvdv.values()]
+    .map((r) => {
+      const l2Rate = r.totalClaims > 0 ? Number(((r.l2ReturnedCount / r.totalClaims) * 100).toFixed(1)) : 0;
+      const topIssues = [...r.issueCounts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 2)
+        .map(([k, cnt]) => `${k} (${cnt})`);
+      return {
+        cvdvFullName: r.cvdvFullName,
+        wcCount: r.wcCount,
+        wtCount: r.wtCount,
+        totalClaims: r.totalClaims,
+        l1ReturnedCount: r.l1ReturnedCount,
+        l2ReturnedCount: r.l2ReturnedCount,
+        l2RejectRatePercent: l2Rate,
+        exceedsHoTarget: l2Rate > hoTarget,
+        currentPendingRed: r.currentPendingRed,
+        missingWcCount: r.missingWcCount,
+        topIssues,
+      };
+    })
+    .sort((a, b) => b.l2ReturnedCount - a.l2ReturnedCount || b.currentPendingRed - a.currentPendingRed || b.totalClaims - a.totalClaims);
+
+  const dealerTotalClaims = rows.reduce((s, r) => s + r.totalClaims, 0);
+  const dealerTotalL2Returned = rows.reduce((s, r) => s + r.l2ReturnedCount, 0);
+  const dealerL2RatePercent =
+    dealerTotalClaims > 0 ? Number(((dealerTotalL2Returned / dealerTotalClaims) * 100).toFixed(2)) : 0;
+  const onTimeApprovePercent =
+    onTimeChecked > 0 ? Number(((onTimePassed / onTimeChecked) * 100).toFixed(1)) : null;
+
+  return {
+    windowDays,
+    dealerTotalClaims,
+    dealerTotalL2Returned,
+    dealerL2RatePercent,
+    hoTargetPercent: hoTarget,
+    onTimeChecked,
+    onTimePassed,
+    onTimeApprovePercent,
+    onTimeTargetPercent: onTimeTarget,
+    rows,
+  };
+}
+
+/**
+ * 1D. Màn hình "☀️ Việc gấp hôm nay" (Morning Briefing 30 giây) + 1 nút Copy giao việc sáng tự nhiên.
+ */
+function buildMorningBriefing({
+  wcResults = [],
+  wtResults = [],
+  returnedWatch = null,
+  woOps = null,
+  unbilled = null,
+  partsAudit = null,
+  nowInput = new Date(),
+} = {}) {
+  const now = toDateOrNull(nowInput) || new Date();
+  const pendingAll = [...(wcResults || []), ...(wtResults || [])];
+  const pendingUrgent = pendingAll.filter(
+    (r) => r.deadline && r.deadline.remainingDays !== null && r.deadline.remainingDays <= 1
+  );
+  const pendingRed = pendingAll.filter((r) => r.verdict === VERDICT.NOT_OK);
+
+  const returnedUrgent = (returnedWatch?.items || []).filter(
+    (x) => x.isLocked || (x.remainingDays !== null && x.remainingDays <= 1)
+  );
+  const missingWcUrgent = (woOps?.missingWcAlerts || []).filter((x) => x.severity === SEVERITY.RED);
+  const agingRed = (woOps?.agingWos || []).filter((x) => x.severity === SEVERITY.RED);
+  const partsRed = (partsAudit?.items || []).filter((x) => x.severity === SEVERITY.RED);
+
+  // Soạn 1 bản giao việc sáng tổng hợp ngắn gọn, tự nhiên cho QLV gửi nhóm xưởng
+  const summaryLines = [`Chào anh em S42001, sáng nay (${opsFmtDateShort(now)}) ưu tiên xử lý gấp mấy đầu việc này giúp a nha:`];
+  let sectionNo = 1;
+
+  if (returnedUrgent.length > 0) {
+    summaryLines.push(`${sectionNo++}. Hồ sơ bị trả về sắp bị khóa 3 ngày (${returnedUrgent.length} ca):`);
+    returnedUrgent.slice(0, 5).forEach((x) => {
+      const dl = x.isLocked ? 'đã khóa' : x.remainingDays <= 0 ? 'hạn chót hôm nay' : `còn ${x.remainingDays} ngày`;
+      summaryLines.push(`   - ${x.code} (${x.cvdvFullName}): ${x.levelLabel}, ${dl}.`);
+    });
+  }
+
+  if (pendingRed.length > 0 || pendingUrgent.length > 0) {
+    summaryLines.push(`${sectionNo++}. Duyệt cấp 1 WC/WT: có ${pendingAll.length} hồ sơ đang chờ (${pendingRed.length} ca cần CVDV sửa lại, ${pendingUrgent.length} ca còn <= 1 ngày).`);
+  }
+
+  if (missingWcUrgent.length > 0 || (woOps?.missingWcAlerts?.length || 0) > 0) {
+    const list = woOps?.missingWcAlerts || [];
+    summaryLines.push(`${sectionNo++}. Lệnh WO bảo hành đã xong nhưng chưa lên WC (${list.length} lệnh):`);
+    list.slice(0, 5).forEach((m) => {
+      summaryLines.push(`   - WO ${m.workOrderNumber} (${m.licensePlate} - ${m.cvdvFullName}): xong ${m.daysSinceCompleted} ngày rồi, còn ${m.remainingDays} ngày trước hạn 7 ngày.`);
+    });
+  }
+
+  if (agingRed.length > 0) {
+    summaryLines.push(`${sectionNo++}. Xe nằm xưởng mở lệnh lâu >= 5 ngày (${agingRed.length} xe):`);
+    agingRed.slice(0, 5).forEach((a) => {
+      summaryLines.push(`   - WO ${a.workOrderNumber} (${a.licensePlate} - ${a.cvdvFullName}): mở ${a.openDays} ngày (${a.reasonLabel}).`);
+    });
+  }
+
+  if (partsRed.length > 0) {
+    summaryLines.push(`${sectionNo++}. Đặt hàng phụ tùng Thường / VOR / Urgent VOR cần xử lý (${partsRed.length} đơn):`);
+    partsRed.slice(0, 5).forEach((p) => {
+      summaryLines.push(`   - ${p.orderNumber} [${p.orderTypeLabel}]: ${p.topIssue}`);
+    });
+  }
+
+  if ((unbilled?.unbilledWc?.length || 0) + (unbilled?.unbilledWt?.length || 0) > 0) {
+    summaryLines.push(
+      `${sectionNo++}. Bảng kê thanh toán: còn ${unbilled.unbilledWc.length} WC + ${unbilled.unbilledWt.length} WT đã duyệt chưa gom WCS/WTS (tổng ${opsFmtMoneyShort(unbilled.totalUnbilledVnd)}).`
+    );
+  }
+
+  if (sectionNo === 1) {
+    summaryLines.push('- Sáng nay xưởng mình sạch đẹp, chưa có đầu việc gấp nào bị quá hạn nha anh em!');
+  } else {
+    summaryLines.push('Anh em làm tới đâu báo lại trên nhóm để a theo dõi duyệt kịp tiến độ nha!');
+  }
+
+  return {
+    generatedAt: now.toISOString(),
+    counts: {
+      pendingTotal: pendingAll.length,
+      pendingRed: pendingRed.length,
+      pendingUrgent: pendingUrgent.length,
+      returnedTotal: returnedWatch?.total || 0,
+      returnedUrgent: returnedUrgent.length,
+      missingWcTotal: woOps?.missingWcAlerts?.length || 0,
+      missingWcUrgent: missingWcUrgent.length,
+      agingRedCount: agingRed.length,
+      partsRedCount: partsRed.length,
+      unbilledCount: (unbilled?.unbilledWc?.length || 0) + (unbilled?.unbilledWt?.length || 0),
+    },
+    morningZaloMessage: summaryLines.join('\n'),
+  };
+}
+
+// === src/parts-control.js ===
+/**
+ * Module Giai đoạn 2: Kiểm soát Đặt hàng Phụ tùng (Đơn thường – VOR – Urgent VOR – Tồn kho)
+ * & Bộ dò API Phụ tùng (CHỈ ĐỌC – GET ONLY, không chỉnh sửa request DMS).
+ *
+ * Rules:
+ * - PT-01: Sai loại đơn VOR / Urgent VOR (thiếu WO đang mở, thiếu VIN, hoặc đặt hàng bảo dưỡng thường bằng VOR/Urgent VOR).
+ * - PT-02: Đặt trùng mã phụ tùng trên cùng 1 VIN / WO trong 14 ngày.
+ * - PT-03: Kho S42001 đang còn tồn kho nhưng vẫn đặt đơn khẩn VOR / Urgent VOR.
+ * - PT-04: Đơn Nháp / Chờ duyệt sắp chạm hoặc quá giờ cut-off đặt hàng trong ngày.
+ * - PT-05: Đơn VOR / Urgent VOR quá ETA hoặc Backorder treo lâu → gom danh sách hối kho VinFast & báo khách.
+ * - PT-06: Hàng đã về kho XDV quá 2–4 ngày nhưng WO chưa xuất lắp / chưa hẹn khách → nhắc đích danh CVDV.
+ */
+
+
+
+
+const PARTS_MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function partsStartOfDay(dt) {
+  const d = new Date(dt);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+function partsDiffDays(fromDt, toDt) {
+  if (!fromDt || !toDt) return null;
+  return Math.floor((partsStartOfDay(toDt).getTime() - partsStartOfDay(fromDt).getTime()) / PARTS_MS_PER_DAY);
+}
+
+function partsFmtDateShort(dt) {
+  if (!dt) return '';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function parseCutoffMinutes(hhmm) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '').trim());
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/**
+ * Đọc thụ động (100% read-only) các đường dẫn API DMS mà trình duyệt đã tải
+ * thông qua Performance Resource Timing API — không can thiệp fetch/XHR của DMS.
+ */
+function collectObservedDmsApiPaths(apiBaseUrl = 'https://dealer-portal-api.vinfast.com/api/') {
+  if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') {
+    return { allPaths: [], partOrderCandidates: [], inventoryCandidates: [] };
+  }
+
+  let baseOrigin = 'https://dealer-portal-api.vinfast.com';
+  let basePathPrefix = '/api/';
+  try {
+    const u = new URL(apiBaseUrl);
+    baseOrigin = u.origin;
+    basePathPrefix = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
+  } catch (_) {
+    // giữ mặc định
+  }
+
+  const seen = new Set();
+  const entries = performance.getEntriesByType('resource') || [];
+  for (const e of entries) {
+    const name = String(e?.name || '');
+    if (!name.startsWith(baseOrigin)) continue;
+    try {
+      const u = new URL(name);
+      if (!u.pathname.startsWith(basePathPrefix)) continue;
+      const rel = u.pathname.slice(basePathPrefix.length).replace(/^\/+|\/+$/g, '');
+      if (!rel) continue;
+      // Bỏ qua các endpoint chi tiết có UUID để giữ endpoint danh sách
+      const cleanRel = rel.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(\/.*)?$/i, '');
+      if (cleanRel) seen.add(cleanRel);
+    } catch (_) {
+      // bỏ qua URL lỗi
+    }
+  }
+
+  const allPaths = [...seen].sort();
+  const partOrderCandidates = allPaths.filter(
+    (p) => /(part|spare|purchase|order|po\b|vor|requisition|procurement)/i.test(p) && !/(work-order|warranty\/claim|towing|files\/)/i.test(p)
+  );
+  const inventoryCandidates = allPaths.filter(
+    (p) => /(inventory|stock|warehouse|on-?hand)/i.test(p) && !/(work-order|warranty\/claim|towing|files\/)/i.test(p)
+  );
+
+  return { allPaths, partOrderCandidates, inventoryCandidates };
+}
+
+/**
+ * Bước 0 cho Phụ tùng: tự dò endpoint Đặt hàng phụ tùng & Tồn kho trên DMS (CHỈ ĐỌC GET).
+ * Dừng ngay khi gặp HTTP 401 để bảo vệ phiên đăng nhập DMS.
+ */
+async function discoverPartsApi({
+  client,
+  config = {},
+  customOrderEndpoint = '',
+  customInventoryEndpoint = '',
+  onProgress = () => {},
+} = {}) {
+  const observed = collectObservedDmsApiPaths(config?.api?.baseUrl);
+
+  const orderPool = [
+    String(customOrderEndpoint || '').trim(),
+    String(config?.parts?.customOrderEndpoint || '').trim(),
+    ...observed.partOrderCandidates,
+    ...(config?.parts?.candidateOrderEndpoints || []),
+  ]
+    .map((p) => p.replace(/^\/+|\/+$/g, ''))
+    .filter(Boolean);
+
+  const invPool = [
+    String(customInventoryEndpoint || '').trim(),
+    String(config?.parts?.customInventoryEndpoint || '').trim(),
+    ...observed.inventoryCandidates,
+    ...(config?.parts?.candidateInventoryEndpoints || []),
+  ]
+    .map((p) => p.replace(/^\/+|\/+$/g, ''))
+    .filter(Boolean);
+
+  const uniqueOrderPool = [...new Set(orderPool)];
+  const uniqueInvPool = [...new Set(invPool)];
+
+  const triedOrders = [];
+  let winningOrderEndpoint = null;
+  let orderItems = [];
+  let orderRawSample = null;
+  let sessionExpired = false;
+
+  for (const ep of uniqueOrderPool) {
+    if (sessionExpired) break;
+    onProgress(`Đang dò API đơn phụ tùng: GET ${ep}...`);
+    try {
+      const payload = await client.get(ep, { page: 1, limit: 30 });
+      const parsed = extractList(payload);
+      triedOrders.push({ endpoint: ep, status: 200, itemCount: parsed.items.length, shape: parsed.shape });
+      if (parsed.items.length > 0 || parsed.shape !== 'unknown') {
+        winningOrderEndpoint = ep;
+        orderItems = parsed.items;
+        orderRawSample = parsed.items.slice(0, 3);
+        break;
+      }
+    } catch (err) {
+      const st = err?.status || 'ERR';
+      triedOrders.push({ endpoint: ep, status: st, error: String(err?.message || '').slice(0, 120) });
+      if (st === 401) {
+        sessionExpired = true;
+        break;
+      }
+    }
+  }
+
+  const triedInventory = [];
+  let winningInventoryEndpoint = null;
+  let inventoryItems = [];
+  let inventoryRawSample = null;
+
+  for (const ep of uniqueInvPool) {
+    if (sessionExpired) break;
+    onProgress(`Đang dò API tồn kho: GET ${ep}...`);
+    try {
+      const payload = await client.get(ep, { page: 1, limit: 50 });
+      const parsed = extractList(payload);
+      triedInventory.push({ endpoint: ep, status: 200, itemCount: parsed.items.length, shape: parsed.shape });
+      if (parsed.items.length > 0 || parsed.shape !== 'unknown') {
+        winningInventoryEndpoint = ep;
+        inventoryItems = parsed.items;
+        inventoryRawSample = parsed.items.slice(0, 3);
+        break;
+      }
+    } catch (err) {
+      const st = err?.status || 'ERR';
+      triedInventory.push({ endpoint: ep, status: st, error: String(err?.message || '').slice(0, 120) });
+      if (st === 401) {
+        sessionExpired = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    discoveredAt: new Date().toISOString(),
+    sessionExpired,
+    winningOrderEndpoint,
+    winningInventoryEndpoint,
+    observedDmsApiPaths: observed.allPaths,
+    triedOrders,
+    triedInventory,
+    orderItems,
+    inventoryItems,
+    diagnosticJson: {
+      dealerCode: config?.dealer?.code || 'S42001',
+      winningOrderEndpoint,
+      winningInventoryEndpoint,
+      observedDmsApiPaths: observed.allPaths,
+      triedOrders,
+      triedInventory,
+      orderSampleSchema: orderRawSample ? buildSchemaTree(orderRawSample) : null,
+      inventorySampleSchema: inventoryRawSample ? buildSchemaTree(inventoryRawSample) : null,
+    },
+  };
+}
+
+/**
+ * Chuẩn hóa loại đơn đặt hàng phụ tùng: URGENT_VOR | VOR | STOCK | OTHER.
+ */
+function classifyPartOrderType(rawTypeText) {
+  const s = String(rawTypeText || '').trim().toUpperCase();
+  if (!s) return { code: 'OTHER', label: 'Khác / Chưa rõ' };
+  if (/(URGENT[\s_-]*VOR|UREN[\s_-]*VOR|U-?VOR|EMERGENCY|KHẨN|URGENT)/i.test(s)) {
+    return { code: 'URGENT_VOR', label: 'Urgent VOR' };
+  }
+  if (/\bVOR\b|VEHICLE[\s_-]*OFF[\s_-]*ROAD/i.test(s)) {
+    return { code: 'VOR', label: 'VOR' };
+  }
+  if (/(STOCK|NORMAL|STANDARD|REGULAR|ROUTINE|THƯỜNG|DỰ TRỮ|TỒN KHO|REPLENISH)/i.test(s)) {
+    return { code: 'STOCK', label: 'Đơn thường' };
+  }
+  return { code: 'OTHER', label: String(rawTypeText).trim() };
+}
+
+/**
+ * Chuẩn hóa trạng thái đơn đặt hàng phụ tùng.
+ */
+function classifyPartOrderStatus(rawStatus) {
+  const s = String(rawStatus || '').trim().toUpperCase();
+  if (/(CANCEL|VOID|REJECT|DELETED|HỦY|TỪ CHỐI)/i.test(s)) return 'CANCELLED';
+  if (/(RECEIVED|DELIVERED|COMPLETED|GRN|IN_STOCK|ARRIVED|CLOSED|ĐÃ NHẬN|ĐÃ NHẬP|HOÀN THÀNH)/i.test(s)) return 'RECEIVED';
+  if (/(BACKORDER|BACK_ORDER|\bBO\b|OUT_OF_STOCK|SHORTAGE|CHỜ HÀNG|THIẾU HÀNG)/i.test(s)) return 'BACKORDER';
+  if (/(DRAFT|NEW|CREATED|NHÁP)/i.test(s)) return 'DRAFT';
+  if (/(PENDING|WAIT.*APPROV|SUBMITTED|CHỜ DUYỆT)/i.test(s)) return 'PENDING_APPROVAL';
+  return 'ORDERED';
+}
+
+/**
+ * Chuẩn hóa 1 bản ghi đơn đặt hàng phụ tùng từ JSON thô của DMS.
+ */
+function normalizePartOrderRecord(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const orderNumber = String(
+    pickFirst(raw, [
+      'orderNumber',
+      'poNumber',
+      'purchaseOrderNumber',
+      'partOrderNumber',
+      'code',
+      'number',
+      'id',
+    ]) || MISSING_DATA_LABEL
+  ).trim();
+
+  const rawType = pickFirst(raw, [
+    'orderType',
+    'purchaseOrderType',
+    'partOrderType',
+    'type',
+    'priority',
+    'orderCategory',
+    'orderTypeLabel',
+  ]);
+  const typeInfo = classifyPartOrderType(rawType);
+
+  const rawStatus = String(
+    pickFirst(raw, ['status', 'orderStatus', 'poStatus', 'deliveryStatus', 'approvalStatus']) || ''
+  ).trim();
+  const statusGroup = classifyPartOrderStatus(rawStatus);
+
+  const workOrderNumber = String(
+    pickFirst(raw, ['workOrderNumber', 'woNumber', 'repairOrderNumber', 'workOrder.workOrderNumber']) || ''
+  ).trim();
+  const vin = String(pickFirst(raw, ['vin', 'vehicleVin', 'asset.vin', 'workOrder.vin']) || '').trim().toUpperCase();
+  const licensePlate = String(
+    pickFirst(raw, ['licensePlate', 'plateNumber', 'vehiclePlate', 'workOrder.licensePlate']) || ''
+  ).trim();
+
+  const cvdvFullName = String(
+    pickFirst(raw, [
+      'assignedServiceAdvisorName',
+      'serviceAdvisorName',
+      'workOrder.assignedServiceAdvisorName',
+      'advisorName',
+      'requestedByName',
+      'createdByName',
+    ]) || MISSING_DATA_LABEL
+  ).trim();
+
+  const createdAt = toDateOrNull(pickFirst(raw, ['createdAt', 'orderDate', 'orderedAt', 'submittedAt']));
+  const etaDate = toDateOrNull(
+    pickFirst(raw, ['etaDate', 'expectedDeliveryDate', 'estimatedDeliveryDate', 'eta', 'promisedDate'])
+  );
+  const receivedAt = toDateOrNull(
+    pickFirst(raw, ['receivedAt', 'deliveredAt', 'grnDate', 'goodsReceivedDate', 'actualDeliveryDate'])
+  );
+
+  const rawLines =
+    pickFirst(raw, ['items', 'orderItems', 'lineItems', 'partOrderItems', 'parts', 'details']) || [];
+  const items = Array.isArray(rawLines) && rawLines.length > 0
+    ? rawLines.map((li) => ({
+        partCode: String(pickFirst(li, ['partCode', 'partNumber', 'sku', 'productCode', 'code']) || '').trim().toUpperCase(),
+        partName: String(pickFirst(li, ['partName', 'productName', 'name', 'description']) || '').trim(),
+        orderedQty: toNumberOrNull(pickFirst(li, ['orderedQty', 'quantity', 'qty', 'requestedQuantity'])) || 1,
+        receivedQty: toNumberOrNull(pickFirst(li, ['receivedQty', 'deliveredQty', 'grnQty'])) || 0,
+        backorderQty: toNumberOrNull(pickFirst(li, ['backorderQty', 'boQty', 'remainingQty'])) || 0,
+        etaDate: toDateOrNull(pickFirst(li, ['etaDate', 'expectedDeliveryDate', 'eta'])) || etaDate,
+        lineStatus: String(pickFirst(li, ['status', 'deliveryStatus']) || '').toUpperCase(),
+      }))
+    : pickFirst(raw, ['partCode', 'partNumber', 'sku'])
+    ? [
+        {
+          partCode: String(pickFirst(raw, ['partCode', 'partNumber', 'sku'])).trim().toUpperCase(),
+          partName: String(pickFirst(raw, ['partName', 'productName', 'name']) || '').trim(),
+          orderedQty: toNumberOrNull(pickFirst(raw, ['orderedQty', 'quantity', 'qty'])) || 1,
+          receivedQty: toNumberOrNull(pickFirst(raw, ['receivedQty', 'deliveredQty'])) || 0,
+          backorderQty: toNumberOrNull(pickFirst(raw, ['backorderQty', 'boQty'])) || 0,
+          etaDate,
+          lineStatus: rawStatus.toUpperCase(),
+        },
+      ]
+    : [];
+
+  return {
+    id: raw.id || orderNumber,
+    orderNumber,
+    orderType: typeInfo.code,
+    orderTypeLabel: typeInfo.label,
+    rawStatus,
+    statusGroup,
+    workOrderNumber,
+    vin,
+    licensePlate,
+    cvdvFullName,
+    createdAt,
+    etaDate,
+    receivedAt,
+    items,
+    totalAmount: toNumberOrNull(pickFirst(raw, ['totalAmount', 'totalPrice', 'grandTotal'])),
+    note: String(pickFirst(raw, ['note', 'remarks', 'dealerNote']) || '').trim(),
+    raw,
+  };
+}
+
+/**
+ * Xây map tồn kho theo mã phụ tùng (partCode -> availableQty) từ danh sách tồn kho DMS.
+ */
+function buildInventoryStockMap(rawInventoryList = []) {
+  const map = new Map();
+  for (const row of rawInventoryList || []) {
+    if (!row || typeof row !== 'object') continue;
+    const code = String(pickFirst(row, ['partCode', 'partNumber', 'sku', 'productCode', 'code']) || '')
+      .trim()
+      .toUpperCase();
+    if (!code) continue;
+    const qty =
+      toNumberOrNull(
+        pickFirst(row, ['availableQuantity', 'availableQty', 'onHandQty', 'stockQty', 'quantity', 'qty'])
+      ) || 0;
+    map.set(code, (map.get(code) || 0) + qty);
+  }
+  return map;
+}
+
+/**
+ * Đánh giá toàn bộ danh sách đơn đặt hàng phụ tùng theo bộ rule PT-01..PT-06
+ * & sinh tin nhắn Zalo tự nhiên cho Bộ phận Phụ tùng + từng CVDV.
+ */
+function evaluatePartOrders(rawOrders = [], context = {}, config = {}, nowInput = new Date()) {
+  const now = toDateOrNull(nowInput) || new Date();
+  const partsCfg = config?.parts || {};
+  const maxWait = {
+    URGENT_VOR: Number(partsCfg?.maxWaitDays?.urgentVor ?? 2),
+    VOR: Number(partsCfg?.maxWaitDays?.vor ?? 4),
+    STOCK: Number(partsCfg?.maxWaitDays?.stock ?? 10),
+    OTHER: Number(partsCfg?.maxWaitDays?.stock ?? 10),
+  };
+  const receivedWarnDays = Number(partsCfg?.receivedUninstalledWarnDays ?? 2);
+  const receivedRedDays = Number(partsCfg?.receivedUninstalledRedDays ?? 4);
+  const dupWindowDays = Number(partsCfg?.duplicateWindowDays ?? 14);
+  const routineKeywords = (partsCfg?.routineMaintenanceKeywords || [
+    'lọc gió', 'lọc điều hòa', 'gạt mưa', 'nước rửa kính', 'dầu phanh', 'nước làm mát',
+  ]).map((k) => String(k).toLowerCase());
+
+  const woByNumber = new Map();
+  for (const wo of context.rawWoList || []) {
+    const no = String(pickFirst(wo, ['workOrderNumber', 'woNumber', 'code']) || '').trim().toUpperCase();
+    if (no) woByNumber.set(no, wo);
+  }
+  const stockMap =
+    context.inventoryMap instanceof Map
+      ? context.inventoryMap
+      : buildInventoryStockMap(context.rawInventoryList || []);
+
+  const orders = (rawOrders || [])
+    .map((r) => (r && r.statusGroup && r.orderTypeLabel && Array.isArray(r.items) ? r : normalizePartOrderRecord(r)))
+    .filter(Boolean);
+
+  // Lập index phát hiện đặt trùng mã PT trên cùng VIN hoặc WO trong 14 ngày (PT-02)
+  const dupGroups = new Map();
+  for (const ord of orders) {
+    if (ord.statusGroup === 'CANCELLED') continue;
+    const entityKey = ord.vin || (ord.workOrderNumber ? `WO:${ord.workOrderNumber.toUpperCase()}` : '');
+    if (!entityKey) continue;
+    for (const li of ord.items) {
+      if (!li.partCode) continue;
+      const key = `${entityKey}::${li.partCode}`;
+      if (!dupGroups.has(key)) dupGroups.set(key, []);
+      dupGroups.get(key).push(ord);
+    }
+  }
+
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const cutoffMins = {
+    URGENT_VOR: parseCutoffMinutes(partsCfg?.cutoffTime?.urgentVor || '15:30'),
+    VOR: parseCutoffMinutes(partsCfg?.cutoffTime?.vor || '14:30'),
+    STOCK: parseCutoffMinutes(partsCfg?.cutoffTime?.stock || '16:30'),
+  };
+
+  const results = [];
+  for (const ord of orders) {
+    if (ord.statusGroup === 'CANCELLED') continue;
+    const findings = [];
+    const add = (ruleId, severity, message, action, target = 'PARTS') => {
+      findings.push({ ruleId, severity, message, action, target });
+    };
+
+    const isVorFamily = ord.orderType === 'VOR' || ord.orderType === 'URGENT_VOR';
+    const linkedWo = ord.workOrderNumber ? woByNumber.get(ord.workOrderNumber.toUpperCase()) : null;
+    const linkedWoStatus = String(linkedWo?.status || linkedWo?.workOrderStatus || '').toUpperCase();
+    const linkedWoClosed = Boolean(
+      linkedWo && (/(CLOSED|COMPLETED|INVOICED|CANCEL|ĐÓNG|HOÀN THÀNH)/i.test(linkedWoStatus) || linkedWo.invoicedDate)
+    );
+
+    // PT-01: Kiểm soát đúng loại đơn VOR / Urgent VOR
+    if (isVorFamily) {
+      if (!ord.workOrderNumber || !ord.vin) {
+        add(
+          'PT-01',
+          SEVERITY.RED,
+          `Đơn ${ord.orderTypeLabel} nhưng thiếu ${!ord.workOrderNumber ? 'mã WO' : ''}${!ord.workOrderNumber && !ord.vin ? ' và ' : ''}${!ord.vin ? 'số VIN' : ''}.`,
+          `Đơn ${ord.orderTypeLabel} bắt buộc gắn đúng WO xe đang nằm xưởng với VIN nha, không đúng là dễ bị hãng phạt đó.`
+        );
+      } else if (linkedWo && linkedWoClosed && ord.statusGroup !== 'RECEIVED') {
+        add(
+          'PT-01',
+          SEVERITY.RED,
+          `Đơn ${ord.orderTypeLabel} gắn WO ${ord.workOrderNumber} nhưng WO này đã đóng (${linkedWoStatus || 'INVOICED'}).`,
+          `WO ${ord.workOrderNumber} đã đóng rồi mà vẫn đang treo đơn ${ord.orderTypeLabel}, check lại kẻo đặt nhầm nha.`
+        );
+      }
+
+      const routineHits = ord.items.filter((li) =>
+        routineKeywords.some((kw) => `${li.partName} ${ord.note}`.toLowerCase().includes(kw))
+      );
+      if (routineHits.length > 0) {
+        add(
+          'PT-01',
+          SEVERITY.YELLOW,
+          `Đơn ${ord.orderTypeLabel} có mã nghi hàng bảo dưỡng thường (${routineHits.map((x) => x.partName || x.partCode).slice(0, 2).join(', ')}).`,
+          `Soát lại mấy mã bảo dưỡng thường trên đơn ${ord.orderTypeLabel} xem có thật sự xe nằm xưởng không nha, tránh bị cắt hỗ trợ VOR.`
+        );
+      }
+    }
+
+    // PT-02: Đặt trùng mã phụ tùng trên cùng VIN/WO trong 14 ngày
+    const entityKey = ord.vin || (ord.workOrderNumber ? `WO:${ord.workOrderNumber.toUpperCase()}` : '');
+    if (entityKey) {
+      for (const li of ord.items) {
+        if (!li.partCode) continue;
+        const siblings = (dupGroups.get(`${entityKey}::${li.partCode}`) || []).filter((other) => {
+          if (other.orderNumber === ord.orderNumber) return false;
+          if (!ord.createdAt || !other.createdAt) return true;
+          return Math.abs(partsDiffDays(ord.createdAt, other.createdAt) ?? 0) <= dupWindowDays;
+        });
+        if (siblings.length > 0) {
+          add(
+            'PT-02',
+            SEVERITY.RED,
+            `Đặt trùng mã ${li.partCode}${li.partName ? ` (${li.partName})` : ''} với đơn ${siblings[0].orderNumber} trên cùng xe.`,
+            `Mã ${li.partCode} đang bị đặt trùng với đơn ${siblings[0].orderNumber}, check hủy bớt 1 đơn giúp a kẻo dư tồn kho nha.`
+          );
+          break;
+        }
+      }
+    }
+
+    // PT-03: Kho S42001 đang có tồn nhưng vẫn đặt VOR / Urgent VOR
+    if (isVorFamily && ord.statusGroup !== 'RECEIVED' && stockMap.size > 0) {
+      const inStockParts = ord.items.filter((li) => li.partCode && (stockMap.get(li.partCode) || 0) > 0);
+      if (inStockParts.length > 0) {
+        const desc = inStockParts
+          .slice(0, 2)
+          .map((p) => `${p.partCode} (tồn ${stockMap.get(p.partCode)})`)
+          .join(', ');
+        add(
+          'PT-03',
+          SEVERITY.RED,
+          `Kho S42001 đang còn tồn ${desc} nhưng lại đặt đơn ${ord.orderTypeLabel}.`,
+          `Kho mình đang còn tồn ${desc}, check lấy hàng kho ra lắp trước chứ đừng đẩy ${ord.orderTypeLabel} nha.`
+        );
+      }
+    }
+
+    // PT-04: Sắp trễ / quá giờ cut-off trong ngày cho đơn Nháp / Chờ duyệt
+    if (ord.statusGroup === 'DRAFT' || ord.statusGroup === 'PENDING_APPROVAL') {
+      const cut = cutoffMins[ord.orderType] ?? cutoffMins.STOCK;
+      if (cut !== null) {
+        const minsLeft = cut - nowMinutes;
+        if (minsLeft <= 60) {
+          const cutText =
+            ord.orderType === 'URGENT_VOR'
+              ? partsCfg?.cutoffTime?.urgentVor || '15:30'
+              : ord.orderType === 'VOR'
+              ? partsCfg?.cutoffTime?.vor || '14:30'
+              : partsCfg?.cutoffTime?.stock || '16:30';
+          const sev = minsLeft <= 15 ? SEVERITY.RED : SEVERITY.YELLOW;
+          const timeMsg = minsLeft < 0 ? `đã quá giờ cut-off ${cutText}` : `chỉ còn ${minsLeft} phút tới giờ cut-off ${cutText}`;
+          add(
+            'PT-04',
+            sev,
+            `Đơn ${ord.orderTypeLabel} vẫn đang ${ord.statusGroup === 'DRAFT' ? 'Nháp' : 'Chờ duyệt'} (${timeMsg}).`,
+            `Duyệt đẩy đơn ${ord.orderNumber} (${ord.orderTypeLabel}) lên hãng liền kẻo trễ giờ cut-off ${cutText} bị dời giao thêm 1 ngày nha.`
+          );
+        }
+      }
+    }
+
+    // PT-05: Quá ETA hoặc Backorder treo lâu
+    const waitDays = ord.createdAt ? partsDiffDays(ord.createdAt, now) : null;
+    if (ord.statusGroup === 'ORDERED' || ord.statusGroup === 'BACKORDER') {
+      const overdueEtaDays = ord.etaDate ? partsDiffDays(ord.etaDate, now) : null;
+      const limitDays = maxWait[ord.orderType] ?? 4;
+      const isBackorder =
+        ord.statusGroup === 'BACKORDER' ||
+        ord.items.some((li) => li.backorderQty > 0 || /BACKORDER|\bBO\b/i.test(li.lineStatus));
+
+      if (overdueEtaDays !== null && overdueEtaDays > 0) {
+        add(
+          'PT-05',
+          SEVERITY.RED,
+          `Đơn ${ord.orderTypeLabel} quá hạn ETA ${overdueEtaDays} ngày (ETA ${partsFmtDateShort(ord.etaDate)}).`,
+          `Hối kho VinFast đơn ${ord.orderNumber} (quá ETA ${overdueEtaDays} ngày) và báo CVDV ${ord.cvdvFullName} gọi cập nhật khách nha.`,
+          'BOTH'
+        );
+      } else if (isBackorder || (waitDays !== null && waitDays > limitDays)) {
+        const reason = isBackorder
+          ? `đang Backorder (chờ hàng hãng${waitDays !== null ? `, mở ${waitDays} ngày` : ''})`
+          : `đã đặt ${waitDays} ngày (> ngưỡng ${limitDays} ngày của ${ord.orderTypeLabel}) chưa thấy hàng về`;
+        add(
+          'PT-05',
+          SEVERITY.RED,
+          `Đơn ${ord.orderTypeLabel} ${reason}.`,
+          `Check lại tiến độ giao hàng đơn ${ord.orderNumber} (${reason}) với kho hãng, nhớ báo trước cho khách khỏi gọi tổng đài khiếu nại nha.`,
+          'BOTH'
+        );
+      }
+    }
+
+    // PT-06: Hàng đã về kho XDV nhưng quá 2–4 ngày chưa lắp / chưa đóng WO
+    if (ord.statusGroup === 'RECEIVED' && ord.receivedAt && (!linkedWo || !linkedWoClosed)) {
+      const daysInStock = partsDiffDays(ord.receivedAt, now);
+      if (daysInStock !== null && daysInStock >= receivedWarnDays && (ord.workOrderNumber || ord.vin)) {
+        const sev = daysInStock >= receivedRedDays ? SEVERITY.RED : SEVERITY.YELLOW;
+        add(
+          'PT-06',
+          sev,
+          `Hàng đã về kho ${daysInStock} ngày (từ ${partsFmtDateShort(ord.receivedAt)}) nhưng WO ${ord.workOrderNumber || '--'} chưa đóng/chưa xuất lắp.`,
+          `Phụ tùng xe ${ord.licensePlate || ord.vin} (${ord.orderNumber}) về kho ${daysInStock} ngày rồi, gọi hẹn khách vào lắp sớm kẻo tồn kho với kéo dài ngày lưu xưởng nha.`,
+          'CVDV'
+        );
+      }
+    }
+
+    const hasRed = findings.some((f) => f.severity === SEVERITY.RED);
+    const hasYellow = findings.some((f) => f.severity === SEVERITY.YELLOW);
+    const severity = hasRed ? SEVERITY.RED : hasYellow ? SEVERITY.YELLOW : SEVERITY.GREEN;
+
+    results.push({
+      ...ord,
+      waitDays,
+      severity,
+      findings,
+      topIssue: findings[0]?.message || 'Đang đúng tiến độ',
+    });
+  }
+
+  results.sort((a, b) => {
+    const rank = { RED: 0, YELLOW: 1, GREEN: 2 };
+    if (rank[a.severity] !== rank[b.severity]) return rank[a.severity] - rank[b.severity];
+    const typeRank = { URGENT_VOR: 0, VOR: 1, STOCK: 2, OTHER: 3 };
+    return (typeRank[a.orderType] ?? 9) - (typeRank[b.orderType] ?? 9);
+  });
+
+  // Gom tin nhắn Zalo cho Bộ phận Phụ tùng
+  const partsTeamIssues = results.filter((r) =>
+    r.findings.some((f) => (f.target === 'PARTS' || f.target === 'BOTH') && f.severity === SEVERITY.RED)
+  );
+  const partsLines = [];
+  if (partsTeamIssues.length > 0) {
+    partsLines.push(`Bộ phận Phụ tùng ơi, check xử lý gấp dùm a ${partsTeamIssues.length} đơn đặt hàng này nha:`);
+    partsTeamIssues.slice(0, 10).forEach((ord, idx) => {
+      const meta = [ord.orderTypeLabel, ord.licensePlate || ord.vin, ord.workOrderNumber ? `WO ${ord.workOrderNumber}` : '']
+        .filter(Boolean)
+        .join(' - ');
+      const act = ord.findings.find((f) => f.severity === SEVERITY.RED)?.action || ord.topIssue;
+      partsLines.push(`${idx + 1}. ${ord.orderNumber} (${meta}): ${act}`);
+    });
+    partsLines.push('Xử lý xong báo lại a để cập nhật cho CVDV với khách nha!');
+  }
+
+  // Gom tin nhắn Zalo cho từng CVDV (HỌ TÊN ĐẦY ĐỦ): hàng về chưa lắp (PT-06) + hàng trễ ETA cần báo khách (PT-05)
+  const cvdvMap = new Map();
+  for (const ord of results) {
+    const cvdvFindings = ord.findings.filter(
+      (f) => (f.target === 'CVDV' || f.target === 'BOTH') && (f.severity === SEVERITY.RED || f.ruleId === 'PT-06')
+    );
+    if (cvdvFindings.length === 0) continue;
+    const name = ord.cvdvFullName || MISSING_DATA_LABEL;
+    if (!cvdvMap.has(name)) cvdvMap.set(name, []);
+    cvdvMap.get(name).push({ ord, findings: cvdvFindings });
+  }
+
+  const zaloByCvdv = [];
+  for (const [cvdvFullName, entries] of cvdvMap.entries()) {
+    const lines = [];
+    if (cvdvFullName === MISSING_DATA_LABEL) {
+      lines.push(`Có ${entries.length} đơn phụ tùng cần CVDV theo dõi khách (chưa rõ tên CVDV, anh em nhận giùm a):`);
+    } else {
+      lines.push(`${cvdvFullName} ơi, check phụ tùng mấy xe này để báo khách giúp a nha:`);
+    }
+    entries.forEach(({ ord, findings }, idx) => {
+      const carTxt = ord.licensePlate || ord.vin || ord.workOrderNumber || ord.orderNumber;
+      const partName = ord.items[0]?.partName || ord.items[0]?.partCode || 'phụ tùng';
+      const f = findings[0];
+      if (f.ruleId === 'PT-06') {
+        lines.push(`${idx + 1}. Xe ${carTxt} (${ord.orderNumber} - ${partName}): hàng về kho mấy ngày rồi, gọi hẹn khách vô lắp sớm giúp a nha.`);
+      } else {
+        lines.push(`${idx + 1}. Xe ${carTxt} (${ord.orderNumber} - ${partName}): hàng đang chậm (${f.message}), gọi báo trước cho khách yên tâm kẻo khách gọi tổng đài nha.`);
+      }
+    });
+    lines.push('Gọi khách xong nhắn lại a nắm nha!');
+    zaloByCvdv.push({ cvdvFullName, count: entries.length, zaloMessage: lines.join('\n') });
+  }
+
+  return {
+    scannedAt: now.toISOString(),
+    total: results.length,
+    byType: {
+      URGENT_VOR: results.filter((r) => r.orderType === 'URGENT_VOR').length,
+      VOR: results.filter((r) => r.orderType === 'VOR').length,
+      STOCK: results.filter((r) => r.orderType === 'STOCK').length,
+      OTHER: results.filter((r) => r.orderType === 'OTHER').length,
+    },
+    counts: {
+      red: results.filter((r) => r.severity === SEVERITY.RED).length,
+      yellow: results.filter((r) => r.severity === SEVERITY.YELLOW).length,
+      green: results.filter((r) => r.severity === SEVERITY.GREEN).length,
+      backorderOrOverdue: results.filter((r) => r.findings.some((f) => f.ruleId === 'PT-05')).length,
+      receivedUninstalled: results.filter((r) => r.findings.some((f) => f.ruleId === 'PT-06')).length,
+      wrongTypeOrDup: results.filter((r) => r.findings.some((f) => ['PT-01', 'PT-02', 'PT-03'].includes(f.ruleId))).length,
+    },
+    items: results,
+    zaloForPartsTeam: partsLines.join('\n'),
+    zaloByCvdv,
+  };
+}
+
 // === src/report.js ===
 /**
  * Report, DMS Return Comment, Zalo Messenger (gom theo họ tên đầy đủ CVDV),
@@ -5085,6 +6704,8 @@ async function pullSnapshotFromGist({
 
 
 
+
+
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
 }
@@ -5384,6 +7005,41 @@ async function scanLevel1Queue(options = {}) {
       : withMedia;
   });
 
+  // 5. Quét thêm danh sách WO gần đây & chạy bộ kiểm soát vận hành DMS (Giai đoạn 1 & 3)
+  let rawWoList = [];
+  if (mode === 'pending_l1' && typeof client.getAllWorkOrders === 'function') {
+    try {
+      const woMaxPages = Number(config?.opsControl?.woScanMaxPages || 4);
+      onProgress(`Đang quét lệnh sửa chữa (WO) để săn sót WC & xe nằm xưởng...`);
+      const woPages = await client.getAllWorkOrders({}, { maxPages: woMaxPages });
+      rawWoList = woPages.items || [];
+    } catch (err) {
+      errors.push({ scope: 'WO_LIST', message: err.message, status: err.status || null });
+    }
+  }
+
+  const returnedWatch = analyzeReturnedWatchlist(rawWcList, rawWtList, config);
+  const woOps = analyzeWorkOrdersOps(rawWoList, rawWcList, config);
+  const unbilled = analyzeUnbilledApproved(rawWcList, rawWtList);
+  const retentionParts = analyzeRetentionParts(rawWcList, config);
+  const cvdvKpi = buildCvdvKpiBoard({
+    rawWcList,
+    rawWtList,
+    wcResults,
+    wtResults,
+    tier2Events: tier2AutoScan?.events || userInputs.tier2Events || [],
+    missingWcAlerts: woOps.missingWcAlerts,
+    config,
+  });
+  const morningBriefing = buildMorningBriefing({
+    wcResults,
+    wtResults,
+    returnedWatch,
+    woOps,
+    unbilled,
+    partsAudit: userInputs.partsAudit || null,
+  });
+
   onProgress(`Hoàn tất! Tìm thấy ${wcResults.length} WC và ${wtResults.length} WT.`);
 
   return {
@@ -5391,11 +7047,87 @@ async function scanLevel1Queue(options = {}) {
     mode,
     totalRawWc: rawWcList.length,
     totalRawWt: rawWtList.length,
+    totalRawWo: rawWoList.length,
+    rawWoList,
     wcResults,
     wtResults,
+    opsControl: {
+      returnedWatch,
+      woOps,
+      unbilled,
+      retentionParts,
+      cvdvKpi,
+      morningBriefing,
+    },
     tier2AutoScan,
     updatedTier2Memories: tier2AutoScan ? activeMemories : null,
     errors,
+  };
+}
+
+/**
+ * Giai đoạn 2: Dò API & Quét kiểm soát Đặt hàng Phụ tùng (Đơn thường – VOR – Urgent VOR – Tồn kho).
+ */
+async function scanPartsOrders(options = {}) {
+  const config = options.config || {};
+  const client = options.client || createDmsClient({
+    baseUrl: config?.api?.baseUrl,
+    pageLimit: config?.api?.pageLimit || 50,
+    maxConcurrency: config?.api?.maxConcurrency || 5,
+    fetchFn: options.fetchFn,
+  });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const discovery = await discoverPartsApi({
+    client,
+    config,
+    customOrderEndpoint: options.customOrderEndpoint,
+    customInventoryEndpoint: options.customInventoryEndpoint,
+    onProgress,
+  });
+
+  let allOrders = discovery.orderItems || [];
+  if (discovery.winningOrderEndpoint && !discovery.sessionExpired) {
+    try {
+      onProgress(`Đang tải đơn đặt hàng phụ tùng từ ${discovery.winningOrderEndpoint}...`);
+      const pages = await client.getAllPages(discovery.winningOrderEndpoint, {}, { maxPages: 4, limit: 50 });
+      if ((pages.items || []).length > 0) allOrders = pages.items;
+    } catch (_) {
+      // Giữ lại danh sách trang đầu từ bước dò
+    }
+  }
+
+  let allInventory = discovery.inventoryItems || [];
+  if (discovery.winningInventoryEndpoint && !discovery.sessionExpired) {
+    try {
+      onProgress(`Đang đọc tồn kho phụ tùng từ ${discovery.winningInventoryEndpoint}...`);
+      const invPages = await client.getAllPages(discovery.winningInventoryEndpoint, {}, { maxPages: 4, limit: 50 });
+      if ((invPages.items || []).length > 0) allInventory = invPages.items;
+    } catch (_) {
+      // Giữ lại danh sách trang đầu từ bước dò
+    }
+  }
+
+  let rawWoList = Array.isArray(options.rawWoList) ? options.rawWoList : [];
+  if (rawWoList.length === 0 && typeof client.getAllWorkOrders === 'function' && !discovery.sessionExpired) {
+    try {
+      const woPages = await client.getAllWorkOrders({}, { maxPages: 3 });
+      rawWoList = woPages.items || [];
+    } catch (_) {
+      rawWoList = [];
+    }
+  }
+
+  const audit =
+    allOrders.length > 0
+      ? evaluatePartOrders(allOrders, { rawWoList, rawInventoryList: allInventory }, config)
+      : null;
+
+  return {
+    discovery,
+    audit,
+    rawOrderCount: allOrders.length,
+    rawInventoryCount: allInventory.length,
   };
 }
 
@@ -5476,6 +7208,7 @@ async function scanTier2History(options = {}) {
  *   tùy chọn "🤖 AI soi ảnh (Gemini API)" (chỉ gợi ý 🟡, không tự kết luận ĐỦ),
  *   Copy TSV, Xuất Excel (SheetJS cdnjs chỉ tải khi bấm), Tab Tổng quan & Bài học cấp 2, Tab Cấu hình & Bước 0.
  */
+
 
 
 
@@ -5606,6 +7339,15 @@ function mountLevel1Assistant(CONFIG) {
     tier2ScanMonths: Number(saved.tier2ScanMonths || 6),
     tier2FilterType: 'ALL',
     showAddMemoryForm: false,
+    partsOrderEndpoint: String(saved.partsOrderEndpoint || CONFIG?.parts?.customOrderEndpoint || ''),
+    partsInventoryEndpoint: String(saved.partsInventoryEndpoint || CONFIG?.parts?.customInventoryEndpoint || ''),
+    partsCutoffVor: String(saved.partsCutoffVor || CONFIG?.parts?.cutoffTime?.vor || '14:30'),
+    partsCutoffUrgentVor: String(saved.partsCutoffUrgentVor || CONFIG?.parts?.cutoffTime?.urgentVor || '15:30'),
+    woAgingRedDays: Number(saved.woAgingRedDays || CONFIG?.opsControl?.woAgingRedDays || 5),
+    partsScan: null,
+    partsFilterType: 'ALL',
+    lastPartsDiagJson: '',
+    opsSubTab: 'returned',
     aiReportsByCode: {},
     lastScan: null,
     lastDumpJson: '',
@@ -5621,6 +7363,17 @@ function mountLevel1Assistant(CONFIG) {
     }
     if (cloned.wt && Array.isArray(state.holidays) && state.holidays.length > 0) {
       cloned.wt.holidays = state.holidays;
+    }
+    if (cloned.opsControl && state.woAgingRedDays) {
+      cloned.opsControl.woAgingRedDays = Number(state.woAgingRedDays);
+    }
+    if (cloned.parts) {
+      if (state.partsOrderEndpoint) cloned.parts.customOrderEndpoint = state.partsOrderEndpoint;
+      if (state.partsInventoryEndpoint) cloned.parts.customInventoryEndpoint = state.partsInventoryEndpoint;
+      if (cloned.parts.cutoffTime) {
+        if (state.partsCutoffVor) cloned.parts.cutoffTime.vor = state.partsCutoffVor;
+        if (state.partsCutoffUrgentVor) cloned.parts.cutoffTime.urgentVor = state.partsCutoffUrgentVor;
+      }
     }
     return cloned;
   }
@@ -5652,6 +7405,11 @@ function mountLevel1Assistant(CONFIG) {
       tier2Memories: state.tier2Memories,
       tier2Live: compactTier2Live,
       tier2ScanMonths: state.tier2ScanMonths,
+      partsOrderEndpoint: state.partsOrderEndpoint,
+      partsInventoryEndpoint: state.partsInventoryEndpoint,
+      partsCutoffVor: state.partsCutoffVor,
+      partsCutoffUrgentVor: state.partsCutoffUrgentVor,
+      woAgingRedDays: state.woAgingRedDays,
     });
   }
 
@@ -5899,11 +7657,11 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.4.1</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự soi giống Cấp 2 trả về • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo tự nhiên</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.5.0</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • Kho WC-13 • KPI CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
+          <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
           <button class="s42-btn" id="s42-btn-scan-recent" type="button" title="Chạy thử trên 5 WC &amp; 5 WT gần nhất để đối chiếu tay">🧪 Thử 5 WC + 5 WT</button>
           <button class="s42-btn" id="s42-btn-close" type="button">✕ Đóng</button>
         </div>
@@ -5911,12 +7669,15 @@ function mountLevel1Assistant(CONFIG) {
 
       <div class="s42-toolbar">
         <div class="s42-tabs">
-          <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn CVDV (Zalo)</button>
+          <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
+          <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
           <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
           <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
-          <button class="s42-tab" data-tab="tier2" type="button">🧠 Cấp 2 trả về (<span id="s42-cnt-tier2">0</span>)</button>
-          <button class="s42-tab" data-tab="overview" type="button">📊 Tổng quan</button>
-          <button class="s42-tab" data-tab="config" type="button">⚙️ Cấu hình &amp; Bước 0</button>
+          <button class="s42-tab" data-tab="parts" type="button">📦 Phụ tùng (<span id="s42-cnt-parts">0</span>)</button>
+          <button class="s42-tab" data-tab="ops" type="button">🔧 WO &amp; Kho (<span id="s42-cnt-ops">0</span>)</button>
+          <button class="s42-tab" data-tab="tier2" type="button">🧠 Cấp 2 (<span id="s42-cnt-tier2">0</span>)</button>
+          <button class="s42-tab" data-tab="overview" type="button">📊 KPI</button>
+          <button class="s42-tab" data-tab="config" type="button">⚙️ Cấu hình</button>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn" id="s42-btn-copy-tsv" type="button">📋 Copy bảng (TSV)</button>
@@ -7171,35 +8932,556 @@ function mountLevel1Assistant(CONFIG) {
     `;
   }
 
+  function renderBriefingTab() {
+    const ops = state.lastScan?.opsControl;
+    const partsAudit = state.partsScan?.audit || null;
+    if (!state.lastScan && !partsAudit) {
+      return `<div class="s42-card">Bấm <strong>🔄 Quét toàn xưởng</strong> để tổng hợp màn hình <strong>☀️ Việc gấp hôm nay</strong> trong 30 giây.</div>`;
+    }
+
+    const briefing = buildMorningBriefing({
+      wcResults: state.lastScan?.wcResults || [],
+      wtResults: state.lastScan?.wtResults || [],
+      returnedWatch: ops?.returnedWatch || null,
+      woOps: ops?.woOps || null,
+      unbilled: ops?.unbilled || null,
+      partsAudit,
+    });
+    const c = briefing.counts;
+
+    const returnedTop = (ops?.returnedWatch?.items || []).slice(0, 6);
+    const missingWcTop = (ops?.woOps?.missingWcAlerts || []).slice(0, 6);
+    const agingTop = (ops?.woOps?.agingWos || []).filter((x) => x.severity === SEVERITY.RED).slice(0, 6);
+    const partsTop = (partsAudit?.items || []).filter((x) => x.severity === SEVERITY.RED).slice(0, 6);
+
+    return `
+      <div class="s42-kpi-grid">
+        <div class="s42-kpi" style="border-left:4px solid #dc2626;">
+          <div class="s42-kpi-label">🔴 Duyệt cấp 1 &amp; Sắp quá hạn</div>
+          <div class="s42-kpi-val" style="color:#c62828;">${c.pendingRed} <span style="font-size:13px;color:#64748b;">/ ${c.pendingTotal} chờ</span></div>
+          <div style="font-size:11.5px;">≤ 1 ngày: <strong>${c.pendingUrgent}</strong> ca</div>
+        </div>
+        <div class="s42-kpi" style="border-left:4px solid #ea580c;">
+          <div class="s42-kpi-label">⏳ Bị trả về sắp khóa (3 ngày)</div>
+          <div class="s42-kpi-val" style="color:#c2410c;">${c.returnedUrgent} <span style="font-size:13px;color:#64748b;">/ ${c.returnedTotal} ca</span></div>
+          <div style="font-size:11.5px;">Đã khóa: <strong>${ops?.returnedWatch?.lockedCount || 0}</strong></div>
+        </div>
+        <div class="s42-kpi" style="border-left:4px solid #d97706;">
+          <div class="s42-kpi-label">🔧 WO quên WC &amp; Nằm xưởng</div>
+          <div class="s42-kpi-val" style="color:#b45309;">${c.missingWcTotal + c.agingRedCount}</div>
+          <div style="font-size:11.5px;">Quên WC: <strong>${c.missingWcTotal}</strong> • Mở ≥${state.woAgingRedDays}d: <strong>${c.agingRedCount}</strong></div>
+        </div>
+        <div class="s42-kpi" style="border-left:4px solid #1464f4;">
+          <div class="s42-kpi-label">📦 Phụ tùng VOR &amp; Bảng kê</div>
+          <div class="s42-kpi-val" style="color:#1464f4;">${c.partsRedCount + c.unbilledCount}</div>
+          <div style="font-size:11.5px;">Đơn PT lỗi: <strong>${c.partsRedCount}</strong> • Chưa WCS/WTS: <strong>${c.unbilledCount}</strong></div>
+        </div>
+      </div>
+
+      <div class="s42-card" style="background:#f8fafc;border-color:#93c5fd;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <strong style="font-size:14px;">💬 Tin nhắn giao việc sáng (copy 1 phát gửi nhóm Zalo xưởng)</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="s42-btn primary s42-copy-inline" data-ta="s42-morning-zalo" type="button">📋 Copy giao việc sáng</button>
+            <button class="s42-btn" data-jump-tab="parts" type="button">📦 Quét Phụ tùng VOR</button>
+            <button class="s42-btn" data-jump-tab="ops" type="button">🔧 Xem chi tiết WO &amp; Kho</button>
+          </div>
+        </div>
+        <textarea id="s42-morning-zalo" class="s42-zalo-box" rows="7">${esc(briefing.morningZaloMessage)}</textarea>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;">
+        <div class="s42-card">
+          <strong style="font-size:13px;">⏳ Hồ sơ bị trả về (đếm ngược khóa 3 ngày)</strong>
+          ${
+            returnedTop.length > 0
+              ? returnedTop
+                  .map(
+                    (x) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:${x.severity === SEVERITY.RED ? '#fef2f2' : '#fffbeb'};font-size:12px;">
+                      <span class="s42-pill ${x.severity === SEVERITY.RED ? 'red' : 'yellow'}">${x.isLocked ? 'ĐÃ KHÓA' : x.remainingDays !== null ? `Còn ${x.remainingDays}d` : 'Trả về'}</span>
+                      <code>${esc(x.code)}</code> • <strong>${esc(x.cvdvFullName)}</strong>
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(x.levelLabel)} (lần ${x.returnCount}/${x.maxReject})${x.reason ? ` • ${esc(x.reason)}` : ''}</div>
+                    </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Không có hồ sơ bị trả về đang đếm ngược khóa.</div>'
+          }
+        </div>
+
+        <div class="s42-card">
+          <strong style="font-size:13px;">🚨 WO bảo hành đã xong nhưng quên lên WC</strong>
+          ${
+            missingWcTop.length > 0
+              ? missingWcTop
+                  .map(
+                    (m) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:${m.severity === SEVERITY.RED ? '#fef2f2' : '#fffbeb'};font-size:12px;">
+                      <span class="s42-pill ${m.severity === SEVERITY.RED ? 'red' : 'yellow'}">Còn ${m.remainingDays}d / 7d</span>
+                      <code>${esc(m.workOrderNumber)}</code> (${esc(m.licensePlate)}) • <strong>${esc(m.cvdvFullName)}</strong>
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(m.warrantyLabel)} • xong ${m.daysSinceCompleted} ngày trước</div>
+                    </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Không phát hiện WO bảo hành nào quên lên WC.</div>'
+          }
+        </div>
+
+        <div class="s42-card">
+          <strong style="font-size:13px;">🚗 Xe nằm xưởng mở lệnh lâu (≥ ${state.woAgingRedDays} ngày)</strong>
+          ${
+            agingTop.length > 0
+              ? agingTop
+                  .map(
+                    (a) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fef2f2;font-size:12px;">
+                      <span class="s42-pill red">${a.openDays} ngày</span>
+                      <code>${esc(a.workOrderNumber)}</code> (${esc(a.licensePlate)}) • <strong>${esc(a.cvdvFullName)}</strong>
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(a.reasonLabel)}</div>
+                    </div>`
+                  )
+                  .join('')
+              : `<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Không có WO mở quá ${state.woAgingRedDays} ngày.</div>`
+          }
+        </div>
+
+        <div class="s42-card">
+          <strong style="font-size:13px;">📦 Đơn phụ tùng Thường / VOR / Urgent VOR cần xử lý</strong>
+          ${
+            !partsAudit
+              ? `<div style="font-size:12px;color:#64748b;margin-top:6px;">Chưa quét Phụ tùng trong phiên này. <button class="s42-btn" data-jump-tab="parts" type="button" style="padding:3px 8px;font-size:11px;margin-left:4px;">Mở tab Phụ tùng</button></div>`
+              : partsTop.length > 0
+              ? partsTop
+                  .map(
+                    (p) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fef2f2;font-size:12px;">
+                      <span class="s42-pill red">${esc(p.orderTypeLabel)}</span>
+                      <code>${esc(p.orderNumber)}</code> ${p.licensePlate ? `(${esc(p.licensePlate)})` : ''}
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(p.topIssue)}</div>
+                    </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Các đơn phụ tùng đang đúng tiến độ.</div>'
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPartsTab() {
+    const scan = state.partsScan;
+    const audit = scan?.audit || null;
+    const disc = scan?.discovery || null;
+    const allItems = audit?.items || [];
+    const filtered =
+      state.partsFilterType === 'ALL'
+        ? allItems
+        : allItems.filter((x) => x.orderType === state.partsFilterType);
+
+    const kpiHtml = audit
+      ? `<div class="s42-kpi-grid">
+          <div class="s42-kpi"><div class="s42-kpi-label">Tổng đơn PT đọc được</div><div class="s42-kpi-val">${audit.total}</div><div style="font-size:11px;">Urgent VOR: <strong>${audit.byType.URGENT_VOR}</strong> • VOR: <strong>${audit.byType.VOR}</strong> • Thường: <strong>${audit.byType.STOCK}</strong></div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🔴 Sai loại / Trùng / Còn tồn</div><div class="s42-kpi-val" style="color:#c62828;">${audit.counts.wrongTypeOrDup}</div><div style="font-size:11px;">PT-01 • PT-02 • PT-03</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">⏳ Quá ETA / Backorder</div><div class="s42-kpi-val" style="color:#c2410c;">${audit.counts.backorderOrOverdue}</div><div style="font-size:11px;">Cần hối kho VF &amp; báo khách</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">📦 Đã về kho chưa lắp</div><div class="s42-kpi-val" style="color:#1464f4;">${audit.counts.receivedUninstalled}</div><div style="font-size:11px;">Nhắc CVDV hẹn khách</div></div>
+        </div>`
+      : '';
+
+    const zaloPartsHtml = audit?.zaloForPartsTeam
+      ? `<div class="s42-card" style="background:#fef2f2;border-color:#fecaca;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+            <strong style="font-size:13px;color:#991b1b;">💬 Tin nhắn Zalo nhắc Bộ phận Phụ tùng</strong>
+            <button class="s42-btn primary s42-copy-inline" data-ta="s42-parts-team-zalo" type="button">📋 Copy nhắn Phụ tùng</button>
+          </div>
+          <textarea id="s42-parts-team-zalo" class="s42-zalo-box" rows="5">${esc(audit.zaloForPartsTeam)}</textarea>
+        </div>`
+      : '';
+
+    const zaloCvdvHtml =
+      audit?.zaloByCvdv && audit.zaloByCvdv.length > 0
+        ? `<div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc từng CVDV (hàng đã về kho / hàng trễ ETA báo khách)</strong>
+            ${audit.zaloByCvdv
+              .map(
+                (g, i) => `<div style="margin-bottom:10px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                    <span><strong>${esc(g.cvdvFullName)}</strong> (${g.count} xe)</span>
+                    <button class="s42-btn s42-copy-inline" data-ta="s42-parts-cvdv-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                  </div>
+                  <textarea id="s42-parts-cvdv-${i}" class="s42-zalo-box" rows="3">${esc(g.zaloMessage)}</textarea>
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : '';
+
+    const tableHtml = audit
+      ? `<div class="s42-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <strong>📋 Danh sách đơn Đặt hàng Phụ tùng (${filtered.length})</strong>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${['ALL', 'URGENT_VOR', 'VOR', 'STOCK']
+                .map(
+                  (t) =>
+                    `<button class="s42-btn s42-parts-filter ${state.partsFilterType === t ? 'primary' : ''}" data-pt="${t}" type="button" style="padding:4px 9px;font-size:11.5px;">${t === 'ALL' ? 'Tất cả' : t === 'URGENT_VOR' ? 'Urgent VOR' : t === 'VOR' ? 'VOR' : 'Đơn thường'}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>Mã đơn</th><th>Loại đơn</th><th>Trạng thái</th><th>WO / Xe</th><th>CVDV</th><th>Phụ tùng</th><th>Cảnh báo &amp; Cần xử lý</th></tr></thead>
+              <tbody>
+                ${
+                  filtered
+                    .map((ord) => {
+                      const typeCls = ord.orderType === 'URGENT_VOR' ? 'red' : ord.orderType === 'VOR' ? 'yellow' : 'blue';
+                      const fHtml =
+                        ord.findings.length > 0
+                          ? ord.findings
+                              .map(
+                                (f) =>
+                                  `<div style="margin-bottom:3px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}</div>`
+                              )
+                              .join('')
+                          : '<span style="color:#0d8a55;">Đúng quy chuẩn</span>';
+                      const partTxt =
+                        ord.items
+                          .slice(0, 2)
+                          .map((i) => `${i.partCode || ''} ${i.partName || ''}`.trim())
+                          .join('; ') || '--';
+                      return `<tr>
+                        <td><code>${esc(ord.orderNumber)}</code></td>
+                        <td><span class="s42-pill ${typeCls}">${esc(ord.orderTypeLabel)}</span></td>
+                        <td><span style="font-size:11.5px;">${esc(ord.rawStatus || ord.statusGroup)}</span></td>
+                        <td>${ord.workOrderNumber ? `<code>${esc(ord.workOrderNumber)}</code>` : '--'}<div style="font-size:11px;color:#64748b;">${esc(ord.licensePlate || ord.vin || '')}</div></td>
+                        <td><strong>${esc(ord.cvdvFullName)}</strong></td>
+                        <td style="font-size:11.5px;">${esc(partTxt)}</td>
+                        <td style="min-width:220px;">${fHtml}</td>
+                      </tr>`;
+                    })
+                    .join('') || '<tr><td colspan="7">Không có đơn nào thuộc bộ lọc này.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : '';
+
+    const diagNotice =
+      disc && !disc.winningOrderEndpoint
+        ? `<div class="s42-card" style="background:#fffbeb;border-color:#fde68a;">
+            <strong style="color:#92400e;">💡 Chưa bắt được API Đặt hàng Phụ tùng trên trang DMS hiện tại</strong>
+            <div style="font-size:12px;color:#78350f;margin-top:4px;line-height:1.5;">
+              1. Trên DMS, anh bấm mở menu <strong>Phụ tùng → Đặt hàng phụ tùng</strong> để trình duyệt tải danh sách đơn.<br/>
+              2. Bấm lại nút <strong>🔍 Dò &amp; Quét Phụ tùng</strong> ngay bên trên (app sẽ tự đọc đúng đường dẫn API DMS đang gọi, CHỈ ĐỌC GET).<br/>
+              3. Hoặc bấm <strong>📋 Copy chẩn đoán API Phụ tùng</strong> gửi lại em để em khóa cứng endpoint chuẩn 100% cho S42001.
+            </div>
+            ${
+              disc.observedDmsApiPaths && disc.observedDmsApiPaths.length > 0
+                ? `<div style="font-size:11px;color:#475569;margin-top:6px;">Các API DMS quan sát được trong phiên: <code>${esc(disc.observedDmsApiPaths.slice(0, 12).join(', '))}</code></div>`
+                : ''
+            }
+          </div>`
+        : '';
+
+    return `
+      <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong style="font-size:14px;">📦 Kiểm soát Đặt hàng Phụ tùng (Đơn thường • VOR • Urgent VOR • Tồn kho)</strong>
+            <div style="font-size:12px;color:#475569;margin-top:2px;">
+              Soi sai loại VOR/Urgent VOR (PT-01), đặt trùng mã (PT-02), kho còn tồn (PT-03), trễ cut-off ${esc(state.partsCutoffVor)}/${esc(state.partsCutoffUrgentVor)} (PT-04), quá ETA/Backorder (PT-05), hàng về kho chưa lắp (PT-06).
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="s42-btn primary" id="s42-btn-scan-parts" type="button">🔍 Dò &amp; Quét Phụ tùng</button>
+            <button class="s42-btn" id="s42-btn-copy-parts-diag" type="button" ${state.lastPartsDiagJson ? '' : 'disabled'}>📋 Copy chẩn đoán API PT</button>
+          </div>
+        </div>
+        ${
+          disc?.winningOrderEndpoint
+            ? `<div style="font-size:11.5px;color:#0d8a55;margin-top:6px;">✅ Đang đọc API đơn hàng: <code>${esc(disc.winningOrderEndpoint)}</code>${disc.winningInventoryEndpoint ? ` • Tồn kho: <code>${esc(disc.winningInventoryEndpoint)}</code>` : ''}</div>`
+            : ''
+        }
+      </div>
+      ${diagNotice}
+      ${kpiHtml}
+      ${zaloPartsHtml}
+      ${zaloCvdvHtml}
+      ${tableHtml}
+    `;
+  }
+
+  function renderOpsTab() {
+    const ops = state.lastScan?.opsControl;
+    if (!ops) {
+      return `<div class="s42-card">Bấm <strong>🔄 Quét toàn xưởng</strong> để đọc dữ liệu WO, lệnh bị trả về 3 ngày, bảng kê WCS/WTS và kho phụ tùng thu hồi WC-13.</div>`;
+    }
+
+    const { returnedWatch, woOps, unbilled, retentionParts } = ops;
+    const subTabs = [
+      { id: 'returned', label: `⏳ Trả về 3 ngày (${returnedWatch.total})` },
+      { id: 'wo', label: `🔧 WO quên WC & Nằm xưởng (${woOps.missingWcAlerts.length + woOps.agingWos.length})` },
+      { id: 'wcs', label: `💰 Sót bảng kê WCS (${unbilled.unbilledWc.length + unbilled.unbilledWt.length})` },
+      { id: 'retention', label: `🏷️ Kho thu hồi WC-13 (${retentionParts.total})` },
+    ];
+
+    let contentHtml = '';
+    if (state.opsSubTab === 'returned') {
+      const zaloHtml =
+        returnedWatch.zaloByCvdv.length > 0
+          ? `<div class="s42-card">
+              <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc nộp lại gấp trước khi DMS khóa 3 ngày</strong>
+              ${returnedWatch.zaloByCvdv
+                .map(
+                  (g, i) => `<div style="margin-bottom:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                      <strong>${esc(g.cvdvFullName)} (${g.count} hồ sơ)</strong>
+                      <button class="s42-btn primary s42-copy-inline" data-ta="s42-ret-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                    </div>
+                    <textarea id="s42-ret-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
+      contentHtml = `
+        ${zaloHtml}
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Loại</th><th>Mã WC/WT</th><th>Biển số / WO</th><th>CVDV (đầy đủ)</th><th>Trạng thái</th><th>Hạn 3 ngày</th><th>Số lần trả</th><th>Lý do</th></tr></thead>
+            <tbody>
+              ${
+                returnedWatch.items
+                  .map(
+                    (x) => `<tr>
+                      <td><span class="s42-pill blue">${esc(x.entityType)}</span></td>
+                      <td><code>${esc(x.code)}</code></td>
+                      <td>${esc(x.licensePlate || '--')}<div style="font-size:11px;color:#64748b;">${esc(x.workOrderNumber || '')}</div></td>
+                      <td><strong>${esc(x.cvdvFullName)}</strong></td>
+                      <td><span class="s42-pill ${x.isLocked ? 'red' : 'yellow'}">${x.isLocked ? 'ĐÃ KHÓA' : esc(x.levelLabel)}</span></td>
+                      <td>${x.remainingDays !== null ? `<span class="s42-pill ${x.remainingDays <= 1 ? 'red' : 'green'}">${x.remainingDays} ngày</span>` : '--'}</td>
+                      <td><strong>${x.returnCount}/${x.maxReject}</strong></td>
+                      <td style="font-size:11.5px;">${esc(x.reason || '--')}</td>
+                    </tr>`
+                  )
+                  .join('') || '<tr><td colspan="8">Không có WC/WT nào đang bị trả về hoặc bị khóa.</td></tr>'
+              }
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else if (state.opsSubTab === 'wo') {
+      const zaloHtml =
+        woOps.zaloByCvdv.length > 0
+          ? `<div class="s42-card">
+              <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc CVDV (WO quên lên WC &amp; xe nằm xưởng ≥ ${state.woAgingRedDays} ngày)</strong>
+              ${woOps.zaloByCvdv
+                .map(
+                  (g, i) => `<div style="margin-bottom:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                      <strong>${esc(g.cvdvFullName)} (${g.missingCount} quên WC • ${g.agingCount} mở lâu)</strong>
+                      <button class="s42-btn primary s42-copy-inline" data-ta="s42-wo-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                    </div>
+                    <textarea id="s42-wo-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
+      contentHtml = `
+        <div style="font-size:12px;color:#475569;margin-bottom:8px;">Đã quét <strong>${woOps.scannedWoCount}</strong> lệnh WO gần nhất trên DMS.</div>
+        ${zaloHtml}
+        <div class="s42-card">
+          <strong style="font-size:13px;display:block;margin-bottom:6px;">🚨 WO bảo hành đã hoàn thành nhưng CHƯA tạo đề xuất WC (${woOps.missingWcAlerts.length})</strong>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>Mã WO</th><th>Biển số / VIN</th><th>CVDV</th><th>Hạng mục</th><th>Đã xong</th><th>Còn lại (hạn 7d)</th></tr></thead>
+              <tbody>
+                ${
+                  woOps.missingWcAlerts
+                    .map(
+                      (m) => `<tr>
+                        <td><code>${esc(m.workOrderNumber)}</code></td>
+                        <td><strong>${esc(m.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(m.vin)}</div></td>
+                        <td><strong>${esc(m.cvdvFullName)}</strong></td>
+                        <td>${esc(m.warrantyLabel)}</td>
+                        <td>${m.daysSinceCompleted} ngày trước</td>
+                        <td><span class="s42-pill ${m.severity === SEVERITY.RED ? 'red' : 'yellow'}">${m.remainingDays} ngày</span></td>
+                      </tr>`
+                    )
+                    .join('') || '<tr><td colspan="6">Không có WO bảo hành nào quên lên WC.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="s42-card">
+          <strong style="font-size:13px;display:block;margin-bottom:6px;">🚗 Xe nằm xưởng – WO đang mở lâu (${woOps.agingWos.length})</strong>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>Mã WO</th><th>Biển số / VIN</th><th>CVDV</th><th>Mở được</th><th>Phân loại nguyên nhân</th><th>Yêu cầu KH</th></tr></thead>
+              <tbody>
+                ${
+                  woOps.agingWos
+                    .map(
+                      (a) => `<tr>
+                        <td><code>${esc(a.workOrderNumber)}</code></td>
+                        <td><strong>${esc(a.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(a.vin)}</div></td>
+                        <td><strong>${esc(a.cvdvFullName)}</strong></td>
+                        <td><span class="s42-pill ${a.severity === SEVERITY.RED ? 'red' : 'yellow'}">${a.openDays} ngày</span></td>
+                        <td>${esc(a.reasonLabel)}</td>
+                        <td style="font-size:11.5px;">${esc(a.customerRequest || '--')}</td>
+                      </tr>`
+                    )
+                    .join('') || '<tr><td colspan="6">Không có xe nào mở lệnh quá ngưỡng cảnh báo.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.opsSubTab === 'wcs') {
+      const combined = [...unbilled.unbilledWc, ...unbilled.unbilledWt];
+      contentHtml = `
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi"><div class="s42-kpi-label">WC đã duyệt chưa lên WCS</div><div class="s42-kpi-val">${unbilled.unbilledWc.length}</div><div style="font-size:11.5px;color:#0d8a55;">${fmtVnd(unbilled.totalUnbilledWcVnd)}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">WT đã duyệt chưa lên WTS</div><div class="s42-kpi-val">${unbilled.unbilledWt.length}</div><div style="font-size:11.5px;color:#0d8a55;">${fmtVnd(unbilled.totalUnbilledWtVnd)}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">Tổng tiền chưa gom bảng kê</div><div class="s42-kpi-val" style="color:#1464f4;">${fmtVnd(unbilled.totalUnbilledVnd)}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">⚠️ WCS có nguy cơ bị kẹt</div><div class="s42-kpi-val" style="color:#c62828;">${unbilled.atRiskWcs.length}</div></div>
+        </div>
+        ${
+          unbilled.zaloMessage
+            ? `<div class="s42-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                  <strong>💬 Nhắn Kế toán / Bảo hành chốt bảng kê</strong>
+                  <button class="s42-btn primary s42-copy-inline" data-ta="s42-wcs-zalo" type="button">📋 Copy Zalo</button>
+                </div>
+                <textarea id="s42-wcs-zalo" class="s42-zalo-box" rows="4">${esc(unbilled.zaloMessage)}</textarea>
+              </div>`
+            : ''
+        }
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Loại</th><th>Mã đề xuất</th><th>CVDV</th><th>Số tiền</th><th>Ngày duyệt</th></tr></thead>
+            <tbody>
+              ${
+                combined
+                  .slice(0, 60)
+                  .map(
+                    (x) => `<tr>
+                      <td><span class="s42-pill blue">${esc(x.entityType)}</span></td>
+                      <td><code>${esc(x.code)}</code></td>
+                      <td><strong>${esc(x.cvdvFullName)}</strong></td>
+                      <td>${fmtVnd(x.amount)}</td>
+                      <td>${esc(formatDateTimeVi(x.approvedAt) || '--')}</td>
+                    </tr>`
+                  )
+                  .join('') || '<tr><td colspan="5">Tất cả WC/WT đã duyệt đều đã nằm trong bảng kê!</td></tr>'
+              }
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else {
+      contentHtml = `
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi"><div class="s42-kpi-label">🔴 Cấm hủy (VF thu hồi)</div><div class="s42-kpi-val" style="color:#c62828;">${retentionParts.recallCount}</div><div style="font-size:11px;">Pin HV, túi khí, động cơ, PDU, OBC</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🟡 Ắc quy 12V (lưu 30d)</div><div class="s42-kpi-val" style="color:#b45309;">${retentionParts.battery12VCount}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🔵 PT khác (lưu 60d)</div><div class="s42-kpi-val" style="color:#1464f4;">${retentionParts.standardHoldCount}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🟢 Hết hạn lưu kho</div><div class="s42-kpi-val" style="color:#0d8a55;">${retentionParts.readyToDisposeCount}</div></div>
+        </div>
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Phân loại WC-13</th><th>Mã WC / WO</th><th>Phụ tùng</th><th>CVDV</th><th>Ngày duyệt</th><th>Giữ kho đến</th></tr></thead>
+            <tbody>
+              ${
+                retentionParts.items
+                  .slice(0, 80)
+                  .map(
+                    (it) => `<tr>
+                      <td><span class="s42-pill ${it.category === 'RECALL_HOLD' ? 'red' : it.category === 'BATTERY_12V' ? 'yellow' : 'blue'}">${esc(it.categoryLabel)}</span></td>
+                      <td><code>${esc(it.code)}</code><div style="font-size:11px;color:#64748b;">${esc(it.workOrderNumber || '')}</div></td>
+                      <td>${esc(it.partSummary)}</td>
+                      <td><strong>${esc(it.cvdvFullName)}</strong></td>
+                      <td>${esc(it.approvedDateText)}</td>
+                      <td>${it.remainingHoldDays !== null ? (it.remainingHoldDays > 0 ? `<strong>${esc(it.holdUntilText)}</strong> (còn ${it.remainingHoldDays}d)` : `<span style="color:#0d8a55;">Đã đủ hạn (${esc(it.holdUntilText)})</span>`) : '<strong style="color:#c62828;">Chờ lệnh thu hồi VF</strong>'}</td>
+                    </tr>`
+                  )
+                  .join('') || '<tr><td colspan="6">Không có WC đã duyệt trong 90 ngày gần nhất.</td></tr>'
+              }
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    return `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+        ${subTabs
+          .map(
+            (st) =>
+              `<button class="s42-btn s42-ops-subtab ${state.opsSubTab === st.id ? 'primary' : ''}" data-sub="${st.id}" type="button">${esc(st.label)}</button>`
+          )
+          .join('')}
+      </div>
+      ${contentHtml}
+    `;
+  }
+
   function renderOverviewTab() {
     const stats = state.lastScan
       ? buildOverviewStats(state.lastScan.wcResults, state.lastScan.wtResults)
       : buildOverviewStats([], []);
+    const kpi = state.lastScan?.opsControl?.cvdvKpi || null;
 
     const enabledMemories = (state.tier2Memories || []).filter((m) => m.enabled !== false).length;
     const seeded = CONFIG?.tier2Lessons?.seededCases || [];
+
+    const kpiBoardHtml = kpi
+      ? `<div class="s42-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <div>
+              <strong style="font-size:14px;">📊 Bảng KPI giao ban theo CVDV (${kpi.windowDays} ngày gần nhất)</strong>
+              <div style="font-size:11.5px;color:#475569;margin-top:2px;">
+                Tỷ lệ bị Cấp 2 trả về toàn xưởng: <strong style="color:${kpi.dealerL2RatePercent > kpi.hoTargetPercent ? '#c62828' : '#0d8a55'};">${kpi.dealerL2RatePercent}%</strong> (mục tiêu ≤ ${kpi.hoTargetPercent}%)
+                • Duyệt cấp 1 đúng hạn 3 ngày: <strong>${kpi.onTimeApprovePercent !== null ? `${kpi.onTimeApprovePercent}% (${kpi.onTimePassed}/${kpi.onTimeChecked})` : 'Chưa đủ mốc giờ duyệt trên danh sách DMS'}</strong> (mục tiêu ≥ ${kpi.onTimeTargetPercent}%)
+              </div>
+            </div>
+            <button class="s42-btn primary" id="s42-goto-tier2-tab" type="button">🧠 Mở Sổ tay Cấp 2</button>
+          </div>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>CVDV (họ tên đầy đủ)</th><th>Tổng hồ sơ</th><th>Trả về C1</th><th>Trả về C2 / Hậu kiểm</th><th>Tỷ lệ C2 (%)</th><th>Đang lỗi đỏ C1</th><th>WO quên WC</th><th>Lỗi hay mắc</th></tr></thead>
+              <tbody>
+                ${
+                  kpi.rows
+                    .map(
+                      (r) => `<tr>
+                        <td><strong>${esc(r.cvdvFullName)}</strong></td>
+                        <td>${r.totalClaims} <span style="font-size:11px;color:#64748b;">(${r.wcCount} WC, ${r.wtCount} WT)</span></td>
+                        <td>${r.l1ReturnedCount}</td>
+                        <td>${r.l2ReturnedCount > 0 ? `<span class="s42-pill red">${r.l2ReturnedCount}</span>` : '0'}</td>
+                        <td><span class="s42-pill ${r.exceedsHoTarget ? 'red' : 'green'}">${r.l2RejectRatePercent}%</span></td>
+                        <td>${r.currentPendingRed > 0 ? `<span class="s42-pill red">${r.currentPendingRed}</span>` : '0'}</td>
+                        <td>${r.missingWcCount > 0 ? `<span class="s42-pill yellow">${r.missingWcCount}</span>` : '0'}</td>
+                        <td style="font-size:11.5px;">${esc(r.topIssues.join(', ') || '--')}</td>
+                      </tr>`
+                    )
+                    .join('') || '<tr><td colspan="8">Chưa có dữ liệu KPI trong kỳ.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : '';
 
     return `
       <div class="s42-kpi-grid">
         <div class="s42-kpi"><div class="s42-kpi-label">WC chờ cấp 1</div><div class="s42-kpi-val">${stats.wc.total}</div><div style="font-size:11.5px;">🔴 ${stats.wc.notOk} • 🟡 ${stats.wc.needPhoto} • 🟢 ${stats.wc.ok}</div></div>
         <div class="s42-kpi"><div class="s42-kpi-label">WT chờ cấp 1</div><div class="s42-kpi-val">${stats.wt.total}</div><div style="font-size:11.5px;">🔴 ${stats.wt.notOk} • 🟡 ${stats.wt.needPhoto} • 🟢 ${stats.wt.ok}</div></div>
         <div class="s42-kpi"><div class="s42-kpi-label">Sắp quá hạn (≤ 1 ngày)</div><div class="s42-kpi-val" style="color:#c62828;">${stats.urgentCount}</div></div>
-        <div class="s42-kpi"><div class="s42-kpi-label">🧠 Sổ tay Cấp 2 đang bật</div><div class="s42-kpi-val" style="color:#6b21a8;">${enabledMemories}</div><div style="font-size:11.5px;">${state.tier2Live ? `${state.tier2Live.totalRejectEvents} ca cấp 2 đã quét` : 'Chưa quét lịch sử DMS'}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">🧠 Sổ tay Cấp 2 đang bật</div><div class="s42-kpi-val" style="color:#6b21a8;">${enabledMemories}</div><div style="font-size:11.5px;">${state.tier2Live ? `${state.tier2Live.totalRejectEvents} ca cấp 2 đã quét` : 'Tự cập nhật khi quét'}</div></div>
       </div>
 
-      <div class="s42-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-          <strong>👥 Top CVDV có đề xuất lỗi trong đợt quét hiện tại</strong>
-          <button class="s42-btn primary" id="s42-goto-tier2-tab" type="button">🧠 Mở Sổ tay Cấp 2 trả về</button>
-        </div>
-        <div style="font-size:12.5px;color:#334155;">
-          ${
-            stats.topCvdv.length > 0
-              ? stats.topCvdv.map((c) => `<span class="s42-pill red" style="margin:2px 4px 2px 0;">${esc(c.cvdvFullName)}: ${c.count} lỗi</span>`).join('')
-              : '<span style="color:#0d8a55;">Chưa có CVDV nào có lỗi đỏ trong đợt quét hiện tại.</span>'
-          }
-        </div>
-      </div>
+      ${kpiBoardHtml}
 
       <div class="s42-card">
         <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">📚 Bài học thực tế S42001 đã tích hợp sẵn vào bộ rule:</div>
@@ -7223,8 +9505,8 @@ function mountLevel1Assistant(CONFIG) {
   function renderConfigTab() {
     return `
       <div class="s42-card">
-        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá, tự động quét &amp; AI soi ảnh (lưu cục bộ trên trình duyệt)</strong>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:12px;">
+        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá, ngưỡng WO, Phụ tùng VOR &amp; AI soi ảnh (lưu cục bộ)</strong>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:12px;">
           <div>
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Đơn giá A1 từ km 11 (đ/km, trước VAT)</label>
             <input id="s42-cfg-a1" type="number" step="1000" min="0" value="${state.a1 !== null ? esc(state.a1) : ''}" placeholder="VD: 25000" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
@@ -7232,6 +9514,25 @@ function mountLevel1Assistant(CONFIG) {
           <div>
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Chu kỳ tự động quét (phút)</label>
             <input id="s42-cfg-poll" type="number" step="1" min="1" max="60" value="${esc(state.autoPollMinutes)}" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Ngưỡng báo đỏ xe nằm xưởng (số ngày mở WO)</label>
+            <input id="s42-cfg-wo-aging" type="number" step="1" min="1" max="60" value="${esc(state.woAgingRedDays)}" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Giờ cut-off đơn VOR / Urgent VOR</label>
+            <div style="display:flex;gap:6px;">
+              <input id="s42-cfg-cut-vor" type="text" value="${esc(state.partsCutoffVor)}" placeholder="14:30" style="width:50%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+              <input id="s42-cfg-cut-uvor" type="text" value="${esc(state.partsCutoffUrgentVor)}" placeholder="15:30" style="width:50%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+            </div>
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Endpoint API Đơn Phụ tùng (tự điền khi dò)</label>
+            <input id="s42-cfg-parts-ep" type="text" value="${esc(state.partsOrderEndpoint)}" placeholder="Để trống để app tự dò trên DMS" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Endpoint API Tồn kho PT (tùy chọn)</label>
+            <input id="s42-cfg-inv-ep" type="text" value="${esc(state.partsInventoryEndpoint)}" placeholder="Để trống để app tự dò trên DMS" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
           </div>
           <div style="grid-column:1/-1;">
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Ngày lễ áp dụng D = 2 (YYYY-MM-DD, cách nhau dấu phẩy)</label>
@@ -7300,18 +9601,39 @@ function mountLevel1Assistant(CONFIG) {
     const wcCnt = state.lastScan ? state.lastScan.wcResults.length : 0;
     const wtCnt = state.lastScan ? state.lastScan.wtResults.length : 0;
     const memEnabledCnt = (state.tier2Memories || []).filter((m) => m.enabled !== false).length;
+    const ops = state.lastScan?.opsControl;
+    const opsCnt =
+      (ops?.returnedWatch?.total || 0) +
+      (ops?.woOps?.missingWcAlerts?.length || 0) +
+      (ops?.woOps?.agingWos?.filter((x) => x.severity === SEVERITY.RED).length || 0);
+    const partsRedCnt = state.partsScan?.audit?.counts?.red || 0;
+    const urgentTotal =
+      (ops?.morningBriefing?.counts?.returnedUrgent || 0) +
+      (ops?.morningBriefing?.counts?.missingWcUrgent || 0) +
+      (ops?.morningBriefing?.counts?.pendingUrgent || 0) +
+      partsRedCnt;
+
     overlay.querySelector('#s42-cnt-wc').textContent = String(wcCnt);
     overlay.querySelector('#s42-cnt-wt').textContent = String(wtCnt);
     const t2CntEl = overlay.querySelector('#s42-cnt-tier2');
     if (t2CntEl) t2CntEl.textContent = String(memEnabledCnt);
+    const opsCntEl = overlay.querySelector('#s42-cnt-ops');
+    if (opsCntEl) opsCntEl.textContent = String(opsCnt);
+    const partsCntEl = overlay.querySelector('#s42-cnt-parts');
+    if (partsCntEl) partsCntEl.textContent = String(partsRedCnt);
+    const urgCntEl = overlay.querySelector('#s42-cnt-urgent');
+    if (urgCntEl) urgCntEl.textContent = String(urgentTotal);
 
     overlay.querySelectorAll('.s42-tab').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
     });
 
-    if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
+    if (state.activeTab === 'briefing') bodyEl.innerHTML = renderBriefingTab();
+    else if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
     else if (state.activeTab === 'wc') bodyEl.innerHTML = renderWcTab();
     else if (state.activeTab === 'wt') bodyEl.innerHTML = renderWtTab();
+    else if (state.activeTab === 'parts') bodyEl.innerHTML = renderPartsTab();
+    else if (state.activeTab === 'ops') bodyEl.innerHTML = renderOpsTab();
     else if (state.activeTab === 'tier2') bodyEl.innerHTML = renderTier2Tab();
     else if (state.activeTab === 'overview') bodyEl.innerHTML = renderOverviewTab();
     else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
@@ -7343,6 +9665,94 @@ function mountLevel1Assistant(CONFIG) {
   }
 
   function bindDynamicEvents() {
+    // Copy nhanh mọi ô Zalo theo data-ta (Việc gấp, Phụ tùng, Trả về 3 ngày, WO, Bảng kê WCS)
+    bodyEl.querySelectorAll('.s42-copy-inline').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const taId = btn.getAttribute('data-ta');
+        const ta = taId ? bodyEl.querySelector(`#${taId}`) : null;
+        if (!ta || !ta.value.trim()) return toast('Chưa có nội dung để copy.');
+        await copyClipboard(ta.value);
+        toast('Đã copy tin nhắn Zalo!');
+      });
+    });
+
+    bodyEl.querySelectorAll('[data-jump-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-jump-tab');
+        if (target) {
+          state.activeTab = target;
+          renderActiveTab();
+        }
+      });
+    });
+
+    bodyEl.querySelectorAll('.s42-ops-subtab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.opsSubTab = btn.getAttribute('data-sub') || 'returned';
+        renderActiveTab();
+      });
+    });
+
+    bodyEl.querySelectorAll('.s42-parts-filter').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.partsFilterType = btn.getAttribute('data-pt') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    const scanPartsBtn = bodyEl.querySelector('#s42-btn-scan-parts');
+    if (scanPartsBtn) {
+      scanPartsBtn.addEventListener('click', async () => {
+        scanPartsBtn.disabled = true;
+        statusEl.textContent = 'Đang dò & quét đơn đặt hàng Phụ tùng (Thường / VOR / Urgent VOR)...';
+        try {
+          const pRes = await scanPartsOrders({
+            config: getEffectiveConfig(),
+            customOrderEndpoint: state.partsOrderEndpoint,
+            customInventoryEndpoint: state.partsInventoryEndpoint,
+            rawWoList: state.lastScan?.rawWoList || [],
+            onProgress: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          state.partsScan = pRes;
+          state.lastPartsDiagJson = JSON.stringify(pRes.discovery?.diagnosticJson || {}, null, 2);
+          if (pRes.discovery?.winningOrderEndpoint) {
+            state.partsOrderEndpoint = pRes.discovery.winningOrderEndpoint;
+          }
+          if (pRes.discovery?.winningInventoryEndpoint) {
+            state.partsInventoryEndpoint = pRes.discovery.winningInventoryEndpoint;
+          }
+          persistState();
+          if (pRes.audit) {
+            statusEl.textContent = `Phụ tùng: ${pRes.audit.total} đơn (${pRes.audit.counts.red} đỏ, ${pRes.audit.counts.backorderOrOverdue} quá ETA/BO, ${pRes.audit.counts.receivedUninstalled} về kho chưa lắp).`;
+            toast(`Quét xong ${pRes.audit.total} đơn Phụ tùng (${pRes.audit.counts.red} đơn cần xử lý)!`);
+          } else if (pRes.discovery?.sessionExpired) {
+            statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
+            toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
+          } else {
+            statusEl.textContent = 'Chưa thấy API Đặt hàng Phụ tùng — hãy mở trang Đặt hàng Phụ tùng trên DMS rồi bấm Dò lại.';
+            toast('Hãy mở trang Đặt hàng Phụ tùng trên DMS rồi bấm Dò lại, hoặc Copy chẩn đoán gửi em nha!');
+          }
+          renderActiveTab();
+        } catch (err) {
+          statusEl.textContent = 'Lỗi quét Phụ tùng: ' + err.message;
+          toast('Lỗi quét Phụ tùng: ' + err.message);
+        } finally {
+          scanPartsBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyPartsDiagBtn = bodyEl.querySelector('#s42-btn-copy-parts-diag');
+    if (copyPartsDiagBtn) {
+      copyPartsDiagBtn.addEventListener('click', async () => {
+        if (!state.lastPartsDiagJson) return;
+        await copyClipboard(state.lastPartsDiagJson);
+        toast('Đã copy chẩn đoán API Phụ tùng (đã ẩn PII)! Anh dán gửi em nha.');
+      });
+    }
+
     // Open Media & DTR Viewer buttons
     bodyEl.querySelectorAll('.s42-open-media').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -7637,6 +10047,11 @@ function mountLevel1Assistant(CONFIG) {
       saveCfgBtn.addEventListener('click', () => {
         const a1Raw = bodyEl.querySelector('#s42-cfg-a1').value.trim();
         const pollRaw = Number(bodyEl.querySelector('#s42-cfg-poll').value) || 5;
+        const woAgingRaw = Number(bodyEl.querySelector('#s42-cfg-wo-aging')?.value) || 5;
+        const cutVorRaw = bodyEl.querySelector('#s42-cfg-cut-vor')?.value.trim() || '14:30';
+        const cutUVorRaw = bodyEl.querySelector('#s42-cfg-cut-uvor')?.value.trim() || '15:30';
+        const partsEpRaw = bodyEl.querySelector('#s42-cfg-parts-ep')?.value.trim() || '';
+        const invEpRaw = bodyEl.querySelector('#s42-cfg-inv-ep')?.value.trim() || '';
         const holRaw = bodyEl.querySelector('#s42-cfg-holidays').value
           .split(',')
           .map((s) => s.trim())
@@ -7649,6 +10064,11 @@ function mountLevel1Assistant(CONFIG) {
 
         state.a1 = a1Raw !== '' ? Number(a1Raw) : null;
         state.autoPollMinutes = Math.max(1, Math.min(60, pollRaw));
+        state.woAgingRedDays = Math.max(1, Math.min(60, woAgingRaw));
+        state.partsCutoffVor = cutVorRaw;
+        state.partsCutoffUrgentVor = cutUVorRaw;
+        state.partsOrderEndpoint = partsEpRaw;
+        state.partsInventoryEndpoint = invEpRaw;
         state.holidays = holRaw;
         state.geminiApiKey = keyRaw;
         state.geminiModel = modelRaw || 'gemini-3.5-flash-lite';
@@ -7758,6 +10178,8 @@ function mountLevel1Assistant(CONFIG) {
           checkedPhotosByCode: state.checkedPhotosByCode,
           mediaDefectsByCode: state.mediaDefectsByCode,
           tier2Memories: state.tier2Memories,
+          tier2Events: state.tier2Live?.events || [],
+          partsAudit: state.partsScan?.audit || null,
           shouldAutoRefreshTier2,
           a1: state.a1,
         },

@@ -219,6 +219,58 @@ const CONFIG = {
         "ruleId": "WT-05 / WT-02 / WT-06"
       }
     ]
+  },
+  "opsControl": {
+    "woScanMaxPages": 4,
+    "woMissingWcLookbackDays": 14,
+    "woMissingWcWarnDays": 2,
+    "woMissingWcUrgentRemainingDays": 2,
+    "woAgingWarnDays": 3,
+    "woAgingRedDays": 5,
+    "woAgingCriticalDays": 10,
+    "returnedUrgentRemainingDays": 1,
+    "retentionLookbackDays": 90,
+    "kpiDefaultDays": 30
+  },
+  "parts": {
+    "customOrderEndpoint": "",
+    "customInventoryEndpoint": "",
+    "candidateOrderEndpoints": [
+      "parts/orders",
+      "part-orders",
+      "purchase-orders",
+      "spare-parts/orders",
+      "inventory/purchase-orders",
+      "orders/parts"
+    ],
+    "candidateInventoryEndpoints": [
+      "parts/inventory",
+      "inventory/parts",
+      "spare-parts/inventory",
+      "parts/stock"
+    ],
+    "cutoffTime": {
+      "vor": "14:30",
+      "urgentVor": "15:30",
+      "stock": "16:30"
+    },
+    "maxWaitDays": {
+      "urgentVor": 2,
+      "vor": 4,
+      "stock": 10
+    },
+    "receivedUninstalledWarnDays": 2,
+    "receivedUninstalledRedDays": 4,
+    "duplicateWindowDays": 14,
+    "routineMaintenanceKeywords": [
+      "lọc gió",
+      "lọc điều hòa",
+      "gạt mưa",
+      "nước rửa kính",
+      "dầu phanh",
+      "nước làm mát",
+      "bảo dưỡng định kỳ"
+    ]
   }
 };
 
@@ -556,6 +608,7 @@ function createDmsClient(options = {}) {
     getTowingDetail: (id) => get(`warranty/towings/${encodeURIComponent(id)}`),
 
     getWorkOrders: (query = {}) => get('work-orders', { limit: defaultLimit, ...query }),
+    getAllWorkOrders: (query = {}, opts = {}) => getAllPages('work-orders', query, opts),
     getWorkOrderDetail: (id) => get(`work-orders/${encodeURIComponent(id)}`),
 
     getAssetsByVin: (vin) => get('assets', { search: vin }),

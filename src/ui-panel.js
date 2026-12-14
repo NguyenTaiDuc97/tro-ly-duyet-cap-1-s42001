@@ -21,7 +21,8 @@ import {
   buildTsvTable,
   groupMessagesByCvdv,
 } from './report.js';
-import { scanLevel1Queue, scanTier2History } from './scanner.js';
+import { scanLevel1Queue, scanPartsOrders, scanTier2History } from './scanner.js';
+import { buildMorningBriefing } from './ops-control.js';
 import { dumpSample } from './dump-sample.js';
 import {
   QUICK_PHOTO_DEFECTS,
@@ -161,6 +162,15 @@ export function mountLevel1Assistant(CONFIG) {
     tier2ScanMonths: Number(saved.tier2ScanMonths || 6),
     tier2FilterType: 'ALL',
     showAddMemoryForm: false,
+    partsOrderEndpoint: String(saved.partsOrderEndpoint || CONFIG?.parts?.customOrderEndpoint || ''),
+    partsInventoryEndpoint: String(saved.partsInventoryEndpoint || CONFIG?.parts?.customInventoryEndpoint || ''),
+    partsCutoffVor: String(saved.partsCutoffVor || CONFIG?.parts?.cutoffTime?.vor || '14:30'),
+    partsCutoffUrgentVor: String(saved.partsCutoffUrgentVor || CONFIG?.parts?.cutoffTime?.urgentVor || '15:30'),
+    woAgingRedDays: Number(saved.woAgingRedDays || CONFIG?.opsControl?.woAgingRedDays || 5),
+    partsScan: null,
+    partsFilterType: 'ALL',
+    lastPartsDiagJson: '',
+    opsSubTab: 'returned',
     aiReportsByCode: {},
     lastScan: null,
     lastDumpJson: '',
@@ -176,6 +186,17 @@ export function mountLevel1Assistant(CONFIG) {
     }
     if (cloned.wt && Array.isArray(state.holidays) && state.holidays.length > 0) {
       cloned.wt.holidays = state.holidays;
+    }
+    if (cloned.opsControl && state.woAgingRedDays) {
+      cloned.opsControl.woAgingRedDays = Number(state.woAgingRedDays);
+    }
+    if (cloned.parts) {
+      if (state.partsOrderEndpoint) cloned.parts.customOrderEndpoint = state.partsOrderEndpoint;
+      if (state.partsInventoryEndpoint) cloned.parts.customInventoryEndpoint = state.partsInventoryEndpoint;
+      if (cloned.parts.cutoffTime) {
+        if (state.partsCutoffVor) cloned.parts.cutoffTime.vor = state.partsCutoffVor;
+        if (state.partsCutoffUrgentVor) cloned.parts.cutoffTime.urgentVor = state.partsCutoffUrgentVor;
+      }
     }
     return cloned;
   }
@@ -207,6 +228,11 @@ export function mountLevel1Assistant(CONFIG) {
       tier2Memories: state.tier2Memories,
       tier2Live: compactTier2Live,
       tier2ScanMonths: state.tier2ScanMonths,
+      partsOrderEndpoint: state.partsOrderEndpoint,
+      partsInventoryEndpoint: state.partsInventoryEndpoint,
+      partsCutoffVor: state.partsCutoffVor,
+      partsCutoffUrgentVor: state.partsCutoffUrgentVor,
+      woAgingRedDays: state.woAgingRedDays,
     });
   }
 
@@ -454,11 +480,11 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý duyệt cấp 1 (WC &amp; WT) – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.4.1</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Tự soi giống Cấp 2 trả về • Xem ảnh/video DTR inline • AI gợi ý • Copy Zalo tự nhiên</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.5.0</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • Kho WC-13 • KPI CVDV</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét chờ cấp 1</button>
+          <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
           <button class="s42-btn" id="s42-btn-scan-recent" type="button" title="Chạy thử trên 5 WC &amp; 5 WT gần nhất để đối chiếu tay">🧪 Thử 5 WC + 5 WT</button>
           <button class="s42-btn" id="s42-btn-close" type="button">✕ Đóng</button>
         </div>
@@ -466,12 +492,15 @@ export function mountLevel1Assistant(CONFIG) {
 
       <div class="s42-toolbar">
         <div class="s42-tabs">
-          <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn CVDV (Zalo)</button>
+          <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
+          <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
           <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
           <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
-          <button class="s42-tab" data-tab="tier2" type="button">🧠 Cấp 2 trả về (<span id="s42-cnt-tier2">0</span>)</button>
-          <button class="s42-tab" data-tab="overview" type="button">📊 Tổng quan</button>
-          <button class="s42-tab" data-tab="config" type="button">⚙️ Cấu hình &amp; Bước 0</button>
+          <button class="s42-tab" data-tab="parts" type="button">📦 Phụ tùng (<span id="s42-cnt-parts">0</span>)</button>
+          <button class="s42-tab" data-tab="ops" type="button">🔧 WO &amp; Kho (<span id="s42-cnt-ops">0</span>)</button>
+          <button class="s42-tab" data-tab="tier2" type="button">🧠 Cấp 2 (<span id="s42-cnt-tier2">0</span>)</button>
+          <button class="s42-tab" data-tab="overview" type="button">📊 KPI</button>
+          <button class="s42-tab" data-tab="config" type="button">⚙️ Cấu hình</button>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn" id="s42-btn-copy-tsv" type="button">📋 Copy bảng (TSV)</button>
@@ -1726,35 +1755,556 @@ export function mountLevel1Assistant(CONFIG) {
     `;
   }
 
+  function renderBriefingTab() {
+    const ops = state.lastScan?.opsControl;
+    const partsAudit = state.partsScan?.audit || null;
+    if (!state.lastScan && !partsAudit) {
+      return `<div class="s42-card">Bấm <strong>🔄 Quét toàn xưởng</strong> để tổng hợp màn hình <strong>☀️ Việc gấp hôm nay</strong> trong 30 giây.</div>`;
+    }
+
+    const briefing = buildMorningBriefing({
+      wcResults: state.lastScan?.wcResults || [],
+      wtResults: state.lastScan?.wtResults || [],
+      returnedWatch: ops?.returnedWatch || null,
+      woOps: ops?.woOps || null,
+      unbilled: ops?.unbilled || null,
+      partsAudit,
+    });
+    const c = briefing.counts;
+
+    const returnedTop = (ops?.returnedWatch?.items || []).slice(0, 6);
+    const missingWcTop = (ops?.woOps?.missingWcAlerts || []).slice(0, 6);
+    const agingTop = (ops?.woOps?.agingWos || []).filter((x) => x.severity === SEVERITY.RED).slice(0, 6);
+    const partsTop = (partsAudit?.items || []).filter((x) => x.severity === SEVERITY.RED).slice(0, 6);
+
+    return `
+      <div class="s42-kpi-grid">
+        <div class="s42-kpi" style="border-left:4px solid #dc2626;">
+          <div class="s42-kpi-label">🔴 Duyệt cấp 1 &amp; Sắp quá hạn</div>
+          <div class="s42-kpi-val" style="color:#c62828;">${c.pendingRed} <span style="font-size:13px;color:#64748b;">/ ${c.pendingTotal} chờ</span></div>
+          <div style="font-size:11.5px;">≤ 1 ngày: <strong>${c.pendingUrgent}</strong> ca</div>
+        </div>
+        <div class="s42-kpi" style="border-left:4px solid #ea580c;">
+          <div class="s42-kpi-label">⏳ Bị trả về sắp khóa (3 ngày)</div>
+          <div class="s42-kpi-val" style="color:#c2410c;">${c.returnedUrgent} <span style="font-size:13px;color:#64748b;">/ ${c.returnedTotal} ca</span></div>
+          <div style="font-size:11.5px;">Đã khóa: <strong>${ops?.returnedWatch?.lockedCount || 0}</strong></div>
+        </div>
+        <div class="s42-kpi" style="border-left:4px solid #d97706;">
+          <div class="s42-kpi-label">🔧 WO quên WC &amp; Nằm xưởng</div>
+          <div class="s42-kpi-val" style="color:#b45309;">${c.missingWcTotal + c.agingRedCount}</div>
+          <div style="font-size:11.5px;">Quên WC: <strong>${c.missingWcTotal}</strong> • Mở ≥${state.woAgingRedDays}d: <strong>${c.agingRedCount}</strong></div>
+        </div>
+        <div class="s42-kpi" style="border-left:4px solid #1464f4;">
+          <div class="s42-kpi-label">📦 Phụ tùng VOR &amp; Bảng kê</div>
+          <div class="s42-kpi-val" style="color:#1464f4;">${c.partsRedCount + c.unbilledCount}</div>
+          <div style="font-size:11.5px;">Đơn PT lỗi: <strong>${c.partsRedCount}</strong> • Chưa WCS/WTS: <strong>${c.unbilledCount}</strong></div>
+        </div>
+      </div>
+
+      <div class="s42-card" style="background:#f8fafc;border-color:#93c5fd;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <strong style="font-size:14px;">💬 Tin nhắn giao việc sáng (copy 1 phát gửi nhóm Zalo xưởng)</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="s42-btn primary s42-copy-inline" data-ta="s42-morning-zalo" type="button">📋 Copy giao việc sáng</button>
+            <button class="s42-btn" data-jump-tab="parts" type="button">📦 Quét Phụ tùng VOR</button>
+            <button class="s42-btn" data-jump-tab="ops" type="button">🔧 Xem chi tiết WO &amp; Kho</button>
+          </div>
+        </div>
+        <textarea id="s42-morning-zalo" class="s42-zalo-box" rows="7">${esc(briefing.morningZaloMessage)}</textarea>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;">
+        <div class="s42-card">
+          <strong style="font-size:13px;">⏳ Hồ sơ bị trả về (đếm ngược khóa 3 ngày)</strong>
+          ${
+            returnedTop.length > 0
+              ? returnedTop
+                  .map(
+                    (x) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:${x.severity === SEVERITY.RED ? '#fef2f2' : '#fffbeb'};font-size:12px;">
+                      <span class="s42-pill ${x.severity === SEVERITY.RED ? 'red' : 'yellow'}">${x.isLocked ? 'ĐÃ KHÓA' : x.remainingDays !== null ? `Còn ${x.remainingDays}d` : 'Trả về'}</span>
+                      <code>${esc(x.code)}</code> • <strong>${esc(x.cvdvFullName)}</strong>
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(x.levelLabel)} (lần ${x.returnCount}/${x.maxReject})${x.reason ? ` • ${esc(x.reason)}` : ''}</div>
+                    </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Không có hồ sơ bị trả về đang đếm ngược khóa.</div>'
+          }
+        </div>
+
+        <div class="s42-card">
+          <strong style="font-size:13px;">🚨 WO bảo hành đã xong nhưng quên lên WC</strong>
+          ${
+            missingWcTop.length > 0
+              ? missingWcTop
+                  .map(
+                    (m) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:${m.severity === SEVERITY.RED ? '#fef2f2' : '#fffbeb'};font-size:12px;">
+                      <span class="s42-pill ${m.severity === SEVERITY.RED ? 'red' : 'yellow'}">Còn ${m.remainingDays}d / 7d</span>
+                      <code>${esc(m.workOrderNumber)}</code> (${esc(m.licensePlate)}) • <strong>${esc(m.cvdvFullName)}</strong>
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(m.warrantyLabel)} • xong ${m.daysSinceCompleted} ngày trước</div>
+                    </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Không phát hiện WO bảo hành nào quên lên WC.</div>'
+          }
+        </div>
+
+        <div class="s42-card">
+          <strong style="font-size:13px;">🚗 Xe nằm xưởng mở lệnh lâu (≥ ${state.woAgingRedDays} ngày)</strong>
+          ${
+            agingTop.length > 0
+              ? agingTop
+                  .map(
+                    (a) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fef2f2;font-size:12px;">
+                      <span class="s42-pill red">${a.openDays} ngày</span>
+                      <code>${esc(a.workOrderNumber)}</code> (${esc(a.licensePlate)}) • <strong>${esc(a.cvdvFullName)}</strong>
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(a.reasonLabel)}</div>
+                    </div>`
+                  )
+                  .join('')
+              : `<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Không có WO mở quá ${state.woAgingRedDays} ngày.</div>`
+          }
+        </div>
+
+        <div class="s42-card">
+          <strong style="font-size:13px;">📦 Đơn phụ tùng Thường / VOR / Urgent VOR cần xử lý</strong>
+          ${
+            !partsAudit
+              ? `<div style="font-size:12px;color:#64748b;margin-top:6px;">Chưa quét Phụ tùng trong phiên này. <button class="s42-btn" data-jump-tab="parts" type="button" style="padding:3px 8px;font-size:11px;margin-left:4px;">Mở tab Phụ tùng</button></div>`
+              : partsTop.length > 0
+              ? partsTop
+                  .map(
+                    (p) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fef2f2;font-size:12px;">
+                      <span class="s42-pill red">${esc(p.orderTypeLabel)}</span>
+                      <code>${esc(p.orderNumber)}</code> ${p.licensePlate ? `(${esc(p.licensePlate)})` : ''}
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(p.topIssue)}</div>
+                    </div>`
+                  )
+                  .join('')
+              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Các đơn phụ tùng đang đúng tiến độ.</div>'
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPartsTab() {
+    const scan = state.partsScan;
+    const audit = scan?.audit || null;
+    const disc = scan?.discovery || null;
+    const allItems = audit?.items || [];
+    const filtered =
+      state.partsFilterType === 'ALL'
+        ? allItems
+        : allItems.filter((x) => x.orderType === state.partsFilterType);
+
+    const kpiHtml = audit
+      ? `<div class="s42-kpi-grid">
+          <div class="s42-kpi"><div class="s42-kpi-label">Tổng đơn PT đọc được</div><div class="s42-kpi-val">${audit.total}</div><div style="font-size:11px;">Urgent VOR: <strong>${audit.byType.URGENT_VOR}</strong> • VOR: <strong>${audit.byType.VOR}</strong> • Thường: <strong>${audit.byType.STOCK}</strong></div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🔴 Sai loại / Trùng / Còn tồn</div><div class="s42-kpi-val" style="color:#c62828;">${audit.counts.wrongTypeOrDup}</div><div style="font-size:11px;">PT-01 • PT-02 • PT-03</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">⏳ Quá ETA / Backorder</div><div class="s42-kpi-val" style="color:#c2410c;">${audit.counts.backorderOrOverdue}</div><div style="font-size:11px;">Cần hối kho VF &amp; báo khách</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">📦 Đã về kho chưa lắp</div><div class="s42-kpi-val" style="color:#1464f4;">${audit.counts.receivedUninstalled}</div><div style="font-size:11px;">Nhắc CVDV hẹn khách</div></div>
+        </div>`
+      : '';
+
+    const zaloPartsHtml = audit?.zaloForPartsTeam
+      ? `<div class="s42-card" style="background:#fef2f2;border-color:#fecaca;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+            <strong style="font-size:13px;color:#991b1b;">💬 Tin nhắn Zalo nhắc Bộ phận Phụ tùng</strong>
+            <button class="s42-btn primary s42-copy-inline" data-ta="s42-parts-team-zalo" type="button">📋 Copy nhắn Phụ tùng</button>
+          </div>
+          <textarea id="s42-parts-team-zalo" class="s42-zalo-box" rows="5">${esc(audit.zaloForPartsTeam)}</textarea>
+        </div>`
+      : '';
+
+    const zaloCvdvHtml =
+      audit?.zaloByCvdv && audit.zaloByCvdv.length > 0
+        ? `<div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc từng CVDV (hàng đã về kho / hàng trễ ETA báo khách)</strong>
+            ${audit.zaloByCvdv
+              .map(
+                (g, i) => `<div style="margin-bottom:10px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                    <span><strong>${esc(g.cvdvFullName)}</strong> (${g.count} xe)</span>
+                    <button class="s42-btn s42-copy-inline" data-ta="s42-parts-cvdv-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                  </div>
+                  <textarea id="s42-parts-cvdv-${i}" class="s42-zalo-box" rows="3">${esc(g.zaloMessage)}</textarea>
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : '';
+
+    const tableHtml = audit
+      ? `<div class="s42-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <strong>📋 Danh sách đơn Đặt hàng Phụ tùng (${filtered.length})</strong>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${['ALL', 'URGENT_VOR', 'VOR', 'STOCK']
+                .map(
+                  (t) =>
+                    `<button class="s42-btn s42-parts-filter ${state.partsFilterType === t ? 'primary' : ''}" data-pt="${t}" type="button" style="padding:4px 9px;font-size:11.5px;">${t === 'ALL' ? 'Tất cả' : t === 'URGENT_VOR' ? 'Urgent VOR' : t === 'VOR' ? 'VOR' : 'Đơn thường'}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>Mã đơn</th><th>Loại đơn</th><th>Trạng thái</th><th>WO / Xe</th><th>CVDV</th><th>Phụ tùng</th><th>Cảnh báo &amp; Cần xử lý</th></tr></thead>
+              <tbody>
+                ${
+                  filtered
+                    .map((ord) => {
+                      const typeCls = ord.orderType === 'URGENT_VOR' ? 'red' : ord.orderType === 'VOR' ? 'yellow' : 'blue';
+                      const fHtml =
+                        ord.findings.length > 0
+                          ? ord.findings
+                              .map(
+                                (f) =>
+                                  `<div style="margin-bottom:3px;"><span class="s42-pill ${f.severity === SEVERITY.RED ? 'red' : 'yellow'}">${esc(f.ruleId)}</span> ${esc(f.message)}</div>`
+                              )
+                              .join('')
+                          : '<span style="color:#0d8a55;">Đúng quy chuẩn</span>';
+                      const partTxt =
+                        ord.items
+                          .slice(0, 2)
+                          .map((i) => `${i.partCode || ''} ${i.partName || ''}`.trim())
+                          .join('; ') || '--';
+                      return `<tr>
+                        <td><code>${esc(ord.orderNumber)}</code></td>
+                        <td><span class="s42-pill ${typeCls}">${esc(ord.orderTypeLabel)}</span></td>
+                        <td><span style="font-size:11.5px;">${esc(ord.rawStatus || ord.statusGroup)}</span></td>
+                        <td>${ord.workOrderNumber ? `<code>${esc(ord.workOrderNumber)}</code>` : '--'}<div style="font-size:11px;color:#64748b;">${esc(ord.licensePlate || ord.vin || '')}</div></td>
+                        <td><strong>${esc(ord.cvdvFullName)}</strong></td>
+                        <td style="font-size:11.5px;">${esc(partTxt)}</td>
+                        <td style="min-width:220px;">${fHtml}</td>
+                      </tr>`;
+                    })
+                    .join('') || '<tr><td colspan="7">Không có đơn nào thuộc bộ lọc này.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : '';
+
+    const diagNotice =
+      disc && !disc.winningOrderEndpoint
+        ? `<div class="s42-card" style="background:#fffbeb;border-color:#fde68a;">
+            <strong style="color:#92400e;">💡 Chưa bắt được API Đặt hàng Phụ tùng trên trang DMS hiện tại</strong>
+            <div style="font-size:12px;color:#78350f;margin-top:4px;line-height:1.5;">
+              1. Trên DMS, anh bấm mở menu <strong>Phụ tùng → Đặt hàng phụ tùng</strong> để trình duyệt tải danh sách đơn.<br/>
+              2. Bấm lại nút <strong>🔍 Dò &amp; Quét Phụ tùng</strong> ngay bên trên (app sẽ tự đọc đúng đường dẫn API DMS đang gọi, CHỈ ĐỌC GET).<br/>
+              3. Hoặc bấm <strong>📋 Copy chẩn đoán API Phụ tùng</strong> gửi lại em để em khóa cứng endpoint chuẩn 100% cho S42001.
+            </div>
+            ${
+              disc.observedDmsApiPaths && disc.observedDmsApiPaths.length > 0
+                ? `<div style="font-size:11px;color:#475569;margin-top:6px;">Các API DMS quan sát được trong phiên: <code>${esc(disc.observedDmsApiPaths.slice(0, 12).join(', '))}</code></div>`
+                : ''
+            }
+          </div>`
+        : '';
+
+    return `
+      <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong style="font-size:14px;">📦 Kiểm soát Đặt hàng Phụ tùng (Đơn thường • VOR • Urgent VOR • Tồn kho)</strong>
+            <div style="font-size:12px;color:#475569;margin-top:2px;">
+              Soi sai loại VOR/Urgent VOR (PT-01), đặt trùng mã (PT-02), kho còn tồn (PT-03), trễ cut-off ${esc(state.partsCutoffVor)}/${esc(state.partsCutoffUrgentVor)} (PT-04), quá ETA/Backorder (PT-05), hàng về kho chưa lắp (PT-06).
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="s42-btn primary" id="s42-btn-scan-parts" type="button">🔍 Dò &amp; Quét Phụ tùng</button>
+            <button class="s42-btn" id="s42-btn-copy-parts-diag" type="button" ${state.lastPartsDiagJson ? '' : 'disabled'}>📋 Copy chẩn đoán API PT</button>
+          </div>
+        </div>
+        ${
+          disc?.winningOrderEndpoint
+            ? `<div style="font-size:11.5px;color:#0d8a55;margin-top:6px;">✅ Đang đọc API đơn hàng: <code>${esc(disc.winningOrderEndpoint)}</code>${disc.winningInventoryEndpoint ? ` • Tồn kho: <code>${esc(disc.winningInventoryEndpoint)}</code>` : ''}</div>`
+            : ''
+        }
+      </div>
+      ${diagNotice}
+      ${kpiHtml}
+      ${zaloPartsHtml}
+      ${zaloCvdvHtml}
+      ${tableHtml}
+    `;
+  }
+
+  function renderOpsTab() {
+    const ops = state.lastScan?.opsControl;
+    if (!ops) {
+      return `<div class="s42-card">Bấm <strong>🔄 Quét toàn xưởng</strong> để đọc dữ liệu WO, lệnh bị trả về 3 ngày, bảng kê WCS/WTS và kho phụ tùng thu hồi WC-13.</div>`;
+    }
+
+    const { returnedWatch, woOps, unbilled, retentionParts } = ops;
+    const subTabs = [
+      { id: 'returned', label: `⏳ Trả về 3 ngày (${returnedWatch.total})` },
+      { id: 'wo', label: `🔧 WO quên WC & Nằm xưởng (${woOps.missingWcAlerts.length + woOps.agingWos.length})` },
+      { id: 'wcs', label: `💰 Sót bảng kê WCS (${unbilled.unbilledWc.length + unbilled.unbilledWt.length})` },
+      { id: 'retention', label: `🏷️ Kho thu hồi WC-13 (${retentionParts.total})` },
+    ];
+
+    let contentHtml = '';
+    if (state.opsSubTab === 'returned') {
+      const zaloHtml =
+        returnedWatch.zaloByCvdv.length > 0
+          ? `<div class="s42-card">
+              <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc nộp lại gấp trước khi DMS khóa 3 ngày</strong>
+              ${returnedWatch.zaloByCvdv
+                .map(
+                  (g, i) => `<div style="margin-bottom:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                      <strong>${esc(g.cvdvFullName)} (${g.count} hồ sơ)</strong>
+                      <button class="s42-btn primary s42-copy-inline" data-ta="s42-ret-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                    </div>
+                    <textarea id="s42-ret-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
+      contentHtml = `
+        ${zaloHtml}
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Loại</th><th>Mã WC/WT</th><th>Biển số / WO</th><th>CVDV (đầy đủ)</th><th>Trạng thái</th><th>Hạn 3 ngày</th><th>Số lần trả</th><th>Lý do</th></tr></thead>
+            <tbody>
+              ${
+                returnedWatch.items
+                  .map(
+                    (x) => `<tr>
+                      <td><span class="s42-pill blue">${esc(x.entityType)}</span></td>
+                      <td><code>${esc(x.code)}</code></td>
+                      <td>${esc(x.licensePlate || '--')}<div style="font-size:11px;color:#64748b;">${esc(x.workOrderNumber || '')}</div></td>
+                      <td><strong>${esc(x.cvdvFullName)}</strong></td>
+                      <td><span class="s42-pill ${x.isLocked ? 'red' : 'yellow'}">${x.isLocked ? 'ĐÃ KHÓA' : esc(x.levelLabel)}</span></td>
+                      <td>${x.remainingDays !== null ? `<span class="s42-pill ${x.remainingDays <= 1 ? 'red' : 'green'}">${x.remainingDays} ngày</span>` : '--'}</td>
+                      <td><strong>${x.returnCount}/${x.maxReject}</strong></td>
+                      <td style="font-size:11.5px;">${esc(x.reason || '--')}</td>
+                    </tr>`
+                  )
+                  .join('') || '<tr><td colspan="8">Không có WC/WT nào đang bị trả về hoặc bị khóa.</td></tr>'
+              }
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else if (state.opsSubTab === 'wo') {
+      const zaloHtml =
+        woOps.zaloByCvdv.length > 0
+          ? `<div class="s42-card">
+              <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc CVDV (WO quên lên WC &amp; xe nằm xưởng ≥ ${state.woAgingRedDays} ngày)</strong>
+              ${woOps.zaloByCvdv
+                .map(
+                  (g, i) => `<div style="margin-bottom:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                      <strong>${esc(g.cvdvFullName)} (${g.missingCount} quên WC • ${g.agingCount} mở lâu)</strong>
+                      <button class="s42-btn primary s42-copy-inline" data-ta="s42-wo-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                    </div>
+                    <textarea id="s42-wo-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
+      contentHtml = `
+        <div style="font-size:12px;color:#475569;margin-bottom:8px;">Đã quét <strong>${woOps.scannedWoCount}</strong> lệnh WO gần nhất trên DMS.</div>
+        ${zaloHtml}
+        <div class="s42-card">
+          <strong style="font-size:13px;display:block;margin-bottom:6px;">🚨 WO bảo hành đã hoàn thành nhưng CHƯA tạo đề xuất WC (${woOps.missingWcAlerts.length})</strong>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>Mã WO</th><th>Biển số / VIN</th><th>CVDV</th><th>Hạng mục</th><th>Đã xong</th><th>Còn lại (hạn 7d)</th></tr></thead>
+              <tbody>
+                ${
+                  woOps.missingWcAlerts
+                    .map(
+                      (m) => `<tr>
+                        <td><code>${esc(m.workOrderNumber)}</code></td>
+                        <td><strong>${esc(m.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(m.vin)}</div></td>
+                        <td><strong>${esc(m.cvdvFullName)}</strong></td>
+                        <td>${esc(m.warrantyLabel)}</td>
+                        <td>${m.daysSinceCompleted} ngày trước</td>
+                        <td><span class="s42-pill ${m.severity === SEVERITY.RED ? 'red' : 'yellow'}">${m.remainingDays} ngày</span></td>
+                      </tr>`
+                    )
+                    .join('') || '<tr><td colspan="6">Không có WO bảo hành nào quên lên WC.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="s42-card">
+          <strong style="font-size:13px;display:block;margin-bottom:6px;">🚗 Xe nằm xưởng – WO đang mở lâu (${woOps.agingWos.length})</strong>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>Mã WO</th><th>Biển số / VIN</th><th>CVDV</th><th>Mở được</th><th>Phân loại nguyên nhân</th><th>Yêu cầu KH</th></tr></thead>
+              <tbody>
+                ${
+                  woOps.agingWos
+                    .map(
+                      (a) => `<tr>
+                        <td><code>${esc(a.workOrderNumber)}</code></td>
+                        <td><strong>${esc(a.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(a.vin)}</div></td>
+                        <td><strong>${esc(a.cvdvFullName)}</strong></td>
+                        <td><span class="s42-pill ${a.severity === SEVERITY.RED ? 'red' : 'yellow'}">${a.openDays} ngày</span></td>
+                        <td>${esc(a.reasonLabel)}</td>
+                        <td style="font-size:11.5px;">${esc(a.customerRequest || '--')}</td>
+                      </tr>`
+                    )
+                    .join('') || '<tr><td colspan="6">Không có xe nào mở lệnh quá ngưỡng cảnh báo.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.opsSubTab === 'wcs') {
+      const combined = [...unbilled.unbilledWc, ...unbilled.unbilledWt];
+      contentHtml = `
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi"><div class="s42-kpi-label">WC đã duyệt chưa lên WCS</div><div class="s42-kpi-val">${unbilled.unbilledWc.length}</div><div style="font-size:11.5px;color:#0d8a55;">${fmtVnd(unbilled.totalUnbilledWcVnd)}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">WT đã duyệt chưa lên WTS</div><div class="s42-kpi-val">${unbilled.unbilledWt.length}</div><div style="font-size:11.5px;color:#0d8a55;">${fmtVnd(unbilled.totalUnbilledWtVnd)}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">Tổng tiền chưa gom bảng kê</div><div class="s42-kpi-val" style="color:#1464f4;">${fmtVnd(unbilled.totalUnbilledVnd)}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">⚠️ WCS có nguy cơ bị kẹt</div><div class="s42-kpi-val" style="color:#c62828;">${unbilled.atRiskWcs.length}</div></div>
+        </div>
+        ${
+          unbilled.zaloMessage
+            ? `<div class="s42-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                  <strong>💬 Nhắn Kế toán / Bảo hành chốt bảng kê</strong>
+                  <button class="s42-btn primary s42-copy-inline" data-ta="s42-wcs-zalo" type="button">📋 Copy Zalo</button>
+                </div>
+                <textarea id="s42-wcs-zalo" class="s42-zalo-box" rows="4">${esc(unbilled.zaloMessage)}</textarea>
+              </div>`
+            : ''
+        }
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Loại</th><th>Mã đề xuất</th><th>CVDV</th><th>Số tiền</th><th>Ngày duyệt</th></tr></thead>
+            <tbody>
+              ${
+                combined
+                  .slice(0, 60)
+                  .map(
+                    (x) => `<tr>
+                      <td><span class="s42-pill blue">${esc(x.entityType)}</span></td>
+                      <td><code>${esc(x.code)}</code></td>
+                      <td><strong>${esc(x.cvdvFullName)}</strong></td>
+                      <td>${fmtVnd(x.amount)}</td>
+                      <td>${esc(formatDateTimeVi(x.approvedAt) || '--')}</td>
+                    </tr>`
+                  )
+                  .join('') || '<tr><td colspan="5">Tất cả WC/WT đã duyệt đều đã nằm trong bảng kê!</td></tr>'
+              }
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else {
+      contentHtml = `
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi"><div class="s42-kpi-label">🔴 Cấm hủy (VF thu hồi)</div><div class="s42-kpi-val" style="color:#c62828;">${retentionParts.recallCount}</div><div style="font-size:11px;">Pin HV, túi khí, động cơ, PDU, OBC</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🟡 Ắc quy 12V (lưu 30d)</div><div class="s42-kpi-val" style="color:#b45309;">${retentionParts.battery12VCount}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🔵 PT khác (lưu 60d)</div><div class="s42-kpi-val" style="color:#1464f4;">${retentionParts.standardHoldCount}</div></div>
+          <div class="s42-kpi"><div class="s42-kpi-label">🟢 Hết hạn lưu kho</div><div class="s42-kpi-val" style="color:#0d8a55;">${retentionParts.readyToDisposeCount}</div></div>
+        </div>
+        <div class="s42-table-wrap">
+          <table class="s42-table">
+            <thead><tr><th>Phân loại WC-13</th><th>Mã WC / WO</th><th>Phụ tùng</th><th>CVDV</th><th>Ngày duyệt</th><th>Giữ kho đến</th></tr></thead>
+            <tbody>
+              ${
+                retentionParts.items
+                  .slice(0, 80)
+                  .map(
+                    (it) => `<tr>
+                      <td><span class="s42-pill ${it.category === 'RECALL_HOLD' ? 'red' : it.category === 'BATTERY_12V' ? 'yellow' : 'blue'}">${esc(it.categoryLabel)}</span></td>
+                      <td><code>${esc(it.code)}</code><div style="font-size:11px;color:#64748b;">${esc(it.workOrderNumber || '')}</div></td>
+                      <td>${esc(it.partSummary)}</td>
+                      <td><strong>${esc(it.cvdvFullName)}</strong></td>
+                      <td>${esc(it.approvedDateText)}</td>
+                      <td>${it.remainingHoldDays !== null ? (it.remainingHoldDays > 0 ? `<strong>${esc(it.holdUntilText)}</strong> (còn ${it.remainingHoldDays}d)` : `<span style="color:#0d8a55;">Đã đủ hạn (${esc(it.holdUntilText)})</span>`) : '<strong style="color:#c62828;">Chờ lệnh thu hồi VF</strong>'}</td>
+                    </tr>`
+                  )
+                  .join('') || '<tr><td colspan="6">Không có WC đã duyệt trong 90 ngày gần nhất.</td></tr>'
+              }
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    return `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+        ${subTabs
+          .map(
+            (st) =>
+              `<button class="s42-btn s42-ops-subtab ${state.opsSubTab === st.id ? 'primary' : ''}" data-sub="${st.id}" type="button">${esc(st.label)}</button>`
+          )
+          .join('')}
+      </div>
+      ${contentHtml}
+    `;
+  }
+
   function renderOverviewTab() {
     const stats = state.lastScan
       ? buildOverviewStats(state.lastScan.wcResults, state.lastScan.wtResults)
       : buildOverviewStats([], []);
+    const kpi = state.lastScan?.opsControl?.cvdvKpi || null;
 
     const enabledMemories = (state.tier2Memories || []).filter((m) => m.enabled !== false).length;
     const seeded = CONFIG?.tier2Lessons?.seededCases || [];
+
+    const kpiBoardHtml = kpi
+      ? `<div class="s42-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <div>
+              <strong style="font-size:14px;">📊 Bảng KPI giao ban theo CVDV (${kpi.windowDays} ngày gần nhất)</strong>
+              <div style="font-size:11.5px;color:#475569;margin-top:2px;">
+                Tỷ lệ bị Cấp 2 trả về toàn xưởng: <strong style="color:${kpi.dealerL2RatePercent > kpi.hoTargetPercent ? '#c62828' : '#0d8a55'};">${kpi.dealerL2RatePercent}%</strong> (mục tiêu ≤ ${kpi.hoTargetPercent}%)
+                • Duyệt cấp 1 đúng hạn 3 ngày: <strong>${kpi.onTimeApprovePercent !== null ? `${kpi.onTimeApprovePercent}% (${kpi.onTimePassed}/${kpi.onTimeChecked})` : 'Chưa đủ mốc giờ duyệt trên danh sách DMS'}</strong> (mục tiêu ≥ ${kpi.onTimeTargetPercent}%)
+              </div>
+            </div>
+            <button class="s42-btn primary" id="s42-goto-tier2-tab" type="button">🧠 Mở Sổ tay Cấp 2</button>
+          </div>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead><tr><th>CVDV (họ tên đầy đủ)</th><th>Tổng hồ sơ</th><th>Trả về C1</th><th>Trả về C2 / Hậu kiểm</th><th>Tỷ lệ C2 (%)</th><th>Đang lỗi đỏ C1</th><th>WO quên WC</th><th>Lỗi hay mắc</th></tr></thead>
+              <tbody>
+                ${
+                  kpi.rows
+                    .map(
+                      (r) => `<tr>
+                        <td><strong>${esc(r.cvdvFullName)}</strong></td>
+                        <td>${r.totalClaims} <span style="font-size:11px;color:#64748b;">(${r.wcCount} WC, ${r.wtCount} WT)</span></td>
+                        <td>${r.l1ReturnedCount}</td>
+                        <td>${r.l2ReturnedCount > 0 ? `<span class="s42-pill red">${r.l2ReturnedCount}</span>` : '0'}</td>
+                        <td><span class="s42-pill ${r.exceedsHoTarget ? 'red' : 'green'}">${r.l2RejectRatePercent}%</span></td>
+                        <td>${r.currentPendingRed > 0 ? `<span class="s42-pill red">${r.currentPendingRed}</span>` : '0'}</td>
+                        <td>${r.missingWcCount > 0 ? `<span class="s42-pill yellow">${r.missingWcCount}</span>` : '0'}</td>
+                        <td style="font-size:11.5px;">${esc(r.topIssues.join(', ') || '--')}</td>
+                      </tr>`
+                    )
+                    .join('') || '<tr><td colspan="8">Chưa có dữ liệu KPI trong kỳ.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : '';
 
     return `
       <div class="s42-kpi-grid">
         <div class="s42-kpi"><div class="s42-kpi-label">WC chờ cấp 1</div><div class="s42-kpi-val">${stats.wc.total}</div><div style="font-size:11.5px;">🔴 ${stats.wc.notOk} • 🟡 ${stats.wc.needPhoto} • 🟢 ${stats.wc.ok}</div></div>
         <div class="s42-kpi"><div class="s42-kpi-label">WT chờ cấp 1</div><div class="s42-kpi-val">${stats.wt.total}</div><div style="font-size:11.5px;">🔴 ${stats.wt.notOk} • 🟡 ${stats.wt.needPhoto} • 🟢 ${stats.wt.ok}</div></div>
         <div class="s42-kpi"><div class="s42-kpi-label">Sắp quá hạn (≤ 1 ngày)</div><div class="s42-kpi-val" style="color:#c62828;">${stats.urgentCount}</div></div>
-        <div class="s42-kpi"><div class="s42-kpi-label">🧠 Sổ tay Cấp 2 đang bật</div><div class="s42-kpi-val" style="color:#6b21a8;">${enabledMemories}</div><div style="font-size:11.5px;">${state.tier2Live ? `${state.tier2Live.totalRejectEvents} ca cấp 2 đã quét` : 'Chưa quét lịch sử DMS'}</div></div>
+        <div class="s42-kpi"><div class="s42-kpi-label">🧠 Sổ tay Cấp 2 đang bật</div><div class="s42-kpi-val" style="color:#6b21a8;">${enabledMemories}</div><div style="font-size:11.5px;">${state.tier2Live ? `${state.tier2Live.totalRejectEvents} ca cấp 2 đã quét` : 'Tự cập nhật khi quét'}</div></div>
       </div>
 
-      <div class="s42-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-          <strong>👥 Top CVDV có đề xuất lỗi trong đợt quét hiện tại</strong>
-          <button class="s42-btn primary" id="s42-goto-tier2-tab" type="button">🧠 Mở Sổ tay Cấp 2 trả về</button>
-        </div>
-        <div style="font-size:12.5px;color:#334155;">
-          ${
-            stats.topCvdv.length > 0
-              ? stats.topCvdv.map((c) => `<span class="s42-pill red" style="margin:2px 4px 2px 0;">${esc(c.cvdvFullName)}: ${c.count} lỗi</span>`).join('')
-              : '<span style="color:#0d8a55;">Chưa có CVDV nào có lỗi đỏ trong đợt quét hiện tại.</span>'
-          }
-        </div>
-      </div>
+      ${kpiBoardHtml}
 
       <div class="s42-card">
         <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">📚 Bài học thực tế S42001 đã tích hợp sẵn vào bộ rule:</div>
@@ -1778,8 +2328,8 @@ export function mountLevel1Assistant(CONFIG) {
   function renderConfigTab() {
     return `
       <div class="s42-card">
-        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá, tự động quét &amp; AI soi ảnh (lưu cục bộ trên trình duyệt)</strong>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:12px;">
+        <strong style="font-size:14px;">⚙️ Cấu hình đơn giá, ngưỡng WO, Phụ tùng VOR &amp; AI soi ảnh (lưu cục bộ)</strong>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:12px;">
           <div>
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Đơn giá A1 từ km 11 (đ/km, trước VAT)</label>
             <input id="s42-cfg-a1" type="number" step="1000" min="0" value="${state.a1 !== null ? esc(state.a1) : ''}" placeholder="VD: 25000" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
@@ -1787,6 +2337,25 @@ export function mountLevel1Assistant(CONFIG) {
           <div>
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Chu kỳ tự động quét (phút)</label>
             <input id="s42-cfg-poll" type="number" step="1" min="1" max="60" value="${esc(state.autoPollMinutes)}" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Ngưỡng báo đỏ xe nằm xưởng (số ngày mở WO)</label>
+            <input id="s42-cfg-wo-aging" type="number" step="1" min="1" max="60" value="${esc(state.woAgingRedDays)}" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Giờ cut-off đơn VOR / Urgent VOR</label>
+            <div style="display:flex;gap:6px;">
+              <input id="s42-cfg-cut-vor" type="text" value="${esc(state.partsCutoffVor)}" placeholder="14:30" style="width:50%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+              <input id="s42-cfg-cut-uvor" type="text" value="${esc(state.partsCutoffUrgentVor)}" placeholder="15:30" style="width:50%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+            </div>
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Endpoint API Đơn Phụ tùng (tự điền khi dò)</label>
+            <input id="s42-cfg-parts-ep" type="text" value="${esc(state.partsOrderEndpoint)}" placeholder="Để trống để app tự dò trên DMS" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Endpoint API Tồn kho PT (tùy chọn)</label>
+            <input id="s42-cfg-inv-ep" type="text" value="${esc(state.partsInventoryEndpoint)}" placeholder="Để trống để app tự dò trên DMS" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;" />
           </div>
           <div style="grid-column:1/-1;">
             <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Ngày lễ áp dụng D = 2 (YYYY-MM-DD, cách nhau dấu phẩy)</label>
@@ -1855,18 +2424,39 @@ export function mountLevel1Assistant(CONFIG) {
     const wcCnt = state.lastScan ? state.lastScan.wcResults.length : 0;
     const wtCnt = state.lastScan ? state.lastScan.wtResults.length : 0;
     const memEnabledCnt = (state.tier2Memories || []).filter((m) => m.enabled !== false).length;
+    const ops = state.lastScan?.opsControl;
+    const opsCnt =
+      (ops?.returnedWatch?.total || 0) +
+      (ops?.woOps?.missingWcAlerts?.length || 0) +
+      (ops?.woOps?.agingWos?.filter((x) => x.severity === SEVERITY.RED).length || 0);
+    const partsRedCnt = state.partsScan?.audit?.counts?.red || 0;
+    const urgentTotal =
+      (ops?.morningBriefing?.counts?.returnedUrgent || 0) +
+      (ops?.morningBriefing?.counts?.missingWcUrgent || 0) +
+      (ops?.morningBriefing?.counts?.pendingUrgent || 0) +
+      partsRedCnt;
+
     overlay.querySelector('#s42-cnt-wc').textContent = String(wcCnt);
     overlay.querySelector('#s42-cnt-wt').textContent = String(wtCnt);
     const t2CntEl = overlay.querySelector('#s42-cnt-tier2');
     if (t2CntEl) t2CntEl.textContent = String(memEnabledCnt);
+    const opsCntEl = overlay.querySelector('#s42-cnt-ops');
+    if (opsCntEl) opsCntEl.textContent = String(opsCnt);
+    const partsCntEl = overlay.querySelector('#s42-cnt-parts');
+    if (partsCntEl) partsCntEl.textContent = String(partsRedCnt);
+    const urgCntEl = overlay.querySelector('#s42-cnt-urgent');
+    if (urgCntEl) urgCntEl.textContent = String(urgentTotal);
 
     overlay.querySelectorAll('.s42-tab').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
     });
 
-    if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
+    if (state.activeTab === 'briefing') bodyEl.innerHTML = renderBriefingTab();
+    else if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
     else if (state.activeTab === 'wc') bodyEl.innerHTML = renderWcTab();
     else if (state.activeTab === 'wt') bodyEl.innerHTML = renderWtTab();
+    else if (state.activeTab === 'parts') bodyEl.innerHTML = renderPartsTab();
+    else if (state.activeTab === 'ops') bodyEl.innerHTML = renderOpsTab();
     else if (state.activeTab === 'tier2') bodyEl.innerHTML = renderTier2Tab();
     else if (state.activeTab === 'overview') bodyEl.innerHTML = renderOverviewTab();
     else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
@@ -1898,6 +2488,94 @@ export function mountLevel1Assistant(CONFIG) {
   }
 
   function bindDynamicEvents() {
+    // Copy nhanh mọi ô Zalo theo data-ta (Việc gấp, Phụ tùng, Trả về 3 ngày, WO, Bảng kê WCS)
+    bodyEl.querySelectorAll('.s42-copy-inline').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const taId = btn.getAttribute('data-ta');
+        const ta = taId ? bodyEl.querySelector(`#${taId}`) : null;
+        if (!ta || !ta.value.trim()) return toast('Chưa có nội dung để copy.');
+        await copyClipboard(ta.value);
+        toast('Đã copy tin nhắn Zalo!');
+      });
+    });
+
+    bodyEl.querySelectorAll('[data-jump-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-jump-tab');
+        if (target) {
+          state.activeTab = target;
+          renderActiveTab();
+        }
+      });
+    });
+
+    bodyEl.querySelectorAll('.s42-ops-subtab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.opsSubTab = btn.getAttribute('data-sub') || 'returned';
+        renderActiveTab();
+      });
+    });
+
+    bodyEl.querySelectorAll('.s42-parts-filter').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.partsFilterType = btn.getAttribute('data-pt') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    const scanPartsBtn = bodyEl.querySelector('#s42-btn-scan-parts');
+    if (scanPartsBtn) {
+      scanPartsBtn.addEventListener('click', async () => {
+        scanPartsBtn.disabled = true;
+        statusEl.textContent = 'Đang dò & quét đơn đặt hàng Phụ tùng (Thường / VOR / Urgent VOR)...';
+        try {
+          const pRes = await scanPartsOrders({
+            config: getEffectiveConfig(),
+            customOrderEndpoint: state.partsOrderEndpoint,
+            customInventoryEndpoint: state.partsInventoryEndpoint,
+            rawWoList: state.lastScan?.rawWoList || [],
+            onProgress: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          state.partsScan = pRes;
+          state.lastPartsDiagJson = JSON.stringify(pRes.discovery?.diagnosticJson || {}, null, 2);
+          if (pRes.discovery?.winningOrderEndpoint) {
+            state.partsOrderEndpoint = pRes.discovery.winningOrderEndpoint;
+          }
+          if (pRes.discovery?.winningInventoryEndpoint) {
+            state.partsInventoryEndpoint = pRes.discovery.winningInventoryEndpoint;
+          }
+          persistState();
+          if (pRes.audit) {
+            statusEl.textContent = `Phụ tùng: ${pRes.audit.total} đơn (${pRes.audit.counts.red} đỏ, ${pRes.audit.counts.backorderOrOverdue} quá ETA/BO, ${pRes.audit.counts.receivedUninstalled} về kho chưa lắp).`;
+            toast(`Quét xong ${pRes.audit.total} đơn Phụ tùng (${pRes.audit.counts.red} đơn cần xử lý)!`);
+          } else if (pRes.discovery?.sessionExpired) {
+            statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
+            toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
+          } else {
+            statusEl.textContent = 'Chưa thấy API Đặt hàng Phụ tùng — hãy mở trang Đặt hàng Phụ tùng trên DMS rồi bấm Dò lại.';
+            toast('Hãy mở trang Đặt hàng Phụ tùng trên DMS rồi bấm Dò lại, hoặc Copy chẩn đoán gửi em nha!');
+          }
+          renderActiveTab();
+        } catch (err) {
+          statusEl.textContent = 'Lỗi quét Phụ tùng: ' + err.message;
+          toast('Lỗi quét Phụ tùng: ' + err.message);
+        } finally {
+          scanPartsBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyPartsDiagBtn = bodyEl.querySelector('#s42-btn-copy-parts-diag');
+    if (copyPartsDiagBtn) {
+      copyPartsDiagBtn.addEventListener('click', async () => {
+        if (!state.lastPartsDiagJson) return;
+        await copyClipboard(state.lastPartsDiagJson);
+        toast('Đã copy chẩn đoán API Phụ tùng (đã ẩn PII)! Anh dán gửi em nha.');
+      });
+    }
+
     // Open Media & DTR Viewer buttons
     bodyEl.querySelectorAll('.s42-open-media').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2192,6 +2870,11 @@ export function mountLevel1Assistant(CONFIG) {
       saveCfgBtn.addEventListener('click', () => {
         const a1Raw = bodyEl.querySelector('#s42-cfg-a1').value.trim();
         const pollRaw = Number(bodyEl.querySelector('#s42-cfg-poll').value) || 5;
+        const woAgingRaw = Number(bodyEl.querySelector('#s42-cfg-wo-aging')?.value) || 5;
+        const cutVorRaw = bodyEl.querySelector('#s42-cfg-cut-vor')?.value.trim() || '14:30';
+        const cutUVorRaw = bodyEl.querySelector('#s42-cfg-cut-uvor')?.value.trim() || '15:30';
+        const partsEpRaw = bodyEl.querySelector('#s42-cfg-parts-ep')?.value.trim() || '';
+        const invEpRaw = bodyEl.querySelector('#s42-cfg-inv-ep')?.value.trim() || '';
         const holRaw = bodyEl.querySelector('#s42-cfg-holidays').value
           .split(',')
           .map((s) => s.trim())
@@ -2204,6 +2887,11 @@ export function mountLevel1Assistant(CONFIG) {
 
         state.a1 = a1Raw !== '' ? Number(a1Raw) : null;
         state.autoPollMinutes = Math.max(1, Math.min(60, pollRaw));
+        state.woAgingRedDays = Math.max(1, Math.min(60, woAgingRaw));
+        state.partsCutoffVor = cutVorRaw;
+        state.partsCutoffUrgentVor = cutUVorRaw;
+        state.partsOrderEndpoint = partsEpRaw;
+        state.partsInventoryEndpoint = invEpRaw;
         state.holidays = holRaw;
         state.geminiApiKey = keyRaw;
         state.geminiModel = modelRaw || 'gemini-3.5-flash-lite';
@@ -2313,6 +3001,8 @@ export function mountLevel1Assistant(CONFIG) {
           checkedPhotosByCode: state.checkedPhotosByCode,
           mediaDefectsByCode: state.mediaDefectsByCode,
           tier2Memories: state.tier2Memories,
+          tier2Events: state.tier2Live?.events || [],
+          partsAudit: state.partsScan?.audit || null,
           shouldAutoRefreshTier2,
           a1: state.a1,
         },
