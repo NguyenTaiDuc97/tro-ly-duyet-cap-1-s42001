@@ -10,8 +10,8 @@
  */
 
 import { createDmsClient, extractList } from './api.js';
-import { unwrapDetail } from './dump-sample.js';
-import { isPendingLevel1, normalizeWcRecord, normalizeWtRecord, pickFirst } from './normalize.js';
+import { buildSchemaTree, unwrapDetail } from './dump-sample.js';
+import { isPendingLevel1, normalizeWcRecord, normalizeWtRecord, pickFirst, toDateOrNull } from './normalize.js';
 import { evaluateWcClaim } from './rules_wc.js';
 import { evaluateWtClaim } from './rules_wt.js';
 import { analyzeTier2Lessons } from './report.js';
@@ -32,6 +32,7 @@ import {
   buildMorningBriefing,
 } from './ops-control.js';
 import { discoverPartsApi, evaluatePartOrders } from './parts-control.js';
+import { buildDailyRevenueReport } from './revenue-report.js';
 
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
@@ -455,6 +456,149 @@ export async function scanPartsOrders(options = {}) {
     audit,
     rawOrderCount: allOrders.length,
     rawInventoryCount: allInventory.length,
+  };
+}
+
+/**
+ * Báo cáo Doanh thu Dịch vụ Phụ tùng Hàng ngày (CHỈ ĐỌC GET-only từ work-orders).
+ * Tự phân trang toàn bộ WO trong tháng, làm giàu chi tiết (work-orders/{id}) khi danh sách chưa tách dòng PT/CLĐ,
+ * và trả ra cả danh sách WO đã làm giàu để đổi ngày / bật tắt VAT tức thì không cần tải lại.
+ */
+export async function scanDailyRevenueData(options = {}) {
+  const config = options.config || {};
+  const client = options.client || createDmsClient({
+    baseUrl: config?.api?.baseUrl,
+    pageLimit: config?.api?.pageLimit || 50,
+    maxConcurrency: Math.min(4, config?.api?.maxConcurrency || 4),
+    fetchFn: options.fetchFn,
+  });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const reportDate = options.reportDate || new Date().toISOString().slice(0, 10);
+  const mMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(reportDate);
+  const monthStart = mMatch ? new Date(Number(mMatch[1]), Number(mMatch[2]) - 1, 1) : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+  // Lùi thêm 5 ngày phòng trường hợp WO mở cuối tháng trước nhưng quyết toán trong tháng này
+  const safeCutoff = new Date(monthStart.getTime() - 5 * 24 * 60 * 60 * 1000);
+  const maxPages = Number(options.maxPages || config?.revenueReport?.woScanMaxPages || 20);
+
+  onProgress('Đang tải danh sách Lệnh sửa chữa (WO) trong tháng từ DMS...');
+  let consecutiveOldPages = 0;
+  let rawWoList = [];
+  let sessionExpired = false;
+
+  try {
+    const woPages = await client.getAllWorkOrders(
+      {},
+      {
+        maxPages,
+        onProgress: ({ page, totalCollected }) =>
+          onProgress(`Doanh thu: đã đọc trang ${page} (${totalCollected} WO)...`),
+        shouldStop: ({ lastPageItems }) => {
+          if (!Array.isArray(lastPageItems) || lastPageItems.length === 0) return true;
+          let hasRecent = false;
+          for (const wo of lastPageItems) {
+            const dt = toDateOrNull(
+              pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt'])
+            );
+            if (!dt || dt >= safeCutoff) {
+              hasRecent = true;
+              break;
+            }
+          }
+          if (!hasRecent) consecutiveOldPages += 1;
+          else consecutiveOldPages = 0;
+          return consecutiveOldPages >= 2;
+        },
+      }
+    );
+    rawWoList = woPages.items || [];
+  } catch (err) {
+    if (err?.status === 401) sessionExpired = true;
+    else throw err;
+  }
+
+  // Lọc các WO có khả năng thuộc tháng báo cáo để làm giàu chi tiết (tách PT vs CLĐ, BH/SC/ĐS)
+  const monthPrefix = reportDate.slice(0, 7); // YYYY-MM
+  const monthCandidates = rawWoList.filter((wo) => {
+    const st = String(wo?.status || wo?.workOrderStatus || '').toUpperCase();
+    if (/CANCEL|VOID|DELETED|HỦY/i.test(st)) return false;
+    const invDt = toDateOrNull(pickFirst(wo, ['invoicedDate', 'invoiceDate', 'serviceEndTime', 'completedAt', 'closedAt', 'updatedAt']));
+    if (!invDt) return false;
+    const ym = `${invDt.getFullYear()}-${String(invDt.getMonth() + 1).padStart(2, '0')}`;
+    return ym === monthPrefix;
+  });
+
+  // Kiểm tra xem danh sách WO đã có sẵn lineItems/partLineItems chưa; nếu chưa thì đọc detail (tối đa 150 WO trong tháng, dừng ngay nếu 401)
+  const needDetail = monthCandidates.filter((wo) => {
+    const hasLabor = Array.isArray(wo.lineItems) && wo.lineItems.length > 0;
+    const hasWorkLabor = Array.isArray(wo.workOrderLineItems) && wo.workOrderLineItems.length > 0;
+    const hasParts = Array.isArray(wo.partLineItems) && wo.partLineItems.length > 0;
+    return !hasLabor && !hasWorkLabor && !hasParts && Boolean(getRecordId(wo));
+  });
+
+  const detailById = new Map();
+  let sampleDetailRec = null;
+  if (needDetail.length > 0 && !sessionExpired && options.hydrateDetails !== false) {
+    const hydrateList = needDetail.slice(0, 150);
+    onProgress(`Đang đọc chi tiết ${hydrateList.length} WO trong tháng để tách Phụ tùng / CLĐ & BH / SC / ĐS...`);
+    await client.mapWithConcurrency(
+      hydrateList,
+      async (wo, idx) => {
+        if (sessionExpired) return;
+        const id = getRecordId(wo);
+        if (!id) return;
+        if ((idx + 1) % 10 === 0 || idx === hydrateList.length - 1) {
+          onProgress(`Đang tách doanh thu chi tiết WO (${idx + 1}/${hydrateList.length})...`);
+        }
+        try {
+          const det = unwrapDetail(await client.getWorkOrderDetail(id)).record;
+          if (det) {
+            detailById.set(String(id), det);
+            if (!sampleDetailRec) sampleDetailRec = det;
+          }
+        } catch (err) {
+          if (err?.status === 401) sessionExpired = true;
+        }
+      },
+      4
+    );
+  }
+
+  const enrichedWos = monthCandidates.map((wo) => {
+    const id = getRecordId(wo);
+    const det = id ? detailById.get(String(id)) : null;
+    return det ? { ...wo, ...det } : wo;
+  });
+
+  const report = buildDailyRevenueReport(
+    enrichedWos,
+    {
+      reportDate,
+      vatMode: options.vatMode,
+      dateMode: options.dateMode,
+      monthlyTargetsOverride: options.monthlyTargetsOverride,
+      ytdOpeningOverride: options.ytdOpeningOverride,
+      cvdvPresetsOverride: options.cvdvPresetsOverride,
+    },
+    config
+  );
+
+  const diagnosticJson = {
+    dealerCode: config?.dealer?.code || 'S42001',
+    reportDate,
+    totalScannedWos: rawWoList.length,
+    monthCandidateCount: monthCandidates.length,
+    hydratedDetailCount: detailById.size,
+    sessionExpired,
+    woListSampleSchema: monthCandidates.length > 0 ? buildSchemaTree(monthCandidates.slice(0, 3)) : null,
+    woDetailSampleSchema: sampleDetailRec ? buildSchemaTree([sampleDetailRec]) : null,
+  };
+
+  return {
+    scannedAt: new Date().toISOString(),
+    sessionExpired,
+    enrichedWos,
+    report,
+    diagnosticJson,
   };
 }
 

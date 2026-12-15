@@ -21,8 +21,9 @@ import {
   buildTsvTable,
   groupMessagesByCvdv,
 } from './report.js';
-import { scanLevel1Queue, scanPartsOrders, scanTier2History } from './scanner.js';
+import { scanDailyRevenueData, scanLevel1Queue, scanPartsOrders, scanTier2History } from './scanner.js';
 import { buildMorningBriefing } from './ops-control.js';
+import { buildDailyRevenueReport } from './revenue-report.js';
 import { dumpSample } from './dump-sample.js';
 import {
   QUICK_PHOTO_DEFECTS,
@@ -171,6 +172,18 @@ export function mountLevel1Assistant(CONFIG) {
     partsFilterType: 'ALL',
     lastPartsDiagJson: '',
     opsSubTab: 'returned',
+    revDate: (() => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    })(),
+    revVatMode: String(saved.revVatMode || CONFIG?.revenueReport?.defaultVatMode || 'excl_tax'),
+    revDateMode: String(saved.revDateMode || 'invoiced'),
+    revTargetsOverride: saved.revTargetsOverride && typeof saved.revTargetsOverride === 'object' ? saved.revTargetsOverride : {},
+    revOpeningOverride: saved.revOpeningOverride && typeof saved.revOpeningOverride === 'object' ? saved.revOpeningOverride : {},
+    revCvdvOverrides: saved.revCvdvOverrides && typeof saved.revCvdvOverrides === 'object' ? saved.revCvdvOverrides : {},
+    revEditTargets: false,
+    revScan: null,
+    lastRevDiagJson: '',
     aiReportsByCode: {},
     lastScan: null,
     lastDumpJson: '',
@@ -233,6 +246,11 @@ export function mountLevel1Assistant(CONFIG) {
       partsCutoffVor: state.partsCutoffVor,
       partsCutoffUrgentVor: state.partsCutoffUrgentVor,
       woAgingRedDays: state.woAgingRedDays,
+      revVatMode: state.revVatMode,
+      revDateMode: state.revDateMode,
+      revTargetsOverride: state.revTargetsOverride,
+      revOpeningOverride: state.revOpeningOverride,
+      revCvdvOverrides: state.revCvdvOverrides,
     });
   }
 
@@ -480,8 +498,8 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.5.1</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • Kho WC-13 • KPI CVDV</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.0</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
@@ -493,6 +511,7 @@ export function mountLevel1Assistant(CONFIG) {
       <div class="s42-toolbar">
         <div class="s42-tabs">
           <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
+          <button class="s42-tab" data-tab="revenue" type="button">💰 Doanh thu</button>
           <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
           <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
           <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
@@ -1755,6 +1774,201 @@ export function mountLevel1Assistant(CONFIG) {
     `;
   }
 
+  function buildMergedCvdvPresets() {
+    const base = CONFIG?.revenueReport?.cvdvPresets || [];
+    return base.map((p) => {
+      const ov = state.revCvdvOverrides?.[p.key] || {};
+      return {
+        ...p,
+        monthlyTarget: ov.monthlyTarget !== undefined ? ov.monthlyTarget : p.monthlyTarget,
+        ytdOpening: ov.ytdOpening !== undefined ? ov.ytdOpening : p.ytdOpening,
+      };
+    });
+  }
+
+  function getCurrentRevenueReport() {
+    const woSource = state.revScan?.enrichedWos || state.lastScan?.rawWoList || [];
+    return buildDailyRevenueReport(
+      woSource,
+      {
+        reportDate: state.revDate,
+        vatMode: state.revVatMode,
+        dateMode: state.revDateMode,
+        monthlyTargetsOverride: state.revTargetsOverride,
+        ytdOpeningOverride: state.revOpeningOverride,
+        cvdvPresetsOverride: buildMergedCvdvPresets(),
+      },
+      getEffectiveConfig()
+    );
+  }
+
+  function renderRevenueTab() {
+    const rep = getCurrentRevenueReport();
+    const hasDedicatedScan = Boolean(state.revScan);
+    const fmtCellNum = (v, isZeroDash = true) => {
+      if (v === null || v === undefined || v === '') return '-';
+      const n = Math.round(Number(v));
+      if (!Number.isFinite(n)) return '-';
+      if (isZeroDash && n === 0) return '-';
+      return n.toLocaleString('vi-VN');
+    };
+    const fmtPctCell = (pct) => {
+      if (pct === null || pct === undefined || !Number.isFinite(pct)) return '--';
+      return `${pct.toFixed(2).replace('.', ',')}%`;
+    };
+
+    const rowStyleCss = (style) => {
+      if (style === 'section_visit') return 'background:#fff2cc;color:#c2410c;font-weight:800;';
+      if (style === 'section_rev') return 'background:#fce5cd;color:#c2410c;font-weight:800;';
+      if (style === 'italic_green') return 'color:#15803d;font-style:italic;';
+      if (style === 'aux') return 'background:#e8f1fb;font-weight:700;';
+      if (style === 'bold') return 'font-weight:700;';
+      return '';
+    };
+
+    const mainRowsHtml = rep.rows
+      .map((r) => {
+        const trStyle = rowStyleCss(r.style);
+        const codeCell = r.code ? `<span style="display:inline-block;min-width:52px;">${esc(r.code)}</span>` : '';
+        return `<tr style="${trStyle}">
+          <td style="white-space:nowrap;">${codeCell}${esc(r.label)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(r.day)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(r.mtd)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${r.target !== null ? fmtCellNum(r.target, false) : ''}</td>
+          <td style="text-align:right;font-weight:700;">${fmtPctCell(r.pct)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(r.ytd)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(r.opening, false)}</td>
+        </tr>`;
+      })
+      .join('');
+
+    const cvdvRowsHtml = rep.cvdvRows
+      .map((c) => {
+        const pctBar = c.pct !== null ? Math.max(0, Math.min(100, Math.round(c.pct))) : 0;
+        const pctBg =
+          c.pct !== null
+            ? `background:linear-gradient(90deg, rgba(245,158,11,0.55) ${pctBar}%, transparent ${pctBar}%);color:#b45309;font-weight:700;`
+            : 'color:#94a3b8;';
+        return `<tr style="color:#1d4ed8;">
+          <td style="white-space:nowrap;font-style:italic;font-weight:600;">${esc(c.label)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(c.day, false)}</td>
+          <td style="text-align:right;background:#fce8e6;color:#991b1b;font-weight:700;font-variant-numeric:tabular-nums;">${fmtCellNum(c.mtd)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${c.target !== null ? fmtCellNum(c.target, false) : ''}</td>
+          <td style="text-align:right;${pctBg}">${fmtPctCell(c.pct)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(c.ytd)}</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(c.opening, false)}</td>
+        </tr>`;
+      })
+      .join('');
+
+    const editPanelHtml = state.revEditTargets
+      ? `<div class="s42-card" style="background:#f8fafc;border-color:#93c5fd;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <strong style="font-size:13px;">✏️ Sửa Chỉ tiêu ${esc(rep.monthLabel)} &amp; Số Đầu kì ${rep.year} (lưu bền trên trình duyệt)</strong>
+            <div style="display:flex;gap:6px;">
+              <button class="s42-btn primary" id="s42-btn-rev-save-targets" type="button">💾 Lưu chỉ tiêu &amp; tính lại</button>
+              <button class="s42-btn" id="s42-btn-rev-reset-targets" type="button">Khôi phục mặc định</button>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;font-size:11.5px;">
+            ${rep.rows
+              .map(
+                (r) => `<div style="background:#fff;padding:6px 8px;border:1px solid #e2e8f0;border-radius:6px;">
+                  <div style="font-weight:700;margin-bottom:4px;">${esc(r.code ? `${r.code} ${r.label}` : r.label)}</div>
+                  <div style="display:flex;gap:4px;">
+                    <input class="s42-rev-target-inp" data-key="${esc(r.key)}" type="number" value="${r.target ?? ''}" placeholder="Chỉ tiêu ${esc(rep.monthLabel)}" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
+                    <input class="s42-rev-open-inp" data-key="${esc(r.key)}" type="number" value="${r.opening ?? 0}" placeholder="Đầu kì" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
+                  </div>
+                </div>`
+              )
+              .join('')}
+            ${rep.cvdvRows
+              .filter((c) => !String(c.key).startsWith('extra:'))
+              .map(
+                (c) => `<div style="background:#eff6ff;padding:6px 8px;border:1px solid #bfdbfe;border-radius:6px;">
+                  <div style="font-weight:700;color:#1d4ed8;margin-bottom:4px;">${esc(c.label)}</div>
+                  <div style="display:flex;gap:4px;">
+                    <input class="s42-rev-cvdv-target" data-key="${esc(c.key)}" type="number" value="${c.target ?? ''}" placeholder="Chỉ tiêu ${esc(rep.monthLabel)}" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
+                    <input class="s42-rev-cvdv-open" data-key="${esc(c.key)}" type="number" value="${c.opening ?? 0}" placeholder="Đầu kì" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
+                  </div>
+                </div>`
+              )
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
+    return `
+      <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong style="font-size:14px;">💰 Báo cáo Doanh thu Dịch vụ Phụ tùng Hàng ngày – S42001</strong>
+            <div style="font-size:11.5px;color:#475569;margin-top:2px;">
+              ${
+                hasDedicatedScan
+                  ? `Đã đọc <strong>${rep.matchedWoMtd}</strong> WO quyết toán trong ${esc(rep.monthLabel)} (trong ngày: <strong>${rep.matchedWoDay}</strong> WO${rep.missingLineItemsCount > 0 ? ` • ${rep.missingLineItemsCount} WO chưa tách dòng chi tiết` : ''}).`
+                  : `Bấm <strong>🔄 Lấy doanh thu từ DMS</strong> để tải đủ toàn bộ Lệnh sửa chữa tháng ${rep.month}/${rep.year} &amp; tách chi tiết PT / CLĐ.`
+              }
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <input id="s42-rev-date" type="date" value="${esc(state.revDate)}" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#fff;" />
+            <select id="s42-rev-vat" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#fff;">
+              <option value="excl_tax" ${state.revVatMode === 'excl_tax' ? 'selected' : ''}>Trước VAT</option>
+              <option value="incl_tax" ${state.revVatMode === 'incl_tax' ? 'selected' : ''}>Sau VAT</option>
+            </select>
+            <select id="s42-rev-datemode" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#fff;">
+              <option value="invoiced" ${state.revDateMode === 'invoiced' ? 'selected' : ''}>Theo ngày quyết toán</option>
+              <option value="service_end" ${state.revDateMode === 'service_end' ? 'selected' : ''}>Theo ngày hoàn thành SC</option>
+            </select>
+            <button class="s42-btn primary" id="s42-btn-scan-revenue" type="button">🔄 Lấy doanh thu từ DMS</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+          <button class="s42-btn ok s42-copy-inline" data-ta="s42-rev-zalo" type="button">📋 Copy báo cáo Zalo</button>
+          <button class="s42-btn" id="s42-btn-rev-export-xlsx" type="button">📥 Xuất Excel chuẩn mẫu</button>
+          <button class="s42-btn" id="s42-btn-rev-toggle-edit" type="button">${state.revEditTargets ? '✕ Đóng sửa chỉ tiêu' : '✏️ Sửa Chỉ tiêu & Đầu kì'}</button>
+          <button class="s42-btn" id="s42-btn-copy-rev-diag" type="button" ${state.lastRevDiagJson ? '' : 'disabled'}>🔍 Copy chẩn đoán API DT</button>
+        </div>
+      </div>
+
+      ${editPanelHtml}
+
+      <div class="s42-card" style="padding:0;overflow:hidden;">
+        <div style="text-align:center;font-weight:800;font-size:13.5px;padding:10px 8px;background:#ffffff;border-bottom:1px solid #cbd5e1;color:#0f172a;">
+          ${esc(rep.title)}
+        </div>
+        <div class="s42-table-wrap" style="border:none;border-radius:0;">
+          <table class="s42-table" style="font-size:12px;">
+            <thead>
+              <tr style="background:#d9ead3;">
+                <th style="background:#d9ead3;color:#0f172a;text-align:center;">XDV XE VINFAST</th>
+                <th style="background:#d9ead3;color:#0f172a;text-align:right;">TỔNG PS TRONG NGÀY</th>
+                <th style="background:#d9ead3;color:#0f172a;text-align:right;">LUỸ KẾ ${esc(rep.monthLabel)}</th>
+                <th style="background:#d9ead3;color:#0f172a;text-align:right;">CHỈ TIÊU ${esc(rep.monthLabel)}</th>
+                <th style="background:#d9ead3;color:#0f172a;text-align:right;">% THỰC HIỆN</th>
+                <th style="background:#d9ead3;color:#0f172a;text-align:right;">LUỸ KẾ ${rep.year}</th>
+                <th style="background:#d9ead3;color:#0f172a;text-align:right;">Đầu kì</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${mainRowsHtml}
+              ${cvdvRowsHtml}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="s42-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="font-size:13px;">💬 Bản tóm tắt gửi Zalo cuối ngày</strong>
+          <button class="s42-btn primary s42-copy-inline" data-ta="s42-rev-zalo" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+        </div>
+        <textarea id="s42-rev-zalo" class="s42-zalo-box" rows="9">${esc(rep.zaloMessage)}</textarea>
+      </div>
+    `;
+  }
+
   function renderBriefingTab() {
     const ops = state.lastScan?.opsControl;
     const partsAudit = state.partsScan?.audit || null;
@@ -2457,6 +2671,7 @@ export function mountLevel1Assistant(CONFIG) {
     });
 
     if (state.activeTab === 'briefing') bodyEl.innerHTML = renderBriefingTab();
+    else if (state.activeTab === 'revenue') bodyEl.innerHTML = renderRevenueTab();
     else if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
     else if (state.activeTab === 'wc') bodyEl.innerHTML = renderWcTab();
     else if (state.activeTab === 'wt') bodyEl.innerHTML = renderWtTab();
@@ -2493,6 +2708,158 @@ export function mountLevel1Assistant(CONFIG) {
   }
 
   function bindDynamicEvents() {
+    // Báo cáo Doanh thu hàng ngày controls
+    const revDateInp = bodyEl.querySelector('#s42-rev-date');
+    if (revDateInp) {
+      revDateInp.addEventListener('change', () => {
+        if (revDateInp.value) {
+          state.revDate = revDateInp.value;
+          renderActiveTab();
+        }
+      });
+    }
+
+    const revVatSel = bodyEl.querySelector('#s42-rev-vat');
+    if (revVatSel) {
+      revVatSel.addEventListener('change', () => {
+        state.revVatMode = revVatSel.value;
+        persistState();
+        renderActiveTab();
+      });
+    }
+
+    const revDateModeSel = bodyEl.querySelector('#s42-rev-datemode');
+    if (revDateModeSel) {
+      revDateModeSel.addEventListener('change', () => {
+        state.revDateMode = revDateModeSel.value;
+        persistState();
+        renderActiveTab();
+      });
+    }
+
+    const scanRevBtn = bodyEl.querySelector('#s42-btn-scan-revenue');
+    if (scanRevBtn) {
+      scanRevBtn.addEventListener('click', async () => {
+        scanRevBtn.disabled = true;
+        statusEl.textContent = `Đang tải dữ liệu Báo cáo Doanh thu tháng ${state.revDate.slice(5, 7)}/${state.revDate.slice(0, 4)} từ DMS...`;
+        try {
+          const revRes = await scanDailyRevenueData({
+            config: getEffectiveConfig(),
+            reportDate: state.revDate,
+            vatMode: state.revVatMode,
+            dateMode: state.revDateMode,
+            monthlyTargetsOverride: state.revTargetsOverride,
+            ytdOpeningOverride: state.revOpeningOverride,
+            cvdvPresetsOverride: buildMergedCvdvPresets(),
+            onProgress: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          state.revScan = revRes;
+          state.lastRevDiagJson = JSON.stringify(revRes.diagnosticJson || {}, null, 2);
+          if (revRes.sessionExpired) {
+            statusEl.textContent = 'Phiên DMS hết hạn (401) — tải lại trang DMS rồi bấm lại nha anh.';
+            toast('Phiên DMS đã hết hạn, anh tải lại trang DMS nha!');
+          } else {
+            const r = revRes.report;
+            statusEl.textContent = `Báo cáo Doanh thu ${state.revDate}: ${r.matchedWoDay} WO trong ngày / ${r.matchedWoMtd} WO luỹ kế tháng.`;
+            toast(`Xong Báo cáo Doanh thu (${r.matchedWoDay} xe trong ngày, ${r.matchedWoMtd} xe luỹ kế tháng)!`);
+          }
+          renderActiveTab();
+        } catch (err) {
+          statusEl.textContent = 'Lỗi tải Báo cáo Doanh thu: ' + err.message;
+          toast('Lỗi tải Báo cáo Doanh thu: ' + err.message);
+        } finally {
+          scanRevBtn.disabled = false;
+        }
+      });
+    }
+
+    const toggleRevEditBtn = bodyEl.querySelector('#s42-btn-rev-toggle-edit');
+    if (toggleRevEditBtn) {
+      toggleRevEditBtn.addEventListener('click', () => {
+        state.revEditTargets = !state.revEditTargets;
+        renderActiveTab();
+      });
+    }
+
+    const saveRevTargetsBtn = bodyEl.querySelector('#s42-btn-rev-save-targets');
+    if (saveRevTargetsBtn) {
+      saveRevTargetsBtn.addEventListener('click', () => {
+        const nextTargets = { ...state.revTargetsOverride };
+        const nextOpen = { ...state.revOpeningOverride };
+        bodyEl.querySelectorAll('.s42-rev-target-inp').forEach((inp) => {
+          const k = inp.getAttribute('data-key');
+          nextTargets[k] = inp.value.trim() === '' ? null : Number(inp.value);
+        });
+        bodyEl.querySelectorAll('.s42-rev-open-inp').forEach((inp) => {
+          const k = inp.getAttribute('data-key');
+          nextOpen[k] = inp.value.trim() === '' ? 0 : Number(inp.value);
+        });
+        const nextCvdv = { ...state.revCvdvOverrides };
+        bodyEl.querySelectorAll('.s42-rev-cvdv-target').forEach((inp) => {
+          const k = inp.getAttribute('data-key');
+          if (!nextCvdv[k]) nextCvdv[k] = {};
+          nextCvdv[k].monthlyTarget = inp.value.trim() === '' ? null : Number(inp.value);
+        });
+        bodyEl.querySelectorAll('.s42-rev-cvdv-open').forEach((inp) => {
+          const k = inp.getAttribute('data-key');
+          if (!nextCvdv[k]) nextCvdv[k] = {};
+          nextCvdv[k].ytdOpening = inp.value.trim() === '' ? 0 : Number(inp.value);
+        });
+        state.revTargetsOverride = nextTargets;
+        state.revOpeningOverride = nextOpen;
+        state.revCvdvOverrides = nextCvdv;
+        state.revEditTargets = false;
+        persistState();
+        renderActiveTab();
+        toast('Đã lưu Chỉ tiêu & Đầu kì mới và tính lại toàn bộ báo cáo!');
+      });
+    }
+
+    const resetRevTargetsBtn = bodyEl.querySelector('#s42-btn-rev-reset-targets');
+    if (resetRevTargetsBtn) {
+      resetRevTargetsBtn.addEventListener('click', () => {
+        state.revTargetsOverride = {};
+        state.revOpeningOverride = {};
+        state.revCvdvOverrides = {};
+        persistState();
+        renderActiveTab();
+        toast('Đã khôi phục Chỉ tiêu & Đầu kì mặc định!');
+      });
+    }
+
+    const exportRevXlsxBtn = bodyEl.querySelector('#s42-btn-rev-export-xlsx');
+    if (exportRevXlsxBtn) {
+      exportRevXlsxBtn.addEventListener('click', async () => {
+        try {
+          exportRevXlsxBtn.disabled = true;
+          const XLSX = await loadSheetJsOnDemand();
+          const rep = getCurrentRevenueReport();
+          const wb = XLSX.utils.book_new();
+          const ws = XLSX.utils.aoa_to_sheet(rep.excelAoA);
+          ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 6 } }];
+          ws['!cols'] = [{ wch: 36 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 14 }, { wch: 18 }, { wch: 18 }];
+          XLSX.utils.book_append_sheet(wb, ws, 'BaoCaoDoanhThu');
+          XLSX.writeFile(wb, `S42001_BaoCaoDoanhThu_${rep.reportDate}.xlsx`);
+          toast('Đã xuất file Excel Báo cáo Doanh thu chuẩn mẫu!');
+        } catch (err) {
+          toast('Lỗi xuất Excel: ' + err.message);
+        } finally {
+          exportRevXlsxBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyRevDiagBtn = bodyEl.querySelector('#s42-btn-copy-rev-diag');
+    if (copyRevDiagBtn) {
+      copyRevDiagBtn.addEventListener('click', async () => {
+        if (!state.lastRevDiagJson) return;
+        await copyClipboard(state.lastRevDiagJson);
+        toast('Đã copy chẩn đoán API Doanh thu (đã ẩn PII)! Anh dán gửi em nha.');
+      });
+    }
+
     // Copy nhanh mọi ô Zalo theo data-ta (Việc gấp, Phụ tùng, Trả về 3 ngày, WO, Bảng kê WCS)
     bodyEl.querySelectorAll('.s42-copy-inline').forEach((btn) => {
       btn.addEventListener('click', async () => {

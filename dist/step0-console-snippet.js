@@ -273,6 +273,74 @@ const CONFIG = {
       "nước làm mát",
       "bảo dưỡng định kỳ"
     ]
+  },
+  "revenueReport": {
+    "titlePrefix": "BÁO CÁO DỊCH VỤ PHỤ TÙNG XE VINFAST SADEC",
+    "defaultVatMode": "excl_tax",
+    "vatRate": 0.08,
+    "woScanMaxPages": 20,
+    "monthlyTargets": {
+      "visitsTotal": 600,
+      "visitsWarranty": 250,
+      "visitsUpdatePm": null,
+      "visitsRepair": 300,
+      "visitsBodyPaint": 50,
+      "revTotal": 1570000000,
+      "revWarranty": 600000000,
+      "revWarrantyParts": 500000000,
+      "revWarrantyLabor": 100000000,
+      "revUpdatePm": null,
+      "revRepair": 300000000,
+      "revRepairParts": 160000000,
+      "revRepairLabor": 140000000,
+      "revBodyPaint": 630000000,
+      "revBodyPaintParts": 460000000,
+      "revBodyPaintLabor": 170000000,
+      "revInternal": 30000000,
+      "revAccessories": 10000000,
+      "revTires": null,
+      "revCarcare": null
+    },
+    "ytdOpening": {
+      "visitsTotal": 5240,
+      "visitsWarranty": 1800,
+      "visitsUpdatePm": 654,
+      "visitsRepair": 2961,
+      "visitsBodyPaint": 479,
+      "revTotal": 12200839593,
+      "revWarranty": 4889218698,
+      "revWarrantyParts": 4090379874,
+      "revWarrantyLabor": 798838824,
+      "revUpdatePm": 219670000,
+      "revRepair": 2942245210,
+      "revRepairParts": 1816113447,
+      "revRepairLabor": 1126131763,
+      "revBodyPaint": 4116869237,
+      "revBodyPaintParts": 2832539784,
+      "revBodyPaintLabor": 1279362912,
+      "revInternal": 300221402,
+      "revAccessories": 32484155,
+      "revTires": 0,
+      "revCarcare": 0
+    },
+    "cvdvPresets": [
+      { "key": "chanh", "matchKeywords": ["chánh", "chanh"], "displayLabel": "DT CVDV Chánh", "monthlyTarget": 500000000, "ytdOpening": 3821204162 },
+      { "key": "y", "matchKeywords": [" ý", "như ý", "văn ý", "minh ý", "quốc ý"], "displayLabel": "DT CVDV Ý", "monthlyTarget": 400000000, "ytdOpening": 2524315110 },
+      { "key": "hoang_phuc", "matchKeywords": ["hoàng phúc", "hoang phuc"], "displayLabel": "DT CVDV Nguyễn Hoàng Phúc", "monthlyTarget": 250000000, "ytdOpening": 1526946689 },
+      { "key": "thien", "matchKeywords": ["thiện", "thien"], "displayLabel": "DT CVDV Thiện", "monthlyTarget": 250000000, "ytdOpening": 1261955640 },
+      { "key": "hong_phuc", "matchKeywords": ["hồng phúc", "hong phuc"], "displayLabel": "DT CVDV Lê Hồ Hồng Phúc", "monthlyTarget": null, "ytdOpening": 1514650190 },
+      { "key": "dung", "matchKeywords": ["dũng", "dung"], "displayLabel": "DT CVDV Dũng", "monthlyTarget": null, "ytdOpening": 612424932 },
+      { "key": "nam", "matchKeywords": ["nam"], "displayLabel": "DT CVDV Nam", "monthlyTarget": null, "ytdOpening": 332045625 },
+      { "key": "duy", "matchKeywords": ["duy"], "displayLabel": "DT CVDV Duy", "monthlyTarget": 250000000, "ytdOpening": 151979886 }
+    ],
+    "keywords": {
+      "updatePm": ["update", "cập nhật phần mềm", "cap nhat phan mem", "phần mềm", "software", "nâng cấp pm", "update pm", "ota", "mhu", "tbox", "ecu flash"],
+      "bodyPaint": ["đồng sơn", "dong son", "body", "paint", "b&p", "bp", "sơn ", "gò ", "nắn ", "vật tư sơn", "bảo hiểm", "tai nạn", "va chạm", "trầy xước", "đánh bóng thân"],
+      "internal": ["nội bộ", "noi bo", "internal", "pdi", "demo", "xe trưng bày", "xe công ty"],
+      "accessories": ["phụ kiện", "phu kien", "accessory", "thảm lót", "camera hành trình", "bệ bước", "ốp trang trí", "bọc ghế", "dán phim"],
+      "tires": ["vỏ xe", "vo xe", "lốp xe", "lop xe", "lốp ", "tire", "tyre", "michelin", "bridgestone", "kumho", "hankook", "goodyear", "continental"],
+      "carcare": ["carcare", "car care", "chăm sóc xe", "phủ gầm", "phủ ceramic", "ceramic", "vệ sinh khoang máy", "vệ sinh nội thất", "rửa xe cao cấp", "khử mùi"]
+    }
   }
 };
 
