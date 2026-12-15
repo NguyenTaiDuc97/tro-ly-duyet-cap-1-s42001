@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.6.0
+// @version      1.6.1
 // @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Báo cáo Doanh thu hàng ngày mẫu S42001, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng Thường/VOR/Urgent VOR, săn WO/WCS, kho WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -309,37 +309,12 @@ const CONFIG = {
       "revTires": null,
       "revCarcare": null
     },
-    "ytdOpening": {
-      "visitsTotal": 5240,
-      "visitsWarranty": 1800,
-      "visitsUpdatePm": 654,
-      "visitsRepair": 2961,
-      "visitsBodyPaint": 479,
-      "revTotal": 12200839593,
-      "revWarranty": 4889218698,
-      "revWarrantyParts": 4090379874,
-      "revWarrantyLabor": 798838824,
-      "revUpdatePm": 219670000,
-      "revRepair": 2942245210,
-      "revRepairParts": 1816113447,
-      "revRepairLabor": 1126131763,
-      "revBodyPaint": 4116869237,
-      "revBodyPaintParts": 2832539784,
-      "revBodyPaintLabor": 1279362912,
-      "revInternal": 300221402,
-      "revAccessories": 32484155,
-      "revTires": 0,
-      "revCarcare": 0
-    },
     "cvdvPresets": [
-      { "key": "chanh", "matchKeywords": ["chánh", "chanh"], "displayLabel": "DT CVDV Chánh", "monthlyTarget": 500000000, "ytdOpening": 3821204162 },
-      { "key": "y", "matchKeywords": [" ý", "như ý", "văn ý", "minh ý", "quốc ý"], "displayLabel": "DT CVDV Ý", "monthlyTarget": 400000000, "ytdOpening": 2524315110 },
-      { "key": "hoang_phuc", "matchKeywords": ["hoàng phúc", "hoang phuc"], "displayLabel": "DT CVDV Nguyễn Hoàng Phúc", "monthlyTarget": 250000000, "ytdOpening": 1526946689 },
-      { "key": "thien", "matchKeywords": ["thiện", "thien"], "displayLabel": "DT CVDV Thiện", "monthlyTarget": 250000000, "ytdOpening": 1261955640 },
-      { "key": "hong_phuc", "matchKeywords": ["hồng phúc", "hong phuc"], "displayLabel": "DT CVDV Lê Hồ Hồng Phúc", "monthlyTarget": null, "ytdOpening": 1514650190 },
-      { "key": "dung", "matchKeywords": ["dũng", "dung"], "displayLabel": "DT CVDV Dũng", "monthlyTarget": null, "ytdOpening": 612424932 },
-      { "key": "nam", "matchKeywords": ["nam"], "displayLabel": "DT CVDV Nam", "monthlyTarget": null, "ytdOpening": 332045625 },
-      { "key": "duy", "matchKeywords": ["duy"], "displayLabel": "DT CVDV Duy", "monthlyTarget": 250000000, "ytdOpening": 151979886 }
+      { "key": "chanh", "matchKeywords": ["chánh", "chanh"], "displayLabel": "DT CVDV Chánh", "monthlyTarget": 500000000 },
+      { "key": "y", "matchKeywords": [" ý", "như ý", "văn ý", "minh ý", "quốc ý"], "displayLabel": "DT CVDV Ý", "monthlyTarget": 400000000 },
+      { "key": "hoang_phuc", "matchKeywords": ["hoàng phúc", "hoang phuc"], "displayLabel": "DT CVDV Nguyễn Hoàng Phúc", "monthlyTarget": 250000000 },
+      { "key": "thien", "matchKeywords": ["thiện", "thien"], "displayLabel": "DT CVDV Thiện", "monthlyTarget": 250000000 },
+      { "key": "duy", "matchKeywords": ["duy"], "displayLabel": "DT CVDV Duy", "monthlyTarget": 250000000 }
     ],
     "keywords": {
       "updatePm": ["update", "cập nhật phần mềm", "cap nhat phan mem", "phần mềm", "software", "nâng cấp pm", "update pm", "ota", "mhu", "tbox", "ecu flash"],
@@ -6959,18 +6934,16 @@ function buildDailyRevenueReport(rawWoList = [], options = {}, config = {}) {
     });
   }
 
-  // Dữ liệu xuất Excel (.xlsx) 7 cột chuẩn y hệt ảnh mẫu
+  // Dữ liệu xuất Excel (.xlsx) 5 cột tập trung tháng hiện tại
   const excelAoA = [
-    [title, '', '', '', '', '', ''],
-    ['XDV XE VINFAST', 'TỔNG PS TRONG NGÀY', `LUỸ KẾ ${monthLabel}`, `CHỈ TIÊU ${monthLabel}`, '% THỰC HIỆN', `LUỸ KẾ ${year}`, 'Đầu kì'],
+    [title, '', '', '', ''],
+    ['XDV XE VINFAST', 'TỔNG PS TRONG NGÀY', `LUỸ KẾ ${monthLabel}`, `CHỈ TIÊU ${monthLabel}`, '% THỰC HIỆN'],
     ...rows.map((r) => [
       r.code ? `${r.code} ${r.label}` : r.label,
       r.day,
       r.mtd,
       r.target ?? '',
       r.pct !== null ? `${r.pct.toFixed(2)}%` : '',
-      r.ytd,
-      r.opening,
     ]),
     ...cvdvRows.map((c) => [
       c.label,
@@ -6978,8 +6951,6 @@ function buildDailyRevenueReport(rawWoList = [], options = {}, config = {}) {
       c.mtd,
       c.target ?? '',
       c.pct !== null ? `${c.pct.toFixed(2)}%` : '',
-      c.ytd,
-      c.opening,
     ]),
   ];
 
@@ -8663,7 +8634,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.0</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.1</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -9970,6 +9941,13 @@ function mountLevel1Assistant(CONFIG) {
   function renderRevenueTab() {
     const rep = getCurrentRevenueReport();
     const hasDedicatedScan = Boolean(state.revScan);
+    const nowDt = new Date();
+    const curYear = nowDt.getFullYear();
+    const curMonth = nowDt.getMonth() + 1;
+    const lastDayOfCurMonth = new Date(curYear, curMonth, 0).getDate();
+    const monthMinStr = `${curYear}-${String(curMonth).padStart(2, '0')}-01`;
+    const monthMaxStr = `${curYear}-${String(curMonth).padStart(2, '0')}-${String(lastDayOfCurMonth).padStart(2, '0')}`;
+
     const fmtCellNum = (v, isZeroDash = true) => {
       if (v === null || v === undefined || v === '') return '-';
       const n = Math.round(Number(v));
@@ -10001,8 +9979,6 @@ function mountLevel1Assistant(CONFIG) {
           <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(r.mtd)}</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums;">${r.target !== null ? fmtCellNum(r.target, false) : ''}</td>
           <td style="text-align:right;font-weight:700;">${fmtPctCell(r.pct)}</td>
-          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(r.ytd)}</td>
-          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(r.opening, false)}</td>
         </tr>`;
       })
       .join('');
@@ -10020,8 +9996,6 @@ function mountLevel1Assistant(CONFIG) {
           <td style="text-align:right;background:#fce8e6;color:#991b1b;font-weight:700;font-variant-numeric:tabular-nums;">${fmtCellNum(c.mtd)}</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums;">${c.target !== null ? fmtCellNum(c.target, false) : ''}</td>
           <td style="text-align:right;${pctBg}">${fmtPctCell(c.pct)}</td>
-          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(c.ytd)}</td>
-          <td style="text-align:right;font-variant-numeric:tabular-nums;">${fmtCellNum(c.opening, false)}</td>
         </tr>`;
       })
       .join('');
@@ -10029,21 +10003,18 @@ function mountLevel1Assistant(CONFIG) {
     const editPanelHtml = state.revEditTargets
       ? `<div class="s42-card" style="background:#f8fafc;border-color:#93c5fd;">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-            <strong style="font-size:13px;">✏️ Sửa Chỉ tiêu ${esc(rep.monthLabel)} &amp; Số Đầu kì ${rep.year} (lưu bền trên trình duyệt)</strong>
+            <strong style="font-size:13px;">✏️ Sửa Chỉ tiêu ${esc(rep.monthLabel)}/${rep.year} (lưu bền trên trình duyệt)</strong>
             <div style="display:flex;gap:6px;">
               <button class="s42-btn primary" id="s42-btn-rev-save-targets" type="button">💾 Lưu chỉ tiêu &amp; tính lại</button>
               <button class="s42-btn" id="s42-btn-rev-reset-targets" type="button">Khôi phục mặc định</button>
             </div>
           </div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;font-size:11.5px;">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;font-size:11.5px;">
             ${rep.rows
               .map(
                 (r) => `<div style="background:#fff;padding:6px 8px;border:1px solid #e2e8f0;border-radius:6px;">
                   <div style="font-weight:700;margin-bottom:4px;">${esc(r.code ? `${r.code} ${r.label}` : r.label)}</div>
-                  <div style="display:flex;gap:4px;">
-                    <input class="s42-rev-target-inp" data-key="${esc(r.key)}" type="number" value="${r.target ?? ''}" placeholder="Chỉ tiêu ${esc(rep.monthLabel)}" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
-                    <input class="s42-rev-open-inp" data-key="${esc(r.key)}" type="number" value="${r.opening ?? 0}" placeholder="Đầu kì" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
-                  </div>
+                  <input class="s42-rev-target-inp" data-key="${esc(r.key)}" type="number" value="${r.target ?? ''}" placeholder="Chỉ tiêu ${esc(rep.monthLabel)}" style="width:100%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
                 </div>`
               )
               .join('')}
@@ -10052,10 +10023,7 @@ function mountLevel1Assistant(CONFIG) {
               .map(
                 (c) => `<div style="background:#eff6ff;padding:6px 8px;border:1px solid #bfdbfe;border-radius:6px;">
                   <div style="font-weight:700;color:#1d4ed8;margin-bottom:4px;">${esc(c.label)}</div>
-                  <div style="display:flex;gap:4px;">
-                    <input class="s42-rev-cvdv-target" data-key="${esc(c.key)}" type="number" value="${c.target ?? ''}" placeholder="Chỉ tiêu ${esc(rep.monthLabel)}" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
-                    <input class="s42-rev-cvdv-open" data-key="${esc(c.key)}" type="number" value="${c.opening ?? 0}" placeholder="Đầu kì" style="width:50%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
-                  </div>
+                  <input class="s42-rev-cvdv-target" data-key="${esc(c.key)}" type="number" value="${c.target ?? ''}" placeholder="Chỉ tiêu ${esc(rep.monthLabel)}" style="width:100%;padding:4px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11.5px;" />
                 </div>`
               )
               .join('')}
@@ -10067,17 +10035,17 @@ function mountLevel1Assistant(CONFIG) {
       <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <div>
-            <strong style="font-size:14px;">💰 Báo cáo Doanh thu Dịch vụ Phụ tùng Hàng ngày – S42001</strong>
+            <strong style="font-size:14px;">💰 Báo cáo Doanh thu Dịch vụ Phụ tùng ${esc(rep.monthLabel)}/${rep.year} – S42001</strong>
             <div style="font-size:11.5px;color:#475569;margin-top:2px;">
               ${
                 hasDedicatedScan
                   ? `Đã đọc <strong>${rep.matchedWoMtd}</strong> WO quyết toán trong ${esc(rep.monthLabel)} (trong ngày: <strong>${rep.matchedWoDay}</strong> WO${rep.missingLineItemsCount > 0 ? ` • ${rep.missingLineItemsCount} WO chưa tách dòng chi tiết` : ''}).`
-                  : `Bấm <strong>🔄 Lấy doanh thu từ DMS</strong> để tải đủ toàn bộ Lệnh sửa chữa tháng ${rep.month}/${rep.year} &amp; tách chi tiết PT / CLĐ.`
+                  : `Bấm <strong>🔄 Lấy doanh thu từ DMS</strong> để tải toàn bộ Lệnh sửa chữa tháng ${curMonth}/${curYear} &amp; tách chi tiết PT / CLĐ.`
               }
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-            <input id="s42-rev-date" type="date" value="${esc(state.revDate)}" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#fff;" />
+            <input id="s42-rev-date" type="date" min="${esc(monthMinStr)}" max="${esc(monthMaxStr)}" value="${esc(state.revDate)}" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#fff;" />
             <select id="s42-rev-vat" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#fff;">
               <option value="excl_tax" ${state.revVatMode === 'excl_tax' ? 'selected' : ''}>Trước VAT</option>
               <option value="incl_tax" ${state.revVatMode === 'incl_tax' ? 'selected' : ''}>Sau VAT</option>
@@ -10091,8 +10059,8 @@ function mountLevel1Assistant(CONFIG) {
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
           <button class="s42-btn ok s42-copy-inline" data-ta="s42-rev-zalo" type="button">📋 Copy báo cáo Zalo</button>
-          <button class="s42-btn" id="s42-btn-rev-export-xlsx" type="button">📥 Xuất Excel chuẩn mẫu</button>
-          <button class="s42-btn" id="s42-btn-rev-toggle-edit" type="button">${state.revEditTargets ? '✕ Đóng sửa chỉ tiêu' : '✏️ Sửa Chỉ tiêu & Đầu kì'}</button>
+          <button class="s42-btn" id="s42-btn-rev-export-xlsx" type="button">📥 Xuất Excel (${esc(rep.monthLabel)})</button>
+          <button class="s42-btn" id="s42-btn-rev-toggle-edit" type="button">${state.revEditTargets ? '✕ Đóng sửa chỉ tiêu' : `✏️ Sửa Chỉ tiêu ${esc(rep.monthLabel)}`}</button>
           <button class="s42-btn" id="s42-btn-copy-rev-diag" type="button" ${state.lastRevDiagJson ? '' : 'disabled'}>🔍 Copy chẩn đoán API DT</button>
         </div>
       </div>
@@ -10112,8 +10080,6 @@ function mountLevel1Assistant(CONFIG) {
                 <th style="background:#d9ead3;color:#0f172a;text-align:right;">LUỸ KẾ ${esc(rep.monthLabel)}</th>
                 <th style="background:#d9ead3;color:#0f172a;text-align:right;">CHỈ TIÊU ${esc(rep.monthLabel)}</th>
                 <th style="background:#d9ead3;color:#0f172a;text-align:right;">% THỰC HIỆN</th>
-                <th style="background:#d9ead3;color:#0f172a;text-align:right;">LUỸ KẾ ${rep.year}</th>
-                <th style="background:#d9ead3;color:#0f172a;text-align:right;">Đầu kì</th>
               </tr>
             </thead>
             <tbody>
@@ -11003,8 +10969,8 @@ function mountLevel1Assistant(CONFIG) {
           const rep = getCurrentRevenueReport();
           const wb = XLSX.utils.book_new();
           const ws = XLSX.utils.aoa_to_sheet(rep.excelAoA);
-          ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 6 } }];
-          ws['!cols'] = [{ wch: 36 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 14 }, { wch: 18 }, { wch: 18 }];
+          ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 4 } }];
+          ws['!cols'] = [{ wch: 36 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 14 }];
           XLSX.utils.book_append_sheet(wb, ws, 'BaoCaoDoanhThu');
           XLSX.writeFile(wb, `S42001_BaoCaoDoanhThu_${rep.reportDate}.xlsx`);
           toast('Đã xuất file Excel Báo cáo Doanh thu chuẩn mẫu!');

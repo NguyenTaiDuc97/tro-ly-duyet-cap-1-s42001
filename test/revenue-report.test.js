@@ -122,23 +122,22 @@ test('buildDailyRevenueReport computes exact day/MTD/YTD visits, BH/SC/DS/Intern
   // Tổng DT DVPT ngày 07/12 = 2.850.000 + 3.000.000 + 500.000 = 6.350.000; Luỹ kế T.12 = 13.850.000
   assert.equal(byKey.revTotal.day, 6350000);
   assert.equal(byKey.revTotal.mtd, 13850000);
-  assert.equal(byKey.revTotal.ytd, CONFIG.revenueReport.ytdOpening.revTotal + 13850000);
 
-  // Kiểm tra phân biệt chính xác Nguyễn Hoàng Phúc vs Lê Hồ Hồng Phúc
+  // Kiểm tra danh sách CVDV mặc định chỉ gồm 5 bạn đang làm (đã bỏ Hồng Phúc, Dũng, Nam)
+  assert.equal(CONFIG.revenueReport.cvdvPresets.length, 5);
+  assert.ok(!CONFIG.revenueReport.cvdvPresets.some((p) => ['hong_phuc', 'dung', 'nam'].includes(p.key)));
+
   const hoangPhuc = rep.cvdvRows.find((c) => c.key === 'hoang_phuc');
-  const hongPhuc = rep.cvdvRows.find((c) => c.key === 'hong_phuc');
   const duy = rep.cvdvRows.find((c) => c.key === 'duy');
   assert.equal(hoangPhuc.day, 2850000);
   assert.equal(hoangPhuc.mtd, 2850000);
-  assert.equal(hongPhuc.day, 0);
-  assert.equal(hongPhuc.mtd, 7500000);
   assert.equal(duy.day, 3000000);
   assert.equal(duy.label, 'DT CVDV Võ Nguyễn Anh Duy');
 
-  // Tin nhắn Zalo & bảng Excel 7 cột
+  // Tin nhắn Zalo & bảng Excel 5 cột tháng hiện tại
   assert.match(rep.zaloMessage, /NGÀY 07\/12\/2026/);
   assert.doesNotMatch(rep.zaloMessage, /#DIV\/0!/);
-  assert.equal(rep.excelAoA[1].length, 7);
+  assert.equal(rep.excelAoA[1].length, 5);
 });
 
 test('classifyWorkOrderRevenue supports incl_tax vs excl_tax fallback when only totalAmountInclTax is present', () => {

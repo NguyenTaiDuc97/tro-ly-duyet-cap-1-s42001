@@ -636,18 +636,16 @@ export function buildDailyRevenueReport(rawWoList = [], options = {}, config = {
     });
   }
 
-  // Dữ liệu xuất Excel (.xlsx) 7 cột chuẩn y hệt ảnh mẫu
+  // Dữ liệu xuất Excel (.xlsx) 5 cột tập trung tháng hiện tại
   const excelAoA = [
-    [title, '', '', '', '', '', ''],
-    ['XDV XE VINFAST', 'TỔNG PS TRONG NGÀY', `LUỸ KẾ ${monthLabel}`, `CHỈ TIÊU ${monthLabel}`, '% THỰC HIỆN', `LUỸ KẾ ${year}`, 'Đầu kì'],
+    [title, '', '', '', ''],
+    ['XDV XE VINFAST', 'TỔNG PS TRONG NGÀY', `LUỸ KẾ ${monthLabel}`, `CHỈ TIÊU ${monthLabel}`, '% THỰC HIỆN'],
     ...rows.map((r) => [
       r.code ? `${r.code} ${r.label}` : r.label,
       r.day,
       r.mtd,
       r.target ?? '',
       r.pct !== null ? `${r.pct.toFixed(2)}%` : '',
-      r.ytd,
-      r.opening,
     ]),
     ...cvdvRows.map((c) => [
       c.label,
@@ -655,8 +653,6 @@ export function buildDailyRevenueReport(rawWoList = [], options = {}, config = {
       c.mtd,
       c.target ?? '',
       c.pct !== null ? `${c.pct.toFixed(2)}%` : '',
-      c.ytd,
-      c.opening,
     ]),
   ];
 
