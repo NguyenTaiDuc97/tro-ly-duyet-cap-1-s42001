@@ -498,7 +498,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.1</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.2</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -2743,6 +2743,7 @@ export function mountLevel1Assistant(CONFIG) {
             reportDate: state.revDate,
             vatMode: state.revVatMode,
             dateMode: state.revDateMode,
+            cachedWoList: state.lastScan?.rawWoList || [],
             monthlyTargetsOverride: state.revTargetsOverride,
             ytdOpeningOverride: state.revOpeningOverride,
             cvdvPresetsOverride: buildMergedCvdvPresets(),
@@ -2755,6 +2756,10 @@ export function mountLevel1Assistant(CONFIG) {
           if (revRes.sessionExpired) {
             statusEl.textContent = 'Phiên DMS hết hạn (401) — tải lại trang DMS rồi bấm lại nha anh.';
             toast('Phiên DMS đã hết hạn, anh tải lại trang DMS nha!');
+          } else if (revRes.rateLimited) {
+            const r = revRes.report;
+            statusEl.textContent = `DMS tạm giới hạn tốc độ (429) — đã hiển thị ${r.matchedWoDay} WO trong ngày / ${r.matchedWoMtd} WO luỹ kế đã tải được. Đợi ~15 giây bấm lại để tải đủ nếu cần.`;
+            toast(`Đã lấy được ${r.matchedWoMtd} WO trước khi DMS giới hạn tốc độ!`);
           } else {
             const r = revRes.report;
             statusEl.textContent = `Báo cáo Doanh thu ${state.revDate}: ${r.matchedWoDay} WO trong ngày / ${r.matchedWoMtd} WO luỹ kế tháng.`;

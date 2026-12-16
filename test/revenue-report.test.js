@@ -203,3 +203,64 @@ test('scanDailyRevenueData uses strictly GET requests and hydrates detail WOs mi
   assert.equal(byKey.revRepairParts.day, 400000);
   assert.equal(byKey.revTotal.day, 1000000);
 });
+
+test('createDmsClient automatically retries on HTTP 429 and succeeds without crashing', async () => {
+  let attempts = 0;
+  const fakeFetch = async (_url, init) => {
+    assert.equal(init.method, 'GET');
+    attempts += 1;
+    if (attempts < 3) {
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: () => null },
+        text: async () => '{"statusCode":429,"message":"Bạn gửi quá nhiều yêu cầu."}',
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ data: [{ id: 'ok-1' }], total: 1 }),
+    };
+  };
+
+  const client = createDmsClient({ fetchFn: fakeFetch, retry429BaseDelayMs: 5 });
+  const res = await client.get('work-orders', { page: 1, limit: 50 });
+  assert.equal(attempts, 3);
+  assert.equal(res.data.length, 1);
+});
+
+test('scanDailyRevenueData preserves partial WOs cleanly when DMS keeps returning HTTP 429 on later pages', async () => {
+  const fakeFetch = async (url) => {
+    if (url.includes('page=1')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          data: Array.from({ length: 50 }, (_, i) => ({
+            id: `wo-${i + 1}`,
+            workOrderNumber: `S42001-WO-261216-${String(i + 1).padStart(4, '0')}`,
+            status: 'INVOICED',
+            invoicedDate: '2026-12-16T09:00:00',
+            assignedServiceAdvisorName: 'Nguyễn Hoàng Phúc',
+            workOrderLineItems: [{ laborName: 'Bảo dưỡng', billClassification: 'C', amountAfterDiscount: 100000 }],
+          })),
+          total: 200,
+        }),
+      };
+    }
+    return {
+      ok: false,
+      status: 429,
+      headers: { get: () => null },
+      text: async () => '{"statusCode":429,"message":"Too Many Requests"}',
+    };
+  };
+
+  const client = createDmsClient({ fetchFn: fakeFetch, retry429Max: 1, retry429BaseDelayMs: 5 });
+  const res = await scanDailyRevenueData({ client, config: CONFIG, reportDate: '2026-12-16' });
+  assert.equal(res.rateLimited, true);
+  assert.equal(res.report.matchedWoDay, 50, 'Vẫn phải giữ nguyên 50 WO trang 1 đã tải được thay vì crash');
+});
