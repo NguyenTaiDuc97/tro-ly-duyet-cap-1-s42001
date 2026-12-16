@@ -125,10 +125,20 @@ export function extractList(payload) {
   };
 }
 
+function apiSleep(ms) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * Chạy các tác vụ bất đồng bộ với giới hạn song song (mặc định 5, tối đa 6).
+ * Chạy các tác vụ bất đồng bộ với giới hạn song song (mặc định 5, tối đa 6) và tùy chọn giãn nhịp giữa các lần gọi.
  */
-export async function mapWithConcurrency(items, worker, concurrency = DEFAULT_API_CONFIG.maxConcurrency) {
+export async function mapWithConcurrency(
+  items,
+  worker,
+  concurrency = DEFAULT_API_CONFIG.maxConcurrency,
+  delayMs = 0
+) {
   const list = Array.isArray(items) ? items : [];
   if (list.length === 0) return [];
 
@@ -141,6 +151,9 @@ export async function mapWithConcurrency(items, worker, concurrency = DEFAULT_AP
       const current = nextIndex;
       nextIndex += 1;
       results[current] = await worker(list[current], current);
+      if (delayMs > 0 && nextIndex < list.length) {
+        await apiSleep(delayMs);
+      }
     }
   }
 
@@ -171,13 +184,17 @@ function pageFingerprint(items) {
 }
 
 /**
- * Tạo DMS API client chỉ đọc (GET-only).
+ * Tạo DMS API client chỉ đọc (GET-only), có tự động chờ & thử lại khi DMS giới hạn tốc độ (HTTP 429).
  */
 export function createDmsClient(options = {}) {
   const baseUrl = normalizeBaseUrl(options.baseUrl || DEFAULT_API_CONFIG.baseUrl);
   const defaultLimit = Number(options.pageLimit) || DEFAULT_API_CONFIG.pageLimit;
   const maxConcurrency = Math.max(1, Math.min(6, Number(options.maxConcurrency) || DEFAULT_API_CONFIG.maxConcurrency));
+  const isCustomFetch = typeof options.fetchFn === 'function';
   const fetchFn = options.fetchFn || (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  const retry429Max = Number(options.retry429Max ?? 3);
+  const retry429BaseDelayMs = Number(options.retry429BaseDelayMs ?? (isCustomFetch ? 10 : 2500));
+  const defaultPageDelayMs = Number(options.pageDelayMs ?? (isCustomFetch ? 0 : 350));
 
   if (!fetchFn) {
     throw new Error('Không tìm thấy hàm fetch(). Hãy chạy trong trình duyệt hoặc truyền fetchFn khi test.');
@@ -190,49 +207,73 @@ export function createDmsClient(options = {}) {
     }
 
     const url = buildApiUrl(baseUrl, endpoint, query);
-    const response = await fetchFn(url, {
-      method: 'GET',
-      credentials: 'include',
-      headers: {
-        Accept: 'application/json',
-        ...(reqOptions.headers || {}),
-      },
-      signal: reqOptions.signal,
-    });
+    const maxAttempts = 1 + Math.max(0, Number(reqOptions.retry429Max ?? retry429Max));
+    const onRateLimitWait = typeof reqOptions.onRateLimitWait === 'function' ? reqOptions.onRateLimitWait : null;
 
-    if (!response.ok) {
-      let bodyHint = '';
-      try {
-        const text = await response.text();
-        bodyHint = text ? text.slice(0, 180).replace(/\s+/g, ' ') : '';
-      } catch (_) {
-        bodyHint = '';
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const response = await fetchFn(url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          ...(reqOptions.headers || {}),
+        },
+        signal: reqOptions.signal,
+      });
+
+      if (response.status === 429 && attempt < maxAttempts) {
+        let waitMs = retry429BaseDelayMs * Math.pow(2, attempt - 1);
+        const retryAfterRaw =
+          response.headers && typeof response.headers.get === 'function' ? response.headers.get('retry-after') : null;
+        if (retryAfterRaw && /^\d+$/.test(String(retryAfterRaw).trim())) {
+          const parsedSec = Number(String(retryAfterRaw).trim());
+          if (parsedSec > 0 && parsedSec <= 30) {
+            waitMs = isCustomFetch ? Math.min(waitMs, 50) : parsedSec * 1000;
+          }
+        }
+        if (onRateLimitWait) {
+          onRateLimitWait({ endpoint, attempt, maxAttempts: maxAttempts - 1, waitMs });
+        }
+        await apiSleep(waitMs);
+        continue;
       }
-      const err = new Error(`DMS GET ${endpoint} thất bại (HTTP ${response.status})${bodyHint ? `: ${bodyHint}` : ''}`);
-      err.status = response.status;
-      err.endpoint = endpoint;
-      err.url = url;
-      throw err;
-    }
 
-    const contentType = response.headers && typeof response.headers.get === 'function'
-      ? (response.headers.get('content-type') || '')
-      : 'application/json';
+      if (!response.ok) {
+        let bodyHint = '';
+        try {
+          const text = await response.text();
+          bodyHint = text ? text.slice(0, 180).replace(/\s+/g, ' ') : '';
+        } catch (_) {
+          bodyHint = '';
+        }
+        const err = new Error(`DMS GET ${endpoint} thất bại (HTTP ${response.status})${bodyHint ? `: ${bodyHint}` : ''}`);
+        err.status = response.status;
+        err.endpoint = endpoint;
+        err.url = url;
+        throw err;
+      }
 
-    if (contentType.includes('application/json') || typeof response.json === 'function') {
-      return response.json();
+      const contentType = response.headers && typeof response.headers.get === 'function'
+        ? (response.headers.get('content-type') || '')
+        : 'application/json';
+
+      if (contentType.includes('application/json') || typeof response.json === 'function') {
+        return response.json();
+      }
+      return response.text();
     }
-    return response.text();
   }
 
   /**
-   * Phân trang toàn bộ danh sách cho tới khi hết dữ liệu.
-   * Có callback `shouldStop({ items, page, lastPageItems })` để Bước 0 dừng sớm khi đã gom đủ mẫu.
+   * Phân trang toàn bộ danh sách cho tới khi hết dữ liệu, có giãn nhịp chống HTTP 429
+   * và hỗ trợ trả về phần dữ liệu đã đọc được nếu DMS vẫn chặn 429 sau các lần thử lại.
    */
   async function getAllPages(endpoint, query = {}, opts = {}) {
     const limit = Number(opts.limit || query.limit || defaultLimit);
     const startPage = Number(opts.startPage || 1);
     const maxPages = opts.maxPages === undefined ? Infinity : Number(opts.maxPages);
+    const pageDelayMs = Number(opts.pageDelayMs ?? defaultPageDelayMs);
+    const stopOnRateLimit = Boolean(opts.stopOnRateLimit);
     const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
     const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : null;
 
@@ -241,9 +282,22 @@ export function createDmsClient(options = {}) {
     let prevFingerprint = null;
     let lastMeta = null;
     let firstRawPayload = null;
+    let rateLimited = false;
 
     while (page - startPage < maxPages) {
-      const payload = await get(endpoint, { ...query, page, limit }, opts);
+      if (page > startPage && pageDelayMs > 0) {
+        await apiSleep(pageDelayMs);
+      }
+      let payload;
+      try {
+        payload = await get(endpoint, { ...query, page, limit }, opts);
+      } catch (err) {
+        if (err?.status === 429 && stopOnRateLimit && allItems.length > 0) {
+          rateLimited = true;
+          break;
+        }
+        throw err;
+      }
       if (page === startPage) firstRawPayload = payload;
 
       const parsed = extractList(payload);
@@ -279,6 +333,7 @@ export function createDmsClient(options = {}) {
       pagesFetched: page - startPage + (allItems.length > 0 ? 1 : 0),
       lastMeta,
       firstRawPayload,
+      rateLimited,
     };
   }
 
@@ -287,7 +342,8 @@ export function createDmsClient(options = {}) {
     maxConcurrency,
     get,
     getAllPages,
-    mapWithConcurrency: (items, worker, limit = maxConcurrency) => mapWithConcurrency(items, worker, limit),
+    mapWithConcurrency: (items, worker, limit = maxConcurrency, delayMs = 0) =>
+      mapWithConcurrency(items, worker, limit, delayMs),
 
     // Endpoints DMS đã xác nhận
     getWarrantyClaimsPage: (query = {}) => get('warranty/claims', { limit: defaultLimit, ...query }),

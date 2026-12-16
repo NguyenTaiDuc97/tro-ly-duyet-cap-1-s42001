@@ -466,54 +466,93 @@ export async function scanPartsOrders(options = {}) {
  */
 export async function scanDailyRevenueData(options = {}) {
   const config = options.config || {};
+  const pageLimit = Number(config?.api?.pageLimit || 50);
+  const isMockFetch = typeof options.fetchFn === 'function' || Boolean(options.client);
   const client = options.client || createDmsClient({
     baseUrl: config?.api?.baseUrl,
-    pageLimit: config?.api?.pageLimit || 50,
-    maxConcurrency: Math.min(4, config?.api?.maxConcurrency || 4),
+    pageLimit,
+    maxConcurrency: 2,
     fetchFn: options.fetchFn,
   });
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const reportDate = options.reportDate || new Date().toISOString().slice(0, 10);
   const mMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(reportDate);
-  const monthStart = mMatch ? new Date(Number(mMatch[1]), Number(mMatch[2]) - 1, 1) : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+  const monthStart = mMatch
+    ? new Date(Number(mMatch[1]), Number(mMatch[2]) - 1, 1)
+    : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
   // Lùi thêm 5 ngày phòng trường hợp WO mở cuối tháng trước nhưng quyết toán trong tháng này
   const safeCutoff = new Date(monthStart.getTime() - 5 * 24 * 60 * 60 * 1000);
-  const maxPages = Number(options.maxPages || config?.revenueReport?.woScanMaxPages || 20);
+  const maxPages = Number(options.maxPages || config?.revenueReport?.woScanMaxPages || 16);
 
-  onProgress('Đang tải danh sách Lệnh sửa chữa (WO) trong tháng từ DMS...');
+  // Tận dụng lại danh sách WO đã tải ở lần Quét toàn xưởng để tránh gọi trùng trang 1..4 gây HTTP 429
+  const cachedWos = Array.isArray(options.cachedWoList) ? options.cachedWoList : [];
+  const rawWoList = [...cachedWos];
+  const seenWoIds = new Set(rawWoList.map((w) => String(getRecordId(w) || w.workOrderNumber || '')).filter(Boolean));
+  const startPage = cachedWos.length >= pageLimit ? Math.floor(cachedWos.length / pageLimit) + 1 : 1;
+
+  // Kiểm tra xem cache đã đủ phủ qua đầu tháng chưa
+  let cacheAlreadyCoversMonth = false;
+  if (cachedWos.length >= pageLimit) {
+    const tail = cachedWos.slice(-pageLimit);
+    const tailHasRecent = tail.some((wo) => {
+      const dt = toDateOrNull(pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt']));
+      return !dt || dt >= safeCutoff;
+    });
+    if (!tailHasRecent) cacheAlreadyCoversMonth = true;
+  }
+
   let consecutiveOldPages = 0;
-  let rawWoList = [];
   let sessionExpired = false;
+  let rateLimited = false;
 
-  try {
-    const woPages = await client.getAllWorkOrders(
-      {},
-      {
-        maxPages,
-        onProgress: ({ page, totalCollected }) =>
-          onProgress(`Doanh thu: đã đọc trang ${page} (${totalCollected} WO)...`),
-        shouldStop: ({ lastPageItems }) => {
-          if (!Array.isArray(lastPageItems) || lastPageItems.length === 0) return true;
-          let hasRecent = false;
-          for (const wo of lastPageItems) {
-            const dt = toDateOrNull(
-              pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt'])
-            );
-            if (!dt || dt >= safeCutoff) {
-              hasRecent = true;
-              break;
-            }
-          }
-          if (!hasRecent) consecutiveOldPages += 1;
-          else consecutiveOldPages = 0;
-          return consecutiveOldPages >= 2;
-        },
-      }
+  if (!cacheAlreadyCoversMonth && startPage <= maxPages) {
+    onProgress(
+      cachedWos.length > 0
+        ? `Dùng sẵn ${cachedWos.length} WO từ bộ nhớ, tải tiếp từ trang ${startPage}...`
+        : 'Đang tải danh sách Lệnh sửa chữa (WO) trong tháng từ DMS...'
     );
-    rawWoList = woPages.items || [];
-  } catch (err) {
-    if (err?.status === 401) sessionExpired = true;
-    else throw err;
+    try {
+      const woPages = await client.getAllWorkOrders(
+        {},
+        {
+          startPage,
+          maxPages: Math.max(1, maxPages - startPage + 1),
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 500),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429), tự chờ ${Math.ceil(waitMs / 1000)}s rồi tải tiếp (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Doanh thu: đã đọc trang ${page} (${cachedWos.length + totalCollected} WO)...`),
+          shouldStop: ({ lastPageItems }) => {
+            if (!Array.isArray(lastPageItems) || lastPageItems.length === 0) return true;
+            let hasRecent = false;
+            for (const wo of lastPageItems) {
+              const dt = toDateOrNull(
+                pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt'])
+              );
+              if (!dt || dt >= safeCutoff) {
+                hasRecent = true;
+                break;
+              }
+            }
+            if (!hasRecent) consecutiveOldPages += 1;
+            else consecutiveOldPages = 0;
+            return consecutiveOldPages >= 2;
+          },
+        }
+      );
+      if (woPages.rateLimited) rateLimited = true;
+      for (const item of woPages.items || []) {
+        const key = String(getRecordId(item) || item.workOrderNumber || '');
+        if (key && seenWoIds.has(key)) continue;
+        if (key) seenWoIds.add(key);
+        rawWoList.push(item);
+      }
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+      else if (rawWoList.length === 0) throw err;
+    }
   }
 
   // Lọc các WO có khả năng thuộc tháng báo cáo để làm giàu chi tiết (tách PT vs CLĐ, BH/SC/ĐS)
@@ -527,26 +566,36 @@ export async function scanDailyRevenueData(options = {}) {
     return ym === monthPrefix;
   });
 
-  // Kiểm tra xem danh sách WO đã có sẵn lineItems/partLineItems chưa; nếu chưa thì đọc detail (tối đa 150 WO trong tháng, dừng ngay nếu 401)
-  const needDetail = monthCandidates.filter((wo) => {
-    const hasLabor = Array.isArray(wo.lineItems) && wo.lineItems.length > 0;
-    const hasWorkLabor = Array.isArray(wo.workOrderLineItems) && wo.workOrderLineItems.length > 0;
-    const hasParts = Array.isArray(wo.partLineItems) && wo.partLineItems.length > 0;
-    return !hasLabor && !hasWorkLabor && !hasParts && Boolean(getRecordId(wo));
-  });
+  // Ưu tiên làm giàu chi tiết các WO của ĐÚNG NGÀY BÁO CÁO trước, sau đó mới tới các ngày khác trong tháng
+  const needDetail = monthCandidates
+    .filter((wo) => {
+      const hasLabor = Array.isArray(wo.lineItems) && wo.lineItems.length > 0;
+      const hasWorkLabor = Array.isArray(wo.workOrderLineItems) && wo.workOrderLineItems.length > 0;
+      const hasParts = Array.isArray(wo.partLineItems) && wo.partLineItems.length > 0;
+      return !hasLabor && !hasWorkLabor && !hasParts && Boolean(getRecordId(wo));
+    })
+    .sort((a, b) => {
+      const da = toDateOrNull(pickFirst(a, ['invoicedDate', 'serviceEndTime', 'updatedAt']));
+      const db = toDateOrNull(pickFirst(b, ['invoicedDate', 'serviceEndTime', 'updatedAt']));
+      const ya = da ? `${da.getFullYear()}-${String(da.getMonth() + 1).padStart(2, '0')}-${String(da.getDate()).padStart(2, '0')}` : '';
+      const yb = db ? `${db.getFullYear()}-${String(db.getMonth() + 1).padStart(2, '0')}-${String(db.getDate()).padStart(2, '0')}` : '';
+      if (ya === reportDate && yb !== reportDate) return -1;
+      if (yb === reportDate && ya !== reportDate) return 1;
+      return yb.localeCompare(ya);
+    });
 
   const detailById = new Map();
   let sampleDetailRec = null;
-  if (needDetail.length > 0 && !sessionExpired && options.hydrateDetails !== false) {
-    const hydrateList = needDetail.slice(0, 150);
-    onProgress(`Đang đọc chi tiết ${hydrateList.length} WO trong tháng để tách Phụ tùng / CLĐ & BH / SC / ĐS...`);
+  if (needDetail.length > 0 && !sessionExpired && !rateLimited && options.hydrateDetails !== false) {
+    const hydrateList = needDetail.slice(0, 120);
+    onProgress(`Đang tách chi tiết PT / CLĐ cho ${hydrateList.length} WO (chế độ êm chống 429)...`);
     await client.mapWithConcurrency(
       hydrateList,
       async (wo, idx) => {
-        if (sessionExpired) return;
+        if (sessionExpired || rateLimited) return;
         const id = getRecordId(wo);
         if (!id) return;
-        if ((idx + 1) % 10 === 0 || idx === hydrateList.length - 1) {
+        if ((idx + 1) % 5 === 0 || idx === hydrateList.length - 1) {
           onProgress(`Đang tách doanh thu chi tiết WO (${idx + 1}/${hydrateList.length})...`);
         }
         try {
@@ -557,9 +606,11 @@ export async function scanDailyRevenueData(options = {}) {
           }
         } catch (err) {
           if (err?.status === 401) sessionExpired = true;
+          else if (err?.status === 429) rateLimited = true;
         }
       },
-      4
+      2,
+      isMockFetch ? 0 : 350
     );
   }
 
@@ -586,9 +637,11 @@ export async function scanDailyRevenueData(options = {}) {
     dealerCode: config?.dealer?.code || 'S42001',
     reportDate,
     totalScannedWos: rawWoList.length,
+    reusedCachedWos: cachedWos.length,
     monthCandidateCount: monthCandidates.length,
     hydratedDetailCount: detailById.size,
     sessionExpired,
+    rateLimited,
     woListSampleSchema: monthCandidates.length > 0 ? buildSchemaTree(monthCandidates.slice(0, 3)) : null,
     woDetailSampleSchema: sampleDetailRec ? buildSchemaTree([sampleDetailRec]) : null,
   };
@@ -596,6 +649,7 @@ export async function scanDailyRevenueData(options = {}) {
   return {
     scannedAt: new Date().toISOString(),
     sessionExpired,
+    rateLimited,
     enrichedWos,
     report,
     diagnosticJson,
