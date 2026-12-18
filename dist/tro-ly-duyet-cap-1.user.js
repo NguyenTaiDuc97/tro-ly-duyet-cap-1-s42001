@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.6.2
-// @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Báo cáo Doanh thu hàng ngày mẫu S42001, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng Thường/VOR/Urgent VOR, săn WO/WCS, kho WC-13 & KPI CVDV.
+// @version      1.6.3
+// @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Dò WO hạng mục W đã quyết toán chưa úp WC, Báo cáo Doanh thu hàng ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng VOR, săn WCS, kho WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
 // @grant        GM_xmlhttpRequest
@@ -230,9 +230,10 @@ const CONFIG = {
   },
   "opsControl": {
     "woScanMaxPages": 4,
-    "woMissingWcLookbackDays": 14,
-    "woMissingWcWarnDays": 2,
+    "woMissingWcLookbackDays": 30,
+    "woMissingWcWarnDays": 0,
     "woMissingWcUrgentRemainingDays": 2,
+    "woMissingWcMaxHydrate": 100,
     "woAgingWarnDays": 3,
     "woAgingRedDays": 5,
     "woAgingCriticalDays": 10,
@@ -4932,34 +4933,229 @@ function analyzeReturnedWatchlist(rawWcList = [], rawWtList = [], config = {}, n
     zaloByCvdv,
   };
 }
+function isWoSettled(raw) {
+  const s = String(raw?.status || raw?.workOrderStatus || '').toUpperCase();
+  if (/(CANCEL|VOID|DELETED|HỦY)/i.test(s)) {
+    return { isSettled: false, isStrictlyInvoiced: false, cancelled: true, closed: true, settledAt: null, label: 'Đã hủy' };
+  }
+
+  const invDt = toDateOrNull(pickFirst(raw, ['invoicedDate', 'invoiceDate', 'settledAt', 'paidAt', 'settlementDate']));
+  const endDt = toDateOrNull(pickFirst(raw, ['serviceEndTime', 'completedAt', 'closedAt']));
+
+  const isInvoicedStatus = /(INVOICED|SETTLED|PAID|QUYẾT TOÁN|ĐÃ QUYẾT TOÁN|XUẤT HÓA ĐƠN)/i.test(s);
+  const isClosedStatus = /(CLOSED|COMPLETED|FINISHED|DONE|ĐÓNG|HOÀN THÀNH)/i.test(s);
+
+  if (invDt || isInvoicedStatus) {
+    return {
+      isSettled: true,
+      isStrictlyInvoiced: true,
+      cancelled: false,
+      closed: true,
+      settledAt: invDt || endDt || toDateOrNull(raw?.updatedAt),
+      label: 'Đã quyết toán',
+    };
+  }
+
+  if (isClosedStatus) {
+    return {
+      isSettled: true,
+      isStrictlyInvoiced: false,
+      cancelled: false,
+      closed: true,
+      settledAt: endDt || toDateOrNull(raw?.updatedAt),
+      label: 'Đã hoàn thành / đóng lệnh',
+    };
+  }
+
+  return {
+    isSettled: false,
+    isStrictlyInvoiced: false,
+    cancelled: false,
+    closed: false,
+    settledAt: null,
+    label: s || 'Đang mở',
+  };
+}
 
 function isWoClosedOrCancelled(raw) {
-  const s = String(raw?.status || raw?.workOrderStatus || '').toUpperCase();
-  if (/(CANCEL|VOID|DELETED|HỦY)/i.test(s)) return { closed: true, cancelled: true };
-  if (/(CLOSED|COMPLETED|INVOICED|SETTLED|FINISHED|DONE|ĐÓNG|HOÀN THÀNH|QUYẾT TOÁN)/i.test(s)) {
-    return { closed: true, cancelled: false };
+  const info = isWoSettled(raw);
+  return { closed: info.closed, cancelled: info.cancelled };
+}
+function hasWoLineItemDetails(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  const arrayKeys = [
+    'lineItems',
+    'workOrderLineItems',
+    'partLineItems',
+    'laborItems',
+    'parts',
+    'services',
+    'materialItems',
+    'spareParts',
+    'jobs',
+  ];
+  return arrayKeys.some((k) => Array.isArray(raw[k]) && raw[k].length > 0);
+}
+
+function opsIsBillClassWarranty(bcRaw) {
+  const bc = String(bcRaw || '').trim().toUpperCase();
+  if (!bc) return false;
+  if (
+    bc === 'W' ||
+    bc === 'WARRANTY' ||
+    bc === 'CAMPAIGN' ||
+    bc === 'RECALL' ||
+    bc === 'BẢO HÀNH' ||
+    bc === 'BAO HANH' ||
+    bc === 'GOODWILL'
+  ) {
+    return true;
   }
-  if (raw?.invoicedDate) return { closed: true, cancelled: false };
-  return { closed: false, cancelled: false };
+  if (/^W[\s\-_/:(]/.test(bc)) return true;
+  return false;
+}
+
+/**
+ * Trích xuất chính xác các dòng hạng mục W (Bảo hành / Chiến dịch) trong chi tiết WO
+ * (gồm cả Công lao động & Phụ tùng).
+ */
+function extractWoWarrantyWItems(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      hasWItems: false,
+      hasLineDetails: false,
+      wItems: [],
+      wCount: 0,
+      wTotalAmount: 0,
+      wSummary: '',
+      isCampaign: false,
+      matchedBy: 'NONE',
+    };
+  }
+
+  const laborSources = [
+    ...(Array.isArray(raw.workOrderLineItems) ? raw.workOrderLineItems : []),
+    ...(Array.isArray(raw.lineItems) ? raw.lineItems : []),
+    ...(Array.isArray(raw.laborItems) ? raw.laborItems : []),
+    ...(Array.isArray(raw.services) ? raw.services : []),
+    ...(Array.isArray(raw.jobs) ? raw.jobs : []),
+  ];
+  const partSources = [
+    ...(Array.isArray(raw.partLineItems) ? raw.partLineItems : []),
+    ...(Array.isArray(raw.parts) ? raw.parts : []),
+    ...(Array.isArray(raw.materialItems) ? raw.materialItems : []),
+    ...(Array.isArray(raw.spareParts) ? raw.spareParts : []),
+  ];
+
+  const hasLineDetails = laborSources.length > 0 || partSources.length > 0;
+  const wItems = [];
+  const seenKeys = new Set();
+  let isCampaign = false;
+
+  const inspectList = (list, kind) => {
+    for (const li of list) {
+      if (!li || typeof li !== 'object') continue;
+      const st = String(li.status || li.lineStatus || '').toUpperCase();
+      if (/(CANCEL|VOID|DELETED|REJECT|HỦY)/i.test(st)) continue;
+
+      const bcRaw = pickFirst(li, [
+        'billClassification',
+        'billingClassification',
+        'billType',
+        'paymentType',
+        'payType',
+        'chargeType',
+        'billingType',
+        'payerType',
+        'accountType',
+        'claimType',
+        'warrantyType',
+      ]);
+      const bc = String(bcRaw || '').trim().toUpperCase();
+      const hasCampaign = Array.isArray(li.campaigns) && li.campaigns.length > 0;
+      const isW = opsIsBillClassWarranty(bc) || hasCampaign || li.isWarranty === true || li.isWarrantyItem === true;
+      if (!isW) continue;
+
+      const code = String(
+        pickFirst(li, kind === 'PT' ? ['partCode', 'productCode', 'code', 'sku'] : ['laborCode', 'serviceCode', 'code']) || ''
+      ).trim();
+      const name = String(
+        pickFirst(
+          li,
+          kind === 'PT'
+            ? ['partName', 'productName', 'name', 'description']
+            : ['laborName', 'serviceName', 'name', 'description', 'pscName']
+        ) || ''
+      ).trim();
+      const dedupeKey = `${kind}:${li.id || ''}:${code.toUpperCase()}:${name.toLowerCase()}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const campaignNumber = hasCampaign
+        ? String(li.campaigns[0]?.campaignNumber || li.campaigns[0]?.code || 'FAM').trim()
+        : '';
+      if (hasCampaign || bc === 'CAMPAIGN' || bc === 'RECALL') isCampaign = true;
+
+      const amount =
+        toNumberOrNull(
+          pickFirst(li, [
+            'amountInclTax',
+            'totalInclTax',
+            'totalAmountInclTax',
+            'amountAfterDiscount',
+            'amountExclTax',
+            'totalAmount',
+            'amount',
+          ])
+        ) || 0;
+
+      wItems.push({
+        kind,
+        code,
+        name: name || code || (kind === 'PT' ? 'Phụ tùng bảo hành' : 'Công việc bảo hành'),
+        billClassification: bc || (hasCampaign ? 'W (Chiến dịch)' : 'W'),
+        campaignNumber,
+        amount,
+      });
+    }
+  };
+
+  inspectList(laborSources, 'CLĐ');
+  inspectList(partSources, 'PT');
+
+  const wTotalAmount = wItems.reduce((sum, x) => sum + (Number(x.amount) || 0), 0);
+  const previewNames = wItems
+    .slice(0, 2)
+    .map((x) => `${x.kind === 'PT' ? '[PT] ' : ''}${x.name}`)
+    .join('; ');
+  const extraCount = wItems.length > 2 ? ` (+${wItems.length - 2} mục)` : '';
+  const wSummary = wItems.length > 0 ? `${wItems.length} hạng mục W: ${previewNames}${extraCount}` : '';
+
+  return {
+    hasWItems: wItems.length > 0,
+    hasLineDetails,
+    wItems,
+    wCount: wItems.length,
+    wTotalAmount,
+    wSummary,
+    isCampaign,
+    matchedBy: wItems.length > 0 ? 'LINE_ITEM_W' : 'NONE',
+  };
 }
 
 function detectWoWarrantyIndicator(raw) {
-  const lineItems = [
-    ...(Array.isArray(raw?.lineItems) ? raw.lineItems : []),
-    ...(Array.isArray(raw?.workOrderLineItems) ? raw.workOrderLineItems : []),
-    ...(Array.isArray(raw?.partLineItems) ? raw.partLineItems : []),
-    ...(Array.isArray(raw?.laborItems) ? raw.laborItems : []),
-    ...(Array.isArray(raw?.parts) ? raw.parts : []),
-  ];
+  const wInfo = extractWoWarrantyWItems(raw);
+  if (wInfo.hasWItems) {
+    const firstCamp = wInfo.wItems.find((x) => x.campaignNumber);
+    const label = wInfo.isCampaign
+      ? `Chiến dịch (${firstCamp?.campaignNumber || 'FAM'}) • ${wInfo.wCount} mục W`
+      : `Hạng mục W (${wInfo.wCount} mục)`;
+    return { isWarranty: true, label, wInfo, matchedBy: 'LINE_ITEM_W' };
+  }
 
-  for (const li of lineItems) {
-    const bc = String(li?.billClassification || li?.paymentType || li?.payType || li?.chargeType || '').trim().toUpperCase();
-    if (bc === 'W' || bc === 'WARRANTY' || bc === 'CAMPAIGN' || bc === 'RECALL' || bc === 'BẢO HÀNH') {
-      return { isWarranty: true, label: bc === 'CAMPAIGN' || bc === 'RECALL' ? 'Chiến dịch' : 'Hạng mục W (Bảo hành)' };
-    }
-    if (Array.isArray(li?.campaigns) && li.campaigns.length > 0) {
-      return { isWarranty: true, label: `Chiến dịch (${li.campaigns[0]?.campaignNumber || 'FAM'})` };
-    }
+  // Nếu đã có đầy đủ chi tiết dòng mà KHÔNG có bất kỳ dòng nào phân loại W -> không báo nhầm từ tiêu đề
+  if (wInfo.hasLineDetails) {
+    return { isWarranty: false, label: '', wInfo, matchedBy: 'NONE' };
   }
 
   const metaText = [
@@ -4975,15 +5171,20 @@ function detectWoWarrantyIndicator(raw) {
     .filter(Boolean)
     .join(' ');
 
-  if (/(warranty|bảo hành|campaign|chiến dịch|recall|fam)/i.test(metaText) || String(raw?.billClassification || '').toUpperCase() === 'W') {
-    return { isWarranty: true, label: /campaign|chiến dịch|recall|fam/i.test(metaText) ? 'Chiến dịch' : 'Lệnh Bảo hành' };
+  if (/(warranty|bảo hành|campaign|chiến dịch|recall|fam)/i.test(metaText) || opsIsBillClassWarranty(raw?.billClassification)) {
+    return {
+      isWarranty: true,
+      label: /campaign|chiến dịch|recall|fam/i.test(metaText) ? 'Chiến dịch (tiêu đề WO)' : 'Lệnh Bảo hành (chưa tải dòng W)',
+      wInfo,
+      matchedBy: 'WO_HEADER',
+    };
   }
 
   if (raw?.isWarranty === true || raw?.hasWarranty === true) {
-    return { isWarranty: true, label: 'Lệnh Bảo hành' };
+    return { isWarranty: true, label: 'Lệnh Bảo hành (chưa tải dòng W)', wInfo, matchedBy: 'WO_HEADER' };
   }
 
-  return { isWarranty: false, label: '' };
+  return { isWarranty: false, label: '', wInfo, matchedBy: 'NONE' };
 }
 
 function classifyWoAgingReason(raw) {
@@ -5016,33 +5217,150 @@ function classifyWoAgingReason(raw) {
 }
 
 /**
- * 1B. Săn WO bảo hành đã hoàn thành nhưng QUÊN TẠO WC (trước hạn 7 ngày WC-02)
+ * Tạo danh sách tin nhắn Zalo gom theo HỌ TÊN ĐẦY ĐỦ từng CVDV nhắc úp hồ sơ WC
+ * cho các lệnh WO có hạng mục W đã quyết toán.
+ */
+function buildMissingWcZaloGroups(missingWcAlerts = []) {
+  const byCvdv = new Map();
+  for (const m of missingWcAlerts || []) {
+    const name = m.cvdvFullName || MISSING_DATA_LABEL;
+    if (!byCvdv.has(name)) byCvdv.set(name, []);
+    byCvdv.get(name).push(m);
+  }
+
+  const groups = [];
+  for (const [cvdvFullName, list] of byCvdv.entries()) {
+    const lines = [];
+    if (cvdvFullName === MISSING_DATA_LABEL) {
+      lines.push(`Có ${list.length} lệnh WO hạng mục W đã quyết toán nhưng chưa úp WC (chưa rõ tên CVDV, anh em check lại giúp a nha):`);
+    } else {
+      lines.push(`${cvdvFullName} ơi, mấy lệnh WO bảo hành (hạng mục W) này đã quyết toán rồi mà chưa thấy úp hồ sơ WC lên duyệt, làm sớm dùm a kẻo quá hạn 7 ngày nha:`);
+    }
+
+    list.forEach((m, idx) => {
+      const dlTxt =
+        m.remainingDays < 0
+          ? `đã quá hạn 7 ngày mất ${Math.abs(m.remainingDays)} ngày rồi`
+          : m.remainingDays === 0
+          ? 'hôm nay là hạn chót 7 ngày rồi'
+          : `còn ${m.remainingDays} ngày trước hạn 7 ngày (hạn ${opsFmtDateShort(m.deadlineDate)})`;
+      const wcStateTxt =
+        m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+          ? `mới tạo WC nháp (${m.draftWcNumber || 'DRAFT'}) chưa bấm nộp lên duyệt`
+          : 'chưa tạo hồ sơ WC trên DMS';
+      const itemTxt = m.wSummary ? ` • ${m.wSummary}` : ` • ${m.warrantyLabel}`;
+      const settledTxt = m.settledAt ? `quyết toán ${opsFmtDateShort(m.settledAt)}` : `xong ${m.daysSinceCompleted} ngày trước`;
+      lines.push(`${idx + 1}. ${m.workOrderNumber} (${m.licensePlate}): ${settledTxt}${itemTxt} — ${wcStateTxt}, ${dlTxt}.`);
+    });
+
+    lines.push('Úp xong nhắn a vào kiểm duyệt liền nha!');
+    groups.push({
+      cvdvFullName,
+      count: list.length,
+      overdueCount: list.filter((x) => x.remainingDays < 0).length,
+      draftCount: list.filter((x) => x.wcUploadStatus === 'DRAFT_NOT_SUBMITTED').length,
+      zaloMessage: lines.join('\n'),
+    });
+  }
+
+  return groups;
+}
+
+/**
+ * Xuất bảng TSV để copy dán trực tiếp Excel / Google Sheet cho danh sách WO quyết toán thiếu WC.
+ */
+function buildMissingWcTsv(missingWcAlerts = []) {
+  const headers = [
+    'STT',
+    'Mã WO',
+    'Biển số',
+    'VIN',
+    'CVDV (họ tên đầy đủ)',
+    'Trạng thái WO',
+    'Ngày quyết toán',
+    'Số hạng mục W',
+    'Chi tiết hạng mục W',
+    'Giá trị W ước tính',
+    'Trạng thái WC',
+    'Hạn nộp 7 ngày',
+    'Còn lại (ngày)',
+  ];
+  const sanitize = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+  const rows = [headers.join('\t')];
+  (missingWcAlerts || []).forEach((m, idx) => {
+    const wcStatusLabel =
+      m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+        ? `Mới tạo nháp (${m.draftWcNumber || 'DRAFT'})`
+        : 'Chưa tạo WC';
+    rows.push(
+      [
+        idx + 1,
+        m.workOrderNumber,
+        m.licensePlate,
+        m.vin,
+        m.cvdvFullName,
+        m.settledLabel || m.woStatus || '',
+        opsFmtDateFull(m.settledAt || m.completedAt),
+        m.wCount || 0,
+        m.wSummary || m.warrantyLabel || '',
+        m.wTotalAmount ? Math.round(m.wTotalAmount) : '',
+        wcStatusLabel,
+        opsFmtDateFull(m.deadlineDate),
+        m.remainingDays,
+      ]
+        .map(sanitize)
+        .join('\t')
+    );
+  });
+  return rows.join('\n');
+}
+
+/**
+ * 1B. Săn WO có hạng mục W (bảo hành) trạng thái đã quyết toán / hoàn thành
+ * nhưng CHƯA úp hồ sơ bảo hành lên WC (hoặc mới để bản nháp DRAFT, trước hạn 7 ngày WC-02)
  * & Liệt kê xe nằm xưởng lâu ngày (WIP Aging).
  */
-function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowInput = new Date()) {
+function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowInput = new Date(), options = {}) {
   const now = toDateOrNull(nowInput) || new Date();
   const firstSubmitDays = Number(config?.wc?.deadlines?.firstSubmitDays ?? 7);
-  const lookbackDays = Number(config?.opsControl?.woMissingWcLookbackDays ?? 14);
-  const missingWarnDays = Number(config?.opsControl?.woMissingWcWarnDays ?? 2);
+  const lookbackDays = Number(options.lookbackDays ?? config?.opsControl?.woMissingWcLookbackDays ?? 30);
+  const missingWarnDays = Number(options.minDays ?? config?.opsControl?.woMissingWcWarnDays ?? 0);
   const missingUrgentRemaining = Number(config?.opsControl?.woMissingWcUrgentRemainingDays ?? 2);
   const agingWarnDays = Number(config?.opsControl?.woAgingWarnDays ?? 3);
   const agingRedDays = Number(config?.opsControl?.woAgingRedDays ?? 5);
   const agingCriticalDays = Number(config?.opsControl?.woAgingCriticalDays ?? 10);
+  const strictlyInvoicedOnly = Boolean(options.settledOnly);
 
-  // Tập các WO đã có đề xuất WC (không tính WC đã CANCELLED)
-  const linkedWoNumbers = new Set();
-  const linkedWoIds = new Set();
+  // Tách rõ: WO đã nộp WC thật (không tính CANCELLED và không tính DRAFT) vs WO chỉ mới tạo bản nháp DRAFT
+  const submittedWoNumbers = new Set();
+  const submittedWoIds = new Set();
+  const draftWcByWoNumber = new Map();
+  const draftWcByWoId = new Map();
+
   for (const wc of rawWcList || []) {
     const st = String(wc?.status || '').toUpperCase();
-    if (/CANCELLED/i.test(st)) continue;
+    if (/CANCELLED|VOID|DELETED/i.test(st)) continue;
     const woNo = pickFirst(wc, ['workOrderNumber', 'woNumber']);
     const woId = pickFirst(wc, ['workOrderId', 'woId']);
-    if (woNo) linkedWoNumbers.add(String(woNo).trim().toUpperCase());
-    if (woId) linkedWoIds.add(String(woId).trim());
+    const isDraft = /^DRAFT$/i.test(st) || /NHÁP/i.test(st);
+    if (isDraft) {
+      if (woNo && !draftWcByWoNumber.has(String(woNo).trim().toUpperCase())) {
+        draftWcByWoNumber.set(String(woNo).trim().toUpperCase(), wc);
+      }
+      if (woId && !draftWcByWoId.has(String(woId).trim())) {
+        draftWcByWoId.set(String(woId).trim(), wc);
+      }
+      continue;
+    }
+    if (woNo) submittedWoNumbers.add(String(woNo).trim().toUpperCase());
+    if (woId) submittedWoIds.add(String(woId).trim());
   }
 
   const missingWcAlerts = [];
   const agingWos = [];
+  let hydratedWoCount = 0;
+  let settledWoCheckedCount = 0;
+  let unhydratedSettledCount = 0;
 
   for (const wo of rawWoList || []) {
     if (!wo || typeof wo !== 'object') continue;
@@ -5052,34 +5370,66 @@ function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowIn
     const vin = String(pickFirst(wo, ['vin', 'vehicleVin']) || '').trim();
     const cvdvFullName = extractCvdvName(wo, 'WO');
     const status = String(wo.status || wo.workOrderStatus || '').toUpperCase();
-    const { closed, cancelled } = isWoClosedOrCancelled(wo);
-    if (cancelled) continue;
+    const settledInfo = isWoSettled(wo);
+    if (settledInfo.cancelled) continue;
+
+    const lineLoaded = hasWoLineItemDetails(wo);
+    if (lineLoaded) hydratedWoCount += 1;
 
     const openedAt = toDateOrNull(pickFirst(wo, ['repairOrderOpenedAt', 'openedAt', 'createdAt']));
-    const completedAt = toDateOrNull(pickFirst(wo, ['serviceEndTime', 'invoicedDate', 'completedAt', 'closedAt']));
-    const hasLinkedWc =
-      (woNumber && linkedWoNumbers.has(woNumber.toUpperCase())) ||
-      (woId && linkedWoIds.has(woId));
+    const completedAt = settledInfo.settledAt || toDateOrNull(pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'completedAt', 'closedAt']));
+    const hasSubmittedWc =
+      (woNumber && submittedWoNumbers.has(woNumber.toUpperCase())) ||
+      (woId && submittedWoIds.has(woId));
+    const draftWc =
+      (!hasSubmittedWc && woNumber ? draftWcByWoNumber.get(woNumber.toUpperCase()) : null) ||
+      (!hasSubmittedWc && woId ? draftWcByWoId.get(woId) : null) ||
+      null;
 
-    // (1) Săn WO bảo hành đã hoàn thành mà quên lên WC
+    const isEligibleSettled = strictlyInvoicedOnly ? settledInfo.isStrictlyInvoiced : settledInfo.isSettled;
+
+    if (isEligibleSettled) {
+      settledWoCheckedCount += 1;
+      if (!lineLoaded && !hasSubmittedWc) unhydratedSettledCount += 1;
+    }
+
+    // (1) Săn WO có hạng mục W (bảo hành) đã quyết toán / hoàn thành nhưng chưa úp hồ sơ WC lên duyệt
     const warrantyInfo = detectWoWarrantyIndicator(wo);
-    if (warrantyInfo.isWarranty && !hasLinkedWc && (completedAt || closed)) {
+    if (warrantyInfo.isWarranty && !hasSubmittedWc && isEligibleSettled) {
       const baseDt = completedAt || toDateOrNull(wo.updatedAt);
       const daysSinceCompleted = baseDt ? opsDiffDays(baseDt, now) : null;
       if (daysSinceCompleted !== null && daysSinceCompleted >= missingWarnDays && daysSinceCompleted <= lookbackDays) {
         const deadlineDate = opsAddDays(baseDt, firstSubmitDays);
         const remainingDays = opsDiffDays(now, deadlineDate);
         const severity = remainingDays <= missingUrgentRemaining ? SEVERITY.RED : SEVERITY.YELLOW;
+        const wInfo = warrantyInfo.wInfo || {};
+        const draftWcNumber = draftWc
+          ? String(pickFirst(draftWc, ['warrantyClaimNumber', 'claimNumber', 'code']) || draftWc.id || 'DRAFT')
+          : null;
         missingWcAlerts.push({
+          woId,
           workOrderNumber: woNumber || woId || MISSING_DATA_LABEL,
           licensePlate: plate || MISSING_DATA_LABEL,
           vin: vin || MISSING_DATA_LABEL,
           cvdvFullName,
+          woStatus: status,
+          settledLabel: settledInfo.label,
+          isStrictlyInvoiced: settledInfo.isStrictlyInvoiced,
           warrantyLabel: warrantyInfo.label,
+          matchedBy: warrantyInfo.matchedBy,
+          wItems: wInfo.wItems || [],
+          wCount: wInfo.wCount || 0,
+          wTotalAmount: wInfo.wTotalAmount || 0,
+          wSummary: wInfo.wSummary || '',
+          isCampaign: Boolean(wInfo.isCampaign),
+          wcUploadStatus: draftWc ? 'DRAFT_NOT_SUBMITTED' : 'NO_WC',
+          draftWcNumber,
+          settledAt: baseDt.toISOString(),
           completedAt: baseDt.toISOString(),
           deadlineDate: deadlineDate.toISOString(),
           daysSinceCompleted,
           remainingDays,
+          isOverdue: remainingDays < 0,
           severity,
           customerRequest: String(wo.customerRequest || '').trim().slice(0, 100),
         });
@@ -5087,7 +5437,7 @@ function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowIn
     }
 
     // (2) Xe nằm xưởng lâu ngày (WO đang mở)
-    if (!closed && openedAt) {
+    if (!settledInfo.closed && openedAt) {
       const openDays = opsDiffDays(openedAt, now);
       if (openDays !== null && openDays >= agingWarnDays) {
         const reason = classifyWoAgingReason(wo);
@@ -5138,7 +5488,14 @@ function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowIn
           : m.remainingDays === 0
           ? 'hôm nay là hạn chót 7 ngày rồi'
           : `còn ${m.remainingDays} ngày trước hạn 7 ngày (hạn ${opsFmtDateShort(m.deadlineDate)})`;
-      lines.push(`${idx++}. WO ${m.workOrderNumber} (${m.licensePlate}): có ${m.warrantyLabel}, xong ${m.daysSinceCompleted} ngày rồi mà chưa thấy lên WC, tạo liền kẻo trễ (${dlTxt}).`);
+      const wcStateTxt =
+        m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+          ? `mới tạo WC nháp (${m.draftWcNumber || 'DRAFT'}) chưa nộp lên duyệt`
+          : 'chưa thấy úp lên WC';
+      const detailTxt = m.wSummary || m.warrantyLabel;
+      lines.push(
+        `${idx++}. WO ${m.workOrderNumber} (${m.licensePlate}): ${detailTxt}, ${m.settledLabel.toLowerCase()} ${m.daysSinceCompleted} ngày trước mà ${wcStateTxt}, làm liền kẻo trễ (${dlTxt}).`
+      );
     }
     for (const a of grp.aging) {
       lines.push(`${idx++}. WO ${a.workOrderNumber} (${a.licensePlate}): xe mở lệnh ${a.openDays} ngày rồi (${a.reasonLabel}), cập nhật tiến độ hoặc đóng lệnh giúp a nha.`);
@@ -5154,7 +5511,15 @@ function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowIn
 
   return {
     scannedWoCount: (rawWoList || []).length,
+    hydratedWoCount,
+    settledWoCheckedCount,
+    unhydratedSettledCount,
+    noWcCount: missingWcAlerts.filter((x) => x.wcUploadStatus === 'NO_WC').length,
+    draftOnlyWcCount: missingWcAlerts.filter((x) => x.wcUploadStatus === 'DRAFT_NOT_SUBMITTED').length,
+    overdueWcCount: missingWcAlerts.filter((x) => x.isOverdue).length,
+    totalMissingWAmount: missingWcAlerts.reduce((s, x) => s + (Number(x.wTotalAmount) || 0), 0),
     missingWcAlerts,
+    missingWcZaloByCvdv: buildMissingWcZaloGroups(missingWcAlerts),
     agingWos,
     zaloByCvdv,
   };
@@ -7920,6 +8285,7 @@ async function scanLevel1Queue(options = {}) {
     totalRawWc: rawWcList.length,
     totalRawWt: rawWtList.length,
     totalRawWo: rawWoList.length,
+    rawWcList,
     rawWoList,
     wcResults,
     wtResults,
@@ -8264,6 +8630,268 @@ async function scanTier2History(options = {}) {
   };
 }
 
+/**
+ * Dò sâu các Lệnh sửa chữa (WO) trạng thái ĐÃ QUYẾT TOÁN có hạng mục W (Bảo hành / Chiến dịch)
+ * nhưng CHƯA úp hồ sơ bảo hành lên WC (hoặc mới để bản nháp DRAFT chưa nộp).
+ *
+ * CHỈ ĐỌC (GET-only), tái sử dụng cache WC/WO đã quét + tự giãn nhịp chống HTTP 429,
+ * và chỉ gọi GET work-orders/{id} cho các WO đã quyết toán chưa có WC nộp thật.
+ */
+async function scanSettledWoMissingWc(options = {}) {
+  const config = options.config || {};
+  const pageLimit = Number(config?.api?.pageLimit || 50);
+  const isMockFetch = typeof options.fetchFn === 'function' || Boolean(options.client);
+  const client =
+    options.client ||
+    createDmsClient({
+      baseUrl: config?.api?.baseUrl,
+      pageLimit,
+      maxConcurrency: 2,
+      fetchFn: options.fetchFn,
+    });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const now = toDateOrNull(options.now) || new Date();
+  const lookbackDays = Math.max(1, Number(options.lookbackDays ?? config?.opsControl?.woMissingWcLookbackDays ?? 30));
+  const maxWoPages = Number(options.maxWoPages || 16);
+  const maxWcPages = Number(options.maxWcPages || 12);
+  const maxHydrate = Math.max(1, Number(options.maxHydrate ?? config?.opsControl?.woMissingWcMaxHydrate ?? 100));
+  const settledOnly = Boolean(options.settledOnly);
+
+  const safeCutoff = new Date(now.getTime() - (lookbackDays + 5) * 24 * 60 * 60 * 1000);
+  const exactCutoff = new Date(now.getTime() - lookbackDays * 24 * 60 * 60 * 1000);
+
+  let sessionExpired = false;
+  let rateLimited = false;
+
+  // 1. Tải hoặc tái sử dụng danh sách WC để đối chiếu chính xác WO nào đã nộp WC
+  let rawWcList = Array.isArray(options.cachedWcList) ? [...options.cachedWcList] : [];
+  if (rawWcList.length === 0) {
+    onProgress('Đang tải danh sách hồ sơ bảo hành (WC) để đối chiếu...');
+    try {
+      const wcPages = await client.getAllWarrantyClaims(
+        {},
+        {
+          maxPages: maxWcPages,
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 400),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc WC, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Đối chiếu WC: đã đọc trang ${page} (${totalCollected} hồ sơ WC)...`),
+        }
+      );
+      if (wcPages.rateLimited) rateLimited = true;
+      rawWcList = wcPages.items || [];
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+      else throw err;
+    }
+  }
+
+  // 2. Gom sẵn WO đã biết (ưu tiên bản đã có chi tiết dòng hạng mục từ Doanh thu / lần dò trước)
+  const woByKey = new Map();
+  const putWo = (wo) => {
+    if (!wo || typeof wo !== 'object') return;
+    const id = getRecordId(wo);
+    const woNo = String(pickFirst(wo, ['workOrderNumber', 'woNumber', 'code']) || '').trim().toUpperCase();
+    const key = id ? `id:${id}` : woNo ? `no:${woNo}` : '';
+    if (!key) return;
+    const prev = woByKey.get(key);
+    if (!prev) {
+      woByKey.set(key, wo);
+    } else if (!hasWoLineItemDetails(prev) && hasWoLineItemDetails(wo)) {
+      woByKey.set(key, { ...prev, ...wo });
+    }
+  };
+
+  const cachedWos = Array.isArray(options.cachedWoList) ? options.cachedWoList : [];
+  const cachedHydrated = Array.isArray(options.cachedHydratedWos) ? options.cachedHydratedWos : [];
+  for (const w of cachedWos) putWo(w);
+  for (const w of cachedHydrated) putWo(w);
+
+  // Kiểm tra cache WO hiện tại đã phủ tới mốc lookbackDays chưa
+  let cacheCoversWindow = false;
+  if (cachedWos.length >= pageLimit) {
+    const tail = cachedWos.slice(-pageLimit);
+    const tailHasRecent = tail.some((wo) => {
+      const dt = toDateOrNull(pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt']));
+      return !dt || dt >= safeCutoff;
+    });
+    if (!tailHasRecent) cacheCoversWindow = true;
+  }
+
+  const startPage = cachedWos.length >= pageLimit ? Math.floor(cachedWos.length / pageLimit) + 1 : 1;
+  let consecutiveOldPages = 0;
+
+  if (!sessionExpired && !cacheCoversWindow && startPage <= maxWoPages) {
+    onProgress(
+      cachedWos.length > 0
+        ? `Dùng sẵn ${cachedWos.length} WO từ bộ nhớ, tải thêm từ trang ${startPage} (${lookbackDays} ngày)...`
+        : `Đang tải danh sách lệnh WO trong ${lookbackDays} ngày gần nhất...`
+    );
+    try {
+      const woPages = await client.getAllWorkOrders(
+        {},
+        {
+          startPage,
+          maxPages: Math.max(1, maxWoPages - startPage + 1),
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 500),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc WO, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Dò WO: đã đọc trang ${page} (${woByKey.size + totalCollected} WO)...`),
+          shouldStop: ({ lastPageItems }) => {
+            if (!Array.isArray(lastPageItems) || lastPageItems.length === 0) return true;
+            let hasRecent = false;
+            for (const wo of lastPageItems) {
+              const dt = toDateOrNull(pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt']));
+              if (!dt || dt >= safeCutoff) {
+                hasRecent = true;
+                break;
+              }
+            }
+            if (!hasRecent) consecutiveOldPages += 1;
+            else consecutiveOldPages = 0;
+            return consecutiveOldPages >= 2;
+          },
+        }
+      );
+      if (woPages.rateLimited) rateLimited = true;
+      for (const item of woPages.items || []) putWo(item);
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+      else if (woByKey.size === 0) throw err;
+    }
+  }
+
+  // 3. Lập tập WO đã nộp WC thật (bỏ CANCELLED và bỏ DRAFT để bắt luôn các WC mới tạo nháp chưa nộp)
+  const submittedWoNumbers = new Set();
+  const submittedWoIds = new Set();
+  for (const wc of rawWcList) {
+    const st = String(wc?.status || '').toUpperCase();
+    if (/CANCELLED|VOID|DELETED|^DRAFT$|NHÁP/i.test(st)) continue;
+    const woNo = pickFirst(wc, ['workOrderNumber', 'woNumber']);
+    const woId = pickFirst(wc, ['workOrderId', 'woId']);
+    if (woNo) submittedWoNumbers.add(String(woNo).trim().toUpperCase());
+    if (woId) submittedWoIds.add(String(woId).trim());
+  }
+
+  // 4. Lọc CHỈ những WO đã quyết toán trong khoảng lookbackDays mà CHƯA có WC nộp thật
+  const allWos = Array.from(woByKey.values());
+  const candidateSettled = [];
+  let reusedHydratedCount = 0;
+
+  for (const wo of allWos) {
+    const settled = isWoSettled(wo);
+    if (settled.cancelled) continue;
+    const eligible = settledOnly ? settled.isStrictlyInvoiced : settled.isSettled;
+    if (!eligible) continue;
+    const settledDt = settled.settledAt || toDateOrNull(wo.updatedAt);
+    if (!settledDt || settledDt < exactCutoff) continue;
+
+    const woNo = String(pickFirst(wo, ['workOrderNumber', 'woNumber', 'code']) || '').trim().toUpperCase();
+    const woId = getRecordId(wo) ? String(getRecordId(wo)).trim() : '';
+    const hasSubmitted = (woNo && submittedWoNumbers.has(woNo)) || (woId && submittedWoIds.has(woId));
+    if (hasSubmitted) continue;
+
+    if (hasWoLineItemDetails(wo)) {
+      reusedHydratedCount += 1;
+      continue;
+    }
+    if (woId) {
+      candidateSettled.push({ wo, woId, settledDt });
+    }
+  }
+
+  // Ưu tiên kiểm tra các WO quyết toán gần nhất trước
+  candidateSettled.sort((a, b) => b.settledDt.getTime() - a.settledDt.getTime());
+
+  // 5. Tải chi tiết work-orders/{id} (chế độ êm concurrency=2, giãn nhịp 350ms) để đọc chính xác từng dòng hạng mục W
+  const detailById = new Map();
+  let sampleDetailRec = null;
+  const hydrateTargets = candidateSettled.slice(0, maxHydrate);
+
+  if (hydrateTargets.length > 0 && !sessionExpired && !rateLimited && options.hydrateDetails !== false) {
+    onProgress(`Đang soi chi tiết hạng mục W cho ${hydrateTargets.length} WO đã quyết toán chưa có WC...`);
+    await client.mapWithConcurrency(
+      hydrateTargets,
+      async (entry, idx) => {
+        if (sessionExpired || rateLimited) return;
+        if ((idx + 1) % 5 === 0 || idx === hydrateTargets.length - 1) {
+          onProgress(`Đang soi hạng mục W trên WO (${idx + 1}/${hydrateTargets.length})...`);
+        }
+        try {
+          const det = unwrapDetail(await client.getWorkOrderDetail(entry.woId)).record;
+          if (det) {
+            detailById.set(String(entry.woId), det);
+            if (!sampleDetailRec) sampleDetailRec = det;
+          }
+        } catch (err) {
+          if (err?.status === 401) sessionExpired = true;
+          else if (err?.status === 429) rateLimited = true;
+        }
+      },
+      2,
+      options.detailDelayMs ?? (isMockFetch ? 0 : 350)
+    );
+  }
+
+  const enrichedWos = allWos.map((wo) => {
+    const id = getRecordId(wo);
+    const det = id ? detailById.get(String(id)) : null;
+    return det ? { ...wo, ...det } : wo;
+  });
+
+  const woOps = analyzeWorkOrdersOps(enrichedWos, rawWcList, config, now, {
+    lookbackDays,
+    minDays: 0,
+    settledOnly,
+  });
+
+  const diagnosticJson = {
+    dealerCode: config?.dealer?.code || 'S42001',
+    feature: 'scanSettledWoMissingWc',
+    lookbackDays,
+    settledOnly,
+    totalWosScanned: enrichedWos.length,
+    totalWcsChecked: rawWcList.length,
+    candidateSettledCount: candidateSettled.length,
+    hydratedCount: detailById.size,
+    reusedHydratedCount,
+    missingWcFound: woOps.missingWcAlerts.length,
+    noWcCount: woOps.noWcCount,
+    draftOnlyWcCount: woOps.draftOnlyWcCount,
+    sessionExpired,
+    rateLimited,
+    woListSampleSchema: allWos.length > 0 ? buildSchemaTree(allWos.slice(0, 2)) : null,
+    woDetailSampleSchema: sampleDetailRec ? buildSchemaTree([sampleDetailRec]) : null,
+  };
+
+  onProgress(
+    `Dò xong ${enrichedWos.length} WO (soi chi tiết ${detailById.size + reusedHydratedCount} WO đã quyết toán): phát hiện ${woOps.missingWcAlerts.length} WO có hạng mục W chưa úp WC.`
+  );
+
+  return {
+    scannedAt: new Date().toISOString(),
+    lookbackDays,
+    settledOnly,
+    totalWosScanned: enrichedWos.length,
+    totalWcsChecked: rawWcList.length,
+    candidateSettledCount: candidateSettled.length,
+    hydratedCount: detailById.size,
+    reusedHydratedCount,
+    sessionExpired,
+    rateLimited,
+    woOps,
+    enrichedWos,
+    rawWcList,
+    diagnosticJson,
+  };
+}
+
 // === src/ui-panel.js ===
 /**
  * Giao diện Panel nổi Tampermonkey chạy trực tiếp trên https://dealer-portal.vinfast.com/*
@@ -8414,10 +9042,15 @@ function mountLevel1Assistant(CONFIG) {
     partsCutoffVor: String(saved.partsCutoffVor || CONFIG?.parts?.cutoffTime?.vor || '14:30'),
     partsCutoffUrgentVor: String(saved.partsCutoffUrgentVor || CONFIG?.parts?.cutoffTime?.urgentVor || '15:30'),
     woAgingRedDays: Number(saved.woAgingRedDays || CONFIG?.opsControl?.woAgingRedDays || 5),
+    woMissingLookbackDays: Number(saved.woMissingLookbackDays || CONFIG?.opsControl?.woMissingWcLookbackDays || 30),
+    woMissingFilter: 'ALL',
+    woMissingSettledOnly: Boolean(saved.woMissingSettledOnly || false),
+    woDeepScan: null,
+    lastWoMissingDiagJson: '',
     partsScan: null,
     partsFilterType: 'ALL',
     lastPartsDiagJson: '',
-    opsSubTab: 'returned',
+    opsSubTab: 'wo',
     revDate: (() => {
       const d = new Date();
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -8448,6 +9081,9 @@ function mountLevel1Assistant(CONFIG) {
     }
     if (cloned.opsControl && state.woAgingRedDays) {
       cloned.opsControl.woAgingRedDays = Number(state.woAgingRedDays);
+    }
+    if (cloned.opsControl && state.woMissingLookbackDays) {
+      cloned.opsControl.woMissingWcLookbackDays = Number(state.woMissingLookbackDays);
     }
     if (cloned.parts) {
       if (state.partsOrderEndpoint) cloned.parts.customOrderEndpoint = state.partsOrderEndpoint;
@@ -8492,6 +9128,8 @@ function mountLevel1Assistant(CONFIG) {
       partsCutoffVor: state.partsCutoffVor,
       partsCutoffUrgentVor: state.partsCutoffUrgentVor,
       woAgingRedDays: state.woAgingRedDays,
+      woMissingLookbackDays: state.woMissingLookbackDays,
+      woMissingSettledOnly: state.woMissingSettledOnly,
       revVatMode: state.revVatMode,
       revDateMode: state.revDateMode,
       revTargetsOverride: state.revTargetsOverride,
@@ -8744,7 +9382,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.2</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.3</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -10212,24 +10850,30 @@ function mountLevel1Assistant(CONFIG) {
 
   function renderBriefingTab() {
     const ops = state.lastScan?.opsControl;
+    const effectiveWoOps = state.woDeepScan?.woOps || ops?.woOps || null;
     const partsAudit = state.partsScan?.audit || null;
-    if (!state.lastScan && !partsAudit) {
-      return `<div class="s42-card">Bấm <strong>🔄 Quét toàn xưởng</strong> để tổng hợp màn hình <strong>☀️ Việc gấp hôm nay</strong> trong 30 giây.</div>`;
+    if (!state.lastScan && !partsAudit && !state.woDeepScan) {
+      return `
+        <div class="s42-card">
+          Bấm <strong>🔄 Quét toàn xưởng</strong> để tổng hợp màn hình <strong>☀️ Việc gấp hôm nay</strong> trong 30 giây,
+          hoặc bấm <button class="s42-btn primary" data-jump-ops="wo" type="button" style="padding:4px 10px;font-size:12px;">🔎 Dò WO quyết toán thiếu WC</button> để soi ngay các lệnh hạng mục W chưa úp WC.
+        </div>
+      `;
     }
 
     const briefing = buildMorningBriefing({
       wcResults: state.lastScan?.wcResults || [],
       wtResults: state.lastScan?.wtResults || [],
       returnedWatch: ops?.returnedWatch || null,
-      woOps: ops?.woOps || null,
+      woOps: effectiveWoOps,
       unbilled: ops?.unbilled || null,
       partsAudit,
     });
     const c = briefing.counts;
 
     const returnedTop = (ops?.returnedWatch?.items || []).slice(0, 6);
-    const missingWcTop = (ops?.woOps?.missingWcAlerts || []).slice(0, 6);
-    const agingTop = (ops?.woOps?.agingWos || []).filter((x) => x.severity === SEVERITY.RED).slice(0, 6);
+    const missingWcTop = (effectiveWoOps?.missingWcAlerts || []).slice(0, 6);
+    const agingTop = (effectiveWoOps?.agingWos || []).filter((x) => x.severity === SEVERITY.RED).slice(0, 6);
     const partsTop = (partsAudit?.items || []).filter((x) => x.severity === SEVERITY.RED).slice(0, 6);
 
     return `
@@ -10261,8 +10905,8 @@ function mountLevel1Assistant(CONFIG) {
           <strong style="font-size:14px;">💬 Tin nhắn giao việc sáng (copy 1 phát gửi nhóm Zalo xưởng)</strong>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button class="s42-btn primary s42-copy-inline" data-ta="s42-morning-zalo" type="button">📋 Copy giao việc sáng</button>
+            <button class="s42-btn" data-jump-ops="wo" type="button">🔎 Dò WO hạng mục W thiếu WC</button>
             <button class="s42-btn" data-jump-tab="parts" type="button">📦 Quét Phụ tùng VOR</button>
-            <button class="s42-btn" data-jump-tab="ops" type="button">🔧 Xem chi tiết WO &amp; Kho</button>
           </div>
         </div>
         <textarea id="s42-morning-zalo" class="s42-zalo-box" rows="7">${esc(briefing.morningZaloMessage)}</textarea>
@@ -10287,19 +10931,23 @@ function mountLevel1Assistant(CONFIG) {
         </div>
 
         <div class="s42-card">
-          <strong style="font-size:13px;">🚨 WO bảo hành đã xong nhưng quên lên WC</strong>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">🚨 WO hạng mục W đã quyết toán chưa úp WC</strong>
+            <button class="s42-btn" data-jump-ops="wo" type="button" style="padding:3px 8px;font-size:11px;">🔎 Dò sâu WO</button>
+          </div>
           ${
             missingWcTop.length > 0
               ? missingWcTop
                   .map(
                     (m) => `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:${m.severity === SEVERITY.RED ? '#fef2f2' : '#fffbeb'};font-size:12px;">
-                      <span class="s42-pill ${m.severity === SEVERITY.RED ? 'red' : 'yellow'}">Còn ${m.remainingDays}d / 7d</span>
+                      <span class="s42-pill ${m.severity === SEVERITY.RED ? 'red' : 'yellow'}">${m.remainingDays < 0 ? `Quá hạn ${Math.abs(m.remainingDays)}d` : `Còn ${m.remainingDays}d / 7d`}</span>
+                      ${m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED' ? '<span class="s42-pill yellow">WC nháp</span>' : ''}
                       <code>${esc(m.workOrderNumber)}</code> (${esc(m.licensePlate)}) • <strong>${esc(m.cvdvFullName)}</strong>
-                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(m.warrantyLabel)} • xong ${m.daysSinceCompleted} ngày trước</div>
+                      <div style="font-size:11px;color:#475569;margin-top:2px;">${esc(m.wSummary || m.warrantyLabel)} • ${esc(m.settledLabel || 'Đã xong')} ${m.daysSinceCompleted}d trước</div>
                     </div>`
                   )
                   .join('')
-              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Không phát hiện WO bảo hành nào quên lên WC.</div>'
+              : '<div style="font-size:12px;color:#0d8a55;margin-top:6px;">Chưa phát hiện WO hạng mục W quên lên WC (bấm <strong>🔎 Dò sâu WO</strong> để soi từng dòng W trên chi tiết WO).</div>'
           }
         </div>
 
@@ -10493,109 +11141,269 @@ function mountLevel1Assistant(CONFIG) {
   }
 
   function renderOpsTab() {
-    const ops = state.lastScan?.opsControl;
-    if (!ops) {
-      return `<div class="s42-card">Bấm <strong>🔄 Quét toàn xưởng</strong> để đọc dữ liệu WO, lệnh bị trả về 3 ngày, bảng kê WCS/WTS và kho phụ tùng thu hồi WC-13.</div>`;
-    }
+    const ops = state.lastScan?.opsControl || null;
+    const returnedWatch = ops?.returnedWatch || { total: 0, lockedCount: 0, urgentCount: 0, items: [], zaloByCvdv: [] };
+    const woOps = state.woDeepScan?.woOps || ops?.woOps || {
+      scannedWoCount: 0,
+      hydratedWoCount: 0,
+      settledWoCheckedCount: 0,
+      unhydratedSettledCount: 0,
+      noWcCount: 0,
+      draftOnlyWcCount: 0,
+      overdueWcCount: 0,
+      totalMissingWAmount: 0,
+      missingWcAlerts: [],
+      missingWcZaloByCvdv: [],
+      agingWos: [],
+      zaloByCvdv: [],
+    };
+    const unbilled = ops?.unbilled || { unbilledWc: [], unbilledWt: [], totalUnbilledWcVnd: 0, totalUnbilledWtVnd: 0, totalUnbilledVnd: 0, atRiskWcs: [], zaloMessage: '' };
+    const retentionParts = ops?.retentionParts || { total: 0, recallHoldCount: 0, battery12vCount: 0, standardCount: 0, items: [] };
 
-    const { returnedWatch, woOps, unbilled, retentionParts } = ops;
     const subTabs = [
+      { id: 'wo', label: `🔎 WO quyết toán thiếu WC (${woOps.missingWcAlerts.length})` },
       { id: 'returned', label: `⏳ Trả về 3 ngày (${returnedWatch.total})` },
-      { id: 'wo', label: `🔧 WO quên WC & Nằm xưởng (${woOps.missingWcAlerts.length + woOps.agingWos.length})` },
       { id: 'wcs', label: `💰 Sót bảng kê WCS (${unbilled.unbilledWc.length + unbilled.unbilledWt.length})` },
       { id: 'retention', label: `🏷️ Kho thu hồi WC-13 (${retentionParts.total})` },
     ];
 
     let contentHtml = '';
     if (state.opsSubTab === 'returned') {
-      const zaloHtml =
-        returnedWatch.zaloByCvdv.length > 0
-          ? `<div class="s42-card">
-              <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc nộp lại gấp trước khi DMS khóa 3 ngày</strong>
-              ${returnedWatch.zaloByCvdv
-                .map(
-                  (g, i) => `<div style="margin-bottom:10px;">
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-                      <strong>${esc(g.cvdvFullName)} (${g.count} hồ sơ)</strong>
-                      <button class="s42-btn primary s42-copy-inline" data-ta="s42-ret-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
-                    </div>
-                    <textarea id="s42-ret-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
-                  </div>`
-                )
-                .join('')}
-            </div>`
-          : '';
-      contentHtml = `
-        ${zaloHtml}
-        <div class="s42-table-wrap">
-          <table class="s42-table">
-            <thead><tr><th>Loại</th><th>Mã WC/WT</th><th>Biển số / WO</th><th>CVDV (đầy đủ)</th><th>Trạng thái</th><th>Hạn 3 ngày</th><th>Số lần trả</th><th>Lý do</th></tr></thead>
-            <tbody>
-              ${
-                returnedWatch.items
+      if (!ops) {
+        contentHtml = `<div class="s42-card">Bấm <strong>🔄 Quét toàn xưởng</strong> để đọc danh sách WC/WT bị trả về sắp khóa 3 ngày.</div>`;
+      } else {
+        const zaloHtml =
+          returnedWatch.zaloByCvdv.length > 0
+            ? `<div class="s42-card">
+                <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc nộp lại gấp trước khi DMS khóa 3 ngày</strong>
+                ${returnedWatch.zaloByCvdv
                   .map(
-                    (x) => `<tr>
-                      <td><span class="s42-pill blue">${esc(x.entityType)}</span></td>
-                      <td><code>${esc(x.code)}</code></td>
-                      <td>${esc(x.licensePlate || '--')}<div style="font-size:11px;color:#64748b;">${esc(x.workOrderNumber || '')}</div></td>
-                      <td><strong>${esc(x.cvdvFullName)}</strong></td>
-                      <td><span class="s42-pill ${x.isLocked ? 'red' : 'yellow'}">${x.isLocked ? 'ĐÃ KHÓA' : esc(x.levelLabel)}</span></td>
-                      <td>${x.remainingDays !== null ? `<span class="s42-pill ${x.remainingDays <= 1 ? 'red' : 'green'}">${x.remainingDays} ngày</span>` : '--'}</td>
-                      <td><strong>${x.returnCount}/${x.maxReject}</strong></td>
-                      <td style="font-size:11.5px;">${esc(x.reason || '--')}</td>
-                    </tr>`
+                    (g, i) => `<div style="margin-bottom:10px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                        <strong>${esc(g.cvdvFullName)} (${g.count} hồ sơ)</strong>
+                        <button class="s42-btn primary s42-copy-inline" data-ta="s42-ret-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                      </div>
+                      <textarea id="s42-ret-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
+                    </div>`
                   )
-                  .join('') || '<tr><td colspan="8">Không có WC/WT nào đang bị trả về hoặc bị khóa.</td></tr>'
-              }
-            </tbody>
-          </table>
-        </div>
-      `;
-    } else if (state.opsSubTab === 'wo') {
-      const zaloHtml =
-        woOps.zaloByCvdv.length > 0
-          ? `<div class="s42-card">
-              <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn nhắc CVDV (WO quên lên WC &amp; xe nằm xưởng ≥ ${state.woAgingRedDays} ngày)</strong>
-              ${woOps.zaloByCvdv
-                .map(
-                  (g, i) => `<div style="margin-bottom:10px;">
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-                      <strong>${esc(g.cvdvFullName)} (${g.missingCount} quên WC • ${g.agingCount} mở lâu)</strong>
-                      <button class="s42-btn primary s42-copy-inline" data-ta="s42-wo-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
-                    </div>
-                    <textarea id="s42-wo-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
-                  </div>`
-                )
-                .join('')}
-            </div>`
-          : '';
-      contentHtml = `
-        <div style="font-size:12px;color:#475569;margin-bottom:8px;">Đã quét <strong>${woOps.scannedWoCount}</strong> lệnh WO gần nhất trên DMS.</div>
-        ${zaloHtml}
-        <div class="s42-card">
-          <strong style="font-size:13px;display:block;margin-bottom:6px;">🚨 WO bảo hành đã hoàn thành nhưng CHƯA tạo đề xuất WC (${woOps.missingWcAlerts.length})</strong>
+                  .join('')}
+              </div>`
+            : '';
+        contentHtml = `
+          ${zaloHtml}
           <div class="s42-table-wrap">
             <table class="s42-table">
-              <thead><tr><th>Mã WO</th><th>Biển số / VIN</th><th>CVDV</th><th>Hạng mục</th><th>Đã xong</th><th>Còn lại (hạn 7d)</th></tr></thead>
+              <thead><tr><th>Loại</th><th>Mã WC/WT</th><th>Biển số / WO</th><th>CVDV (đầy đủ)</th><th>Trạng thái</th><th>Hạn 3 ngày</th><th>Số lần trả</th><th>Lý do</th></tr></thead>
               <tbody>
                 ${
-                  woOps.missingWcAlerts
+                  returnedWatch.items
                     .map(
-                      (m) => `<tr>
+                      (x) => `<tr>
+                        <td><span class="s42-pill blue">${esc(x.entityType)}</span></td>
+                        <td><code>${esc(x.code)}</code></td>
+                        <td>${esc(x.licensePlate || '--')}<div style="font-size:11px;color:#64748b;">${esc(x.workOrderNumber || '')}</div></td>
+                        <td><strong>${esc(x.cvdvFullName)}</strong></td>
+                        <td><span class="s42-pill ${x.isLocked ? 'red' : 'yellow'}">${x.isLocked ? 'ĐÃ KHÓA' : esc(x.levelLabel)}</span></td>
+                        <td>${x.remainingDays !== null ? `<span class="s42-pill ${x.remainingDays <= 1 ? 'red' : 'green'}">${x.remainingDays} ngày</span>` : '--'}</td>
+                        <td><strong>${x.returnCount}/${x.maxReject}</strong></td>
+                        <td style="font-size:11.5px;">${esc(x.reason || '--')}</td>
+                      </tr>`
+                    )
+                    .join('') || '<tr><td colspan="8">Không có WC/WT nào đang bị trả về hoặc bị khóa.</td></tr>'
+                }
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+    } else if (state.opsSubTab === 'wo') {
+      const allMissing = woOps.missingWcAlerts || [];
+      const noWcCount = allMissing.filter((x) => x.wcUploadStatus !== 'DRAFT_NOT_SUBMITTED').length;
+      const draftCount = allMissing.filter((x) => x.wcUploadStatus === 'DRAFT_NOT_SUBMITTED').length;
+      const overdueCount = allMissing.filter((x) => x.remainingDays < 0).length;
+
+      const filteredMissing = allMissing.filter((m) => {
+        if (state.woMissingFilter === 'NO_WC') return m.wcUploadStatus !== 'DRAFT_NOT_SUBMITTED';
+        if (state.woMissingFilter === 'DRAFT') return m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED';
+        if (state.woMissingFilter === 'OVERDUE') return m.remainingDays < 0;
+        return true;
+      });
+
+      const missingZaloGroups = buildMissingWcZaloGroups(filteredMissing);
+      const deepMeta = state.woDeepScan;
+
+      const fmtShortDate = (iso) => {
+        if (!iso) return '--';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return '--';
+        return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+      };
+
+      const rateLimitBanner = deepMeta?.rateLimited
+        ? `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12px;">
+            ⚠️ DMS có tạm giới hạn tốc độ (HTTP 429) ở cuối phiên dò — bảng bên dưới vẫn giữ nguyên <strong>${deepMeta.hydratedCount + deepMeta.reusedHydratedCount}</strong> lệnh WO đã soi xong chi tiết hạng mục W. Anh có thể chờ 15–20 giây rồi bấm dò tiếp nếu cần.
+          </div>`
+        : '';
+
+      const needDeepTip =
+        !deepMeta && (woOps.unhydratedSettledCount || 0) > 0
+          ? `<div class="s42-card" style="background:#eff6ff;border-color:#93c5fd;font-size:12.5px;">
+              💡 Có <strong>${woOps.unhydratedSettledCount}</strong> lệnh WO đã quyết toán chưa đọc chi tiết từng dòng <strong>hạng mục W</strong>. Bấm <strong>🔎 Dò WO quyết toán thiếu WC</strong> ở trên để soi chính xác 100% lệnh nào có hạng mục <strong>W</strong> mà chưa úp hồ sơ WC!
+            </div>`
+          : '';
+
+      const missingZaloHtml =
+        missingZaloGroups.length > 0
+          ? `<div class="s42-card" style="background:#f8fafc;border-color:#93c5fd;">
+              <strong style="font-size:13px;display:block;margin-bottom:8px;">💬 Tin nhắn Zalo nhắc từng CVDV úp hồ sơ WC (gom theo HỌ TÊN ĐẦY ĐỦ)</strong>
+              ${missingZaloGroups
+                .map(
+                  (g, i) => `<div style="margin-bottom:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                      <strong>${esc(g.cvdvFullName)} (${g.count} WO${g.overdueCount > 0 ? ` • ${g.overdueCount} quá hạn 7d` : ''}${g.draftCount > 0 ? ` • ${g.draftCount} WC nháp` : ''})</strong>
+                      <button class="s42-btn primary s42-copy-inline" data-ta="s42-wo-miss-zalo-${i}" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+                    </div>
+                    <textarea id="s42-wo-miss-zalo-${i}" class="s42-zalo-box" rows="4">${esc(g.zaloMessage)}</textarea>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
+
+      contentHtml = `
+        <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+          <strong style="font-size:13.5px;display:block;margin-bottom:6px;">🔎 Dò lệnh WO có hạng mục W (Bảo hành) đã quyết toán nhưng CHƯA úp lên WC</strong>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+            <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;">
+              Phạm vi:
+              <select id="s42-wo-lookback" class="s42-input" style="padding:4px 8px;font-size:12px;">
+                ${[7, 14, 30, 60]
+                  .map((d) => `<option value="${d}" ${Number(state.woMissingLookbackDays) === d ? 'selected' : ''}>${d} ngày gần nhất</option>`)
+                  .join('')}
+              </select>
+            </label>
+            <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+              <input id="s42-wo-settled-only" type="checkbox" ${state.woMissingSettledOnly ? 'checked' : ''} />
+              Chỉ lọc lệnh có ngày quyết toán (invoicedDate)
+            </label>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <button class="s42-btn primary" id="s42-btn-scan-wo-missing" type="button">🔎 Dò WO quyết toán thiếu WC</button>
+            <button class="s42-btn" id="s42-btn-copy-wo-tsv" type="button" ${allMissing.length > 0 ? '' : 'disabled'}>📋 Copy bảng (TSV)</button>
+            <button class="s42-btn" id="s42-btn-export-wo-xlsx" type="button" ${allMissing.length > 0 ? '' : 'disabled'}>📥 Xuất Excel</button>
+            ${
+              state.lastWoMissingDiagJson
+                ? `<button class="s42-btn" id="s42-btn-copy-wo-diag" type="button">🛠️ Copy chẩn đoán WO</button>`
+                : ''
+            }
+          </div>
+          <div style="font-size:11.5px;color:#475569;margin-top:6px;">
+            ${
+              deepMeta
+                ? `Đã dò <strong>${deepMeta.totalWosScanned}</strong> WO & đối chiếu <strong>${deepMeta.totalWcsChecked}</strong> hồ sơ WC (soi chi tiết dòng W cho <strong>${deepMeta.hydratedCount + deepMeta.reusedHydratedCount}</strong> WO đã quyết toán chưa nộp WC).`
+                : `Đã quét nhanh <strong>${woOps.scannedWoCount}</strong> WO. Bấm <strong>🔎 Dò WO quyết toán thiếu WC</strong> để đọc chi tiết từng dòng hạng mục <strong>W</strong> trên DMS (CHỈ ĐỌC GET, tự giãn nhịp chống 429).`
+            }
+          </div>
+        </div>
+
+        ${rateLimitBanner}
+        ${needDeepTip}
+
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi" style="border-left:4px solid #dc2626;">
+            <div class="s42-kpi-label">🚨 WO hạng mục W chưa úp WC</div>
+            <div class="s42-kpi-val" style="color:#c62828;">${allMissing.length}</div>
+            <div style="font-size:11.5px;">Chưa tạo: <strong>${noWcCount}</strong> • Mới nháp: <strong>${draftCount}</strong></div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #ea580c;">
+            <div class="s42-kpi-label">⏰ Đã quá hạn 7 ngày</div>
+            <div class="s42-kpi-val" style="color:#c2410c;">${overdueCount}</div>
+            <div style="font-size:11.5px;">Sắp hạn (≤2d): <strong>${allMissing.filter((x) => x.remainingDays >= 0 && x.remainingDays <= 2).length}</strong></div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #1464f4;">
+            <div class="s42-kpi-label">💰 Tổng giá trị W chưa lên WC</div>
+            <div class="s42-kpi-val" style="color:#1464f4;font-size:16px;">${woOps.totalMissingWAmount > 0 ? fmtVnd(woOps.totalMissingWAmount) : '--'}</div>
+            <div style="font-size:11.5px;">Tính từ dòng W trong chi tiết WO</div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #0d8a55;">
+            <div class="s42-kpi-label">✅ WO đã quyết toán đã kiểm</div>
+            <div class="s42-kpi-val" style="color:#0d8a55;">${woOps.settledWoCheckedCount || 0}</div>
+            <div style="font-size:11.5px;">Đã soi dòng chi tiết: <strong>${woOps.hydratedWoCount || 0}</strong></div>
+          </div>
+        </div>
+
+        ${missingZaloHtml}
+
+        <div class="s42-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+            <strong style="font-size:13px;">🚨 Danh sách WO hạng mục W đã quyết toán chưa úp lên WC (${filteredMissing.length})</strong>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              ${[
+                { id: 'ALL', label: `Tất cả (${allMissing.length})` },
+                { id: 'NO_WC', label: `Chưa tạo WC (${noWcCount})` },
+                { id: 'DRAFT', label: `Mới tạo nháp (${draftCount})` },
+                { id: 'OVERDUE', label: `Quá hạn >7d (${overdueCount})` },
+              ]
+                .map(
+                  (f) =>
+                    `<button class="s42-btn s42-wo-filter ${state.woMissingFilter === f.id ? 'primary' : ''}" data-wf="${f.id}" type="button" style="padding:3px 8px;font-size:11.5px;">${esc(f.label)}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead>
+                <tr>
+                  <th>Mã WO</th>
+                  <th>Biển số / VIN</th>
+                  <th>CVDV (đầy đủ)</th>
+                  <th>Hạng mục W (Bảo hành)</th>
+                  <th>Quyết toán</th>
+                  <th>Trạng thái WC</th>
+                  <th>Hạn 7 ngày</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  filteredMissing
+                    .map((m) => {
+                      const wcBadge =
+                        m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+                          ? `<span class="s42-pill yellow">WC nháp chưa nộp</span><div style="font-size:10.5px;color:#64748b;"><code>${esc(m.draftWcNumber || 'DRAFT')}</code></div>`
+                          : `<span class="s42-pill red">Chưa tạo WC</span>`;
+                      const dlBadge =
+                        m.remainingDays < 0
+                          ? `<span class="s42-pill red">Quá hạn ${Math.abs(m.remainingDays)}d</span>`
+                          : m.remainingDays === 0
+                          ? `<span class="s42-pill red">Hôm nay (0d)</span>`
+                          : `<span class="s42-pill ${m.remainingDays <= 2 ? 'red' : m.remainingDays <= 4 ? 'yellow' : 'green'}">Còn ${m.remainingDays}d</span>`;
+                      const wAmtTxt = m.wTotalAmount > 0 ? `<div style="font-size:11px;color:#0f766e;font-weight:600;">${fmtVnd(m.wTotalAmount)}</div>` : '';
+                      const wDetailTxt = m.wSummary
+                        ? `<span class="s42-pill blue">W</span> ${esc(m.wSummary)}`
+                        : esc(m.warrantyLabel);
+                      return `<tr>
                         <td><code>${esc(m.workOrderNumber)}</code></td>
                         <td><strong>${esc(m.licensePlate)}</strong><div style="font-size:11px;color:#64748b;">${esc(m.vin)}</div></td>
                         <td><strong>${esc(m.cvdvFullName)}</strong></td>
-                        <td>${esc(m.warrantyLabel)}</td>
-                        <td>${m.daysSinceCompleted} ngày trước</td>
-                        <td><span class="s42-pill ${m.severity === SEVERITY.RED ? 'red' : 'yellow'}">${m.remainingDays} ngày</span></td>
-                      </tr>`
-                    )
-                    .join('') || '<tr><td colspan="6">Không có WO bảo hành nào quên lên WC.</td></tr>'
+                        <td style="font-size:12px;">${wDetailTxt}${wAmtTxt}</td>
+                        <td style="font-size:11.5px;"><strong>${fmtShortDate(m.settledAt || m.completedAt)}</strong><div style="color:#64748b;">${esc(m.settledLabel || '')} (${m.daysSinceCompleted}d trước)</div></td>
+                        <td>${wcBadge}</td>
+                        <td>${dlBadge}<div style="font-size:10.5px;color:#64748b;">Hạn ${fmtShortDate(m.deadlineDate)}</div></td>
+                      </tr>`;
+                    })
+                    .join('') ||
+                  `<tr><td colspan="7">${
+                    deepMeta
+                      ? 'Không phát hiện lệnh WO hạng mục W đã quyết toán nào chưa úp lên WC trong khoảng thời gian đã chọn.'
+                      : 'Chưa phát hiện lệnh nào — bấm <strong>🔎 Dò WO quyết toán thiếu WC</strong> ở trên để soi sâu từng dòng hạng mục W trên DMS.'
+                  }</td></tr>`
                 }
               </tbody>
             </table>
           </div>
         </div>
+
         <div class="s42-card">
           <strong style="font-size:13px;display:block;margin-bottom:6px;">🚗 Xe nằm xưởng – WO đang mở lâu (${woOps.agingWos.length})</strong>
           <div class="s42-table-wrap">
@@ -10885,14 +11693,16 @@ function mountLevel1Assistant(CONFIG) {
     const wtCnt = state.lastScan ? state.lastScan.wtResults.length : 0;
     const memEnabledCnt = (state.tier2Memories || []).filter((m) => m.enabled !== false).length;
     const ops = state.lastScan?.opsControl;
+    const effectiveWoOps = state.woDeepScan?.woOps || ops?.woOps || null;
     const opsCnt =
       (ops?.returnedWatch?.total || 0) +
-      (ops?.woOps?.missingWcAlerts?.length || 0) +
-      (ops?.woOps?.agingWos?.filter((x) => x.severity === SEVERITY.RED).length || 0);
+      (effectiveWoOps?.missingWcAlerts?.length || 0) +
+      (effectiveWoOps?.agingWos?.filter((x) => x.severity === SEVERITY.RED).length || 0);
     const partsRedCnt = state.partsScan?.audit?.counts?.red || 0;
+    const missingWcUrgent = (effectiveWoOps?.missingWcAlerts || []).filter((x) => x.severity === SEVERITY.RED).length;
     const urgentTotal =
       (ops?.morningBriefing?.counts?.returnedUrgent || 0) +
-      (ops?.morningBriefing?.counts?.missingWcUrgent || 0) +
+      missingWcUrgent +
       (ops?.morningBriefing?.counts?.pendingUrgent || 0) +
       partsRedCnt;
 
@@ -11127,12 +11937,164 @@ function mountLevel1Assistant(CONFIG) {
       });
     });
 
-    bodyEl.querySelectorAll('.s42-ops-subtab').forEach((btn) => {
+    bodyEl.querySelectorAll('[data-jump-ops]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.opsSubTab = btn.getAttribute('data-sub') || 'returned';
+        const sub = btn.getAttribute('data-jump-ops') || 'wo';
+        state.activeTab = 'ops';
+        state.opsSubTab = sub;
         renderActiveTab();
       });
     });
+
+    bodyEl.querySelectorAll('.s42-ops-subtab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.opsSubTab = btn.getAttribute('data-sub') || 'wo';
+        renderActiveTab();
+      });
+    });
+
+    const woLookbackSel = bodyEl.querySelector('#s42-wo-lookback');
+    if (woLookbackSel) {
+      woLookbackSel.addEventListener('change', () => {
+        state.woMissingLookbackDays = Number(woLookbackSel.value || 30);
+        persistState();
+      });
+    }
+
+    const woSettledOnlyChk = bodyEl.querySelector('#s42-wo-settled-only');
+    if (woSettledOnlyChk) {
+      woSettledOnlyChk.addEventListener('change', () => {
+        state.woMissingSettledOnly = Boolean(woSettledOnlyChk.checked);
+        persistState();
+      });
+    }
+
+    bodyEl.querySelectorAll('.s42-wo-filter').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.woMissingFilter = btn.getAttribute('data-wf') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    const scanWoMissingBtn = bodyEl.querySelector('#s42-btn-scan-wo-missing');
+    if (scanWoMissingBtn) {
+      scanWoMissingBtn.addEventListener('click', async () => {
+        scanWoMissingBtn.disabled = true;
+        statusEl.textContent = `Đang dò lệnh WO có hạng mục W đã quyết toán chưa úp lên WC (${state.woMissingLookbackDays} ngày)...`;
+        try {
+          const cachedHydrated = [
+            ...(state.woDeepScan?.enrichedWos || []),
+            ...(state.revScan?.enrichedWos || []),
+          ];
+          const res = await scanSettledWoMissingWc({
+            config: getEffectiveConfig(),
+            lookbackDays: state.woMissingLookbackDays,
+            settledOnly: state.woMissingSettledOnly,
+            cachedWcList: state.lastScan?.rawWcList || state.woDeepScan?.rawWcList || [],
+            cachedWoList: state.lastScan?.rawWoList || [],
+            cachedHydratedWos: cachedHydrated,
+            onProgress: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          state.woDeepScan = res;
+          state.lastWoMissingDiagJson = JSON.stringify(res.diagnosticJson || {}, null, 2);
+          if (state.lastScan?.opsControl) {
+            state.lastScan.opsControl.woOps = res.woOps;
+            if (Array.isArray(res.enrichedWos) && res.enrichedWos.length > 0) {
+              state.lastScan.rawWoList = res.enrichedWos;
+            }
+          }
+          if (res.sessionExpired) {
+            statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
+            toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
+          } else {
+            const foundCnt = res.woOps.missingWcAlerts.length;
+            const rlTxt = res.rateLimited ? ' (DMS tạm giới hạn 429 ở cuối, vẫn giữ đủ phần đã soi)' : '';
+            statusEl.textContent = `Dò xong ${res.totalWosScanned} WO: tìm thấy ${foundCnt} WO hạng mục W đã quyết toán chưa úp WC (${res.woOps.noWcCount} chưa tạo, ${res.woOps.draftOnlyWcCount} mới nháp)${rlTxt}.`;
+            toast(`Tìm thấy ${foundCnt} lệnh WO hạng mục W đã quyết toán chưa úp lên WC!`);
+          }
+          renderActiveTab();
+        } catch (err) {
+          statusEl.textContent = 'Lỗi dò WO thiếu WC: ' + err.message;
+          toast('Lỗi dò WO thiếu WC: ' + err.message);
+        } finally {
+          scanWoMissingBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyWoTsvBtn = bodyEl.querySelector('#s42-btn-copy-wo-tsv');
+    if (copyWoTsvBtn) {
+      copyWoTsvBtn.addEventListener('click', async () => {
+        const list = (state.woDeepScan?.woOps || state.lastScan?.opsControl?.woOps)?.missingWcAlerts || [];
+        if (list.length === 0) return toast('Chưa có dữ liệu WO thiếu WC để copy.');
+        await copyClipboard(buildMissingWcTsv(list));
+        toast(`Đã copy bảng ${list.length} lệnh WO thiếu WC (TSV) dán thẳng Excel!`);
+      });
+    }
+
+    const exportWoXlsxBtn = bodyEl.querySelector('#s42-btn-export-wo-xlsx');
+    if (exportWoXlsxBtn) {
+      exportWoXlsxBtn.addEventListener('click', async () => {
+        const list = (state.woDeepScan?.woOps || state.lastScan?.opsControl?.woOps)?.missingWcAlerts || [];
+        if (list.length === 0) return toast('Chưa có dữ liệu WO thiếu WC để xuất Excel.');
+        try {
+          exportWoXlsxBtn.disabled = true;
+          const XLSX = await loadSheetJsOnDemand();
+          const rows = list.map((m, idx) => ({
+            STT: idx + 1,
+            'Mã WO': m.workOrderNumber,
+            'Biển số': m.licensePlate,
+            VIN: m.vin,
+            'CVDV (họ tên đầy đủ)': m.cvdvFullName,
+            'Trạng thái WO': m.settledLabel || m.woStatus || '',
+            'Ngày quyết toán': m.settledAt ? new Date(m.settledAt).toLocaleDateString('vi-VN') : '',
+            'Số hạng mục W': m.wCount || 0,
+            'Chi tiết hạng mục W': m.wSummary || m.warrantyLabel || '',
+            'Giá trị W ước tính': m.wTotalAmount ? Math.round(m.wTotalAmount) : 0,
+            'Trạng thái WC':
+              m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+                ? `Mới tạo nháp (${m.draftWcNumber || 'DRAFT'})`
+                : 'Chưa tạo WC',
+            'Hạn nộp 7 ngày': m.deadlineDate ? new Date(m.deadlineDate).toLocaleDateString('vi-VN') : '',
+            'Còn lại (ngày)': m.remainingDays,
+          }));
+          const wb = XLSX.utils.book_new();
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'WO_Thieu_WC');
+          const zaloGroups = buildMissingWcZaloGroups(list);
+          if (zaloGroups.length > 0) {
+            XLSX.utils.book_append_sheet(
+              wb,
+              XLSX.utils.json_to_sheet(
+                zaloGroups.map((g) => ({
+                  'CVDV (họ tên đầy đủ)': g.cvdvFullName,
+                  'Số WO thiếu WC': g.count,
+                  'Quá hạn >7d': g.overdueCount,
+                  'Tin nhắn Zalo': g.zaloMessage,
+                }))
+              ),
+              'NhacZalo_CVDV'
+            );
+          }
+          XLSX.writeFile(wb, `S42001_WO_QuyetToan_ThieuWC_${new Date().toISOString().slice(0, 10)}.xlsx`);
+          toast(`Đã xuất Excel ${list.length} lệnh WO quyết toán thiếu WC!`);
+        } catch (err) {
+          toast('Lỗi xuất Excel: ' + err.message);
+        } finally {
+          exportWoXlsxBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyWoDiagBtn = bodyEl.querySelector('#s42-btn-copy-wo-diag');
+    if (copyWoDiagBtn) {
+      copyWoDiagBtn.addEventListener('click', async () => {
+        if (!state.lastWoMissingDiagJson) return;
+        await copyClipboard(state.lastWoMissingDiagJson);
+        toast('Đã copy chẩn đoán WO (đã ẩn PII)! Anh dán gửi em nha.');
+      });
+    }
 
     bodyEl.querySelectorAll('.s42-parts-filter').forEach((btn) => {
       btn.addEventListener('click', () => {

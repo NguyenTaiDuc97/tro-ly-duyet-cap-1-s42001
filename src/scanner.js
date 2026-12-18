@@ -30,6 +30,8 @@ import {
   analyzeWorkOrdersOps,
   buildCvdvKpiBoard,
   buildMorningBriefing,
+  hasWoLineItemDetails,
+  isWoSettled,
 } from './ops-control.js';
 import { discoverPartsApi, evaluatePartOrders } from './parts-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
@@ -376,6 +378,7 @@ export async function scanLevel1Queue(options = {}) {
     totalRawWc: rawWcList.length,
     totalRawWt: rawWtList.length,
     totalRawWo: rawWoList.length,
+    rawWcList,
     rawWoList,
     wcResults,
     wtResults,
@@ -719,3 +722,266 @@ export async function scanTier2History(options = {}) {
     scannedWtCandidates: wtCandidates.length,
   };
 }
+
+/**
+ * Dò sâu các Lệnh sửa chữa (WO) trạng thái ĐÃ QUYẾT TOÁN có hạng mục W (Bảo hành / Chiến dịch)
+ * nhưng CHƯA úp hồ sơ bảo hành lên WC (hoặc mới để bản nháp DRAFT chưa nộp).
+ *
+ * CHỈ ĐỌC (GET-only), tái sử dụng cache WC/WO đã quét + tự giãn nhịp chống HTTP 429,
+ * và chỉ gọi GET work-orders/{id} cho các WO đã quyết toán chưa có WC nộp thật.
+ */
+export async function scanSettledWoMissingWc(options = {}) {
+  const config = options.config || {};
+  const pageLimit = Number(config?.api?.pageLimit || 50);
+  const isMockFetch = typeof options.fetchFn === 'function' || Boolean(options.client);
+  const client =
+    options.client ||
+    createDmsClient({
+      baseUrl: config?.api?.baseUrl,
+      pageLimit,
+      maxConcurrency: 2,
+      fetchFn: options.fetchFn,
+    });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const now = toDateOrNull(options.now) || new Date();
+  const lookbackDays = Math.max(1, Number(options.lookbackDays ?? config?.opsControl?.woMissingWcLookbackDays ?? 30));
+  const maxWoPages = Number(options.maxWoPages || 16);
+  const maxWcPages = Number(options.maxWcPages || 12);
+  const maxHydrate = Math.max(1, Number(options.maxHydrate ?? config?.opsControl?.woMissingWcMaxHydrate ?? 100));
+  const settledOnly = Boolean(options.settledOnly);
+
+  const safeCutoff = new Date(now.getTime() - (lookbackDays + 5) * 24 * 60 * 60 * 1000);
+  const exactCutoff = new Date(now.getTime() - lookbackDays * 24 * 60 * 60 * 1000);
+
+  let sessionExpired = false;
+  let rateLimited = false;
+
+  // 1. Tải hoặc tái sử dụng danh sách WC để đối chiếu chính xác WO nào đã nộp WC
+  let rawWcList = Array.isArray(options.cachedWcList) ? [...options.cachedWcList] : [];
+  if (rawWcList.length === 0) {
+    onProgress('Đang tải danh sách hồ sơ bảo hành (WC) để đối chiếu...');
+    try {
+      const wcPages = await client.getAllWarrantyClaims(
+        {},
+        {
+          maxPages: maxWcPages,
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 400),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc WC, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Đối chiếu WC: đã đọc trang ${page} (${totalCollected} hồ sơ WC)...`),
+        }
+      );
+      if (wcPages.rateLimited) rateLimited = true;
+      rawWcList = wcPages.items || [];
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+      else throw err;
+    }
+  }
+
+  // 2. Gom sẵn WO đã biết (ưu tiên bản đã có chi tiết dòng hạng mục từ Doanh thu / lần dò trước)
+  const woByKey = new Map();
+  const putWo = (wo) => {
+    if (!wo || typeof wo !== 'object') return;
+    const id = getRecordId(wo);
+    const woNo = String(pickFirst(wo, ['workOrderNumber', 'woNumber', 'code']) || '').trim().toUpperCase();
+    const key = id ? `id:${id}` : woNo ? `no:${woNo}` : '';
+    if (!key) return;
+    const prev = woByKey.get(key);
+    if (!prev) {
+      woByKey.set(key, wo);
+    } else if (!hasWoLineItemDetails(prev) && hasWoLineItemDetails(wo)) {
+      woByKey.set(key, { ...prev, ...wo });
+    }
+  };
+
+  const cachedWos = Array.isArray(options.cachedWoList) ? options.cachedWoList : [];
+  const cachedHydrated = Array.isArray(options.cachedHydratedWos) ? options.cachedHydratedWos : [];
+  for (const w of cachedWos) putWo(w);
+  for (const w of cachedHydrated) putWo(w);
+
+  // Kiểm tra cache WO hiện tại đã phủ tới mốc lookbackDays chưa
+  let cacheCoversWindow = false;
+  if (cachedWos.length >= pageLimit) {
+    const tail = cachedWos.slice(-pageLimit);
+    const tailHasRecent = tail.some((wo) => {
+      const dt = toDateOrNull(pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt']));
+      return !dt || dt >= safeCutoff;
+    });
+    if (!tailHasRecent) cacheCoversWindow = true;
+  }
+
+  const startPage = cachedWos.length >= pageLimit ? Math.floor(cachedWos.length / pageLimit) + 1 : 1;
+  let consecutiveOldPages = 0;
+
+  if (!sessionExpired && !cacheCoversWindow && startPage <= maxWoPages) {
+    onProgress(
+      cachedWos.length > 0
+        ? `Dùng sẵn ${cachedWos.length} WO từ bộ nhớ, tải thêm từ trang ${startPage} (${lookbackDays} ngày)...`
+        : `Đang tải danh sách lệnh WO trong ${lookbackDays} ngày gần nhất...`
+    );
+    try {
+      const woPages = await client.getAllWorkOrders(
+        {},
+        {
+          startPage,
+          maxPages: Math.max(1, maxWoPages - startPage + 1),
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 500),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc WO, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Dò WO: đã đọc trang ${page} (${woByKey.size + totalCollected} WO)...`),
+          shouldStop: ({ lastPageItems }) => {
+            if (!Array.isArray(lastPageItems) || lastPageItems.length === 0) return true;
+            let hasRecent = false;
+            for (const wo of lastPageItems) {
+              const dt = toDateOrNull(pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'updatedAt', 'createdAt']));
+              if (!dt || dt >= safeCutoff) {
+                hasRecent = true;
+                break;
+              }
+            }
+            if (!hasRecent) consecutiveOldPages += 1;
+            else consecutiveOldPages = 0;
+            return consecutiveOldPages >= 2;
+          },
+        }
+      );
+      if (woPages.rateLimited) rateLimited = true;
+      for (const item of woPages.items || []) putWo(item);
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+      else if (woByKey.size === 0) throw err;
+    }
+  }
+
+  // 3. Lập tập WO đã nộp WC thật (bỏ CANCELLED và bỏ DRAFT để bắt luôn các WC mới tạo nháp chưa nộp)
+  const submittedWoNumbers = new Set();
+  const submittedWoIds = new Set();
+  for (const wc of rawWcList) {
+    const st = String(wc?.status || '').toUpperCase();
+    if (/CANCELLED|VOID|DELETED|^DRAFT$|NHÁP/i.test(st)) continue;
+    const woNo = pickFirst(wc, ['workOrderNumber', 'woNumber']);
+    const woId = pickFirst(wc, ['workOrderId', 'woId']);
+    if (woNo) submittedWoNumbers.add(String(woNo).trim().toUpperCase());
+    if (woId) submittedWoIds.add(String(woId).trim());
+  }
+
+  // 4. Lọc CHỈ những WO đã quyết toán trong khoảng lookbackDays mà CHƯA có WC nộp thật
+  const allWos = Array.from(woByKey.values());
+  const candidateSettled = [];
+  let reusedHydratedCount = 0;
+
+  for (const wo of allWos) {
+    const settled = isWoSettled(wo);
+    if (settled.cancelled) continue;
+    const eligible = settledOnly ? settled.isStrictlyInvoiced : settled.isSettled;
+    if (!eligible) continue;
+    const settledDt = settled.settledAt || toDateOrNull(wo.updatedAt);
+    if (!settledDt || settledDt < exactCutoff) continue;
+
+    const woNo = String(pickFirst(wo, ['workOrderNumber', 'woNumber', 'code']) || '').trim().toUpperCase();
+    const woId = getRecordId(wo) ? String(getRecordId(wo)).trim() : '';
+    const hasSubmitted = (woNo && submittedWoNumbers.has(woNo)) || (woId && submittedWoIds.has(woId));
+    if (hasSubmitted) continue;
+
+    if (hasWoLineItemDetails(wo)) {
+      reusedHydratedCount += 1;
+      continue;
+    }
+    if (woId) {
+      candidateSettled.push({ wo, woId, settledDt });
+    }
+  }
+
+  // Ưu tiên kiểm tra các WO quyết toán gần nhất trước
+  candidateSettled.sort((a, b) => b.settledDt.getTime() - a.settledDt.getTime());
+
+  // 5. Tải chi tiết work-orders/{id} (chế độ êm concurrency=2, giãn nhịp 350ms) để đọc chính xác từng dòng hạng mục W
+  const detailById = new Map();
+  let sampleDetailRec = null;
+  const hydrateTargets = candidateSettled.slice(0, maxHydrate);
+
+  if (hydrateTargets.length > 0 && !sessionExpired && !rateLimited && options.hydrateDetails !== false) {
+    onProgress(`Đang soi chi tiết hạng mục W cho ${hydrateTargets.length} WO đã quyết toán chưa có WC...`);
+    await client.mapWithConcurrency(
+      hydrateTargets,
+      async (entry, idx) => {
+        if (sessionExpired || rateLimited) return;
+        if ((idx + 1) % 5 === 0 || idx === hydrateTargets.length - 1) {
+          onProgress(`Đang soi hạng mục W trên WO (${idx + 1}/${hydrateTargets.length})...`);
+        }
+        try {
+          const det = unwrapDetail(await client.getWorkOrderDetail(entry.woId)).record;
+          if (det) {
+            detailById.set(String(entry.woId), det);
+            if (!sampleDetailRec) sampleDetailRec = det;
+          }
+        } catch (err) {
+          if (err?.status === 401) sessionExpired = true;
+          else if (err?.status === 429) rateLimited = true;
+        }
+      },
+      2,
+      options.detailDelayMs ?? (isMockFetch ? 0 : 350)
+    );
+  }
+
+  const enrichedWos = allWos.map((wo) => {
+    const id = getRecordId(wo);
+    const det = id ? detailById.get(String(id)) : null;
+    return det ? { ...wo, ...det } : wo;
+  });
+
+  const woOps = analyzeWorkOrdersOps(enrichedWos, rawWcList, config, now, {
+    lookbackDays,
+    minDays: 0,
+    settledOnly,
+  });
+
+  const diagnosticJson = {
+    dealerCode: config?.dealer?.code || 'S42001',
+    feature: 'scanSettledWoMissingWc',
+    lookbackDays,
+    settledOnly,
+    totalWosScanned: enrichedWos.length,
+    totalWcsChecked: rawWcList.length,
+    candidateSettledCount: candidateSettled.length,
+    hydratedCount: detailById.size,
+    reusedHydratedCount,
+    missingWcFound: woOps.missingWcAlerts.length,
+    noWcCount: woOps.noWcCount,
+    draftOnlyWcCount: woOps.draftOnlyWcCount,
+    sessionExpired,
+    rateLimited,
+    woListSampleSchema: allWos.length > 0 ? buildSchemaTree(allWos.slice(0, 2)) : null,
+    woDetailSampleSchema: sampleDetailRec ? buildSchemaTree([sampleDetailRec]) : null,
+  };
+
+  onProgress(
+    `Dò xong ${enrichedWos.length} WO (soi chi tiết ${detailById.size + reusedHydratedCount} WO đã quyết toán): phát hiện ${woOps.missingWcAlerts.length} WO có hạng mục W chưa úp WC.`
+  );
+
+  return {
+    scannedAt: new Date().toISOString(),
+    lookbackDays,
+    settledOnly,
+    totalWosScanned: enrichedWos.length,
+    totalWcsChecked: rawWcList.length,
+    candidateSettledCount: candidateSettled.length,
+    hydratedCount: detailById.size,
+    reusedHydratedCount,
+    sessionExpired,
+    rateLimited,
+    woOps,
+    enrichedWos,
+    rawWcList,
+    diagnosticJson,
+  };
+}
+

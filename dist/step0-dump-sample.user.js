@@ -228,9 +228,10 @@ const CONFIG = {
   },
   "opsControl": {
     "woScanMaxPages": 4,
-    "woMissingWcLookbackDays": 14,
-    "woMissingWcWarnDays": 2,
+    "woMissingWcLookbackDays": 30,
+    "woMissingWcWarnDays": 0,
     "woMissingWcUrgentRemainingDays": 2,
+    "woMissingWcMaxHydrate": 100,
     "woAgingWarnDays": 3,
     "woAgingRedDays": 5,
     "woAgingCriticalDays": 10,
