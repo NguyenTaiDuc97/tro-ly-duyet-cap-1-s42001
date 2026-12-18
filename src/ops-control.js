@@ -240,33 +240,230 @@ export function analyzeReturnedWatchlist(rawWcList = [], rawWtList = [], config 
   };
 }
 
-function isWoClosedOrCancelled(raw) {
+export function isWoSettled(raw) {
   const s = String(raw?.status || raw?.workOrderStatus || '').toUpperCase();
-  if (/(CANCEL|VOID|DELETED|HỦY)/i.test(s)) return { closed: true, cancelled: true };
-  if (/(CLOSED|COMPLETED|INVOICED|SETTLED|FINISHED|DONE|ĐÓNG|HOÀN THÀNH|QUYẾT TOÁN)/i.test(s)) {
-    return { closed: true, cancelled: false };
+  if (/(CANCEL|VOID|DELETED|HỦY)/i.test(s)) {
+    return { isSettled: false, isStrictlyInvoiced: false, cancelled: true, closed: true, settledAt: null, label: 'Đã hủy' };
   }
-  if (raw?.invoicedDate) return { closed: true, cancelled: false };
-  return { closed: false, cancelled: false };
+
+  const invDt = toDateOrNull(pickFirst(raw, ['invoicedDate', 'invoiceDate', 'settledAt', 'paidAt', 'settlementDate']));
+  const endDt = toDateOrNull(pickFirst(raw, ['serviceEndTime', 'completedAt', 'closedAt']));
+
+  const isInvoicedStatus = /(INVOICED|SETTLED|PAID|QUYẾT TOÁN|ĐÃ QUYẾT TOÁN|XUẤT HÓA ĐƠN)/i.test(s);
+  const isClosedStatus = /(CLOSED|COMPLETED|FINISHED|DONE|ĐÓNG|HOÀN THÀNH)/i.test(s);
+
+  if (invDt || isInvoicedStatus) {
+    return {
+      isSettled: true,
+      isStrictlyInvoiced: true,
+      cancelled: false,
+      closed: true,
+      settledAt: invDt || endDt || toDateOrNull(raw?.updatedAt),
+      label: 'Đã quyết toán',
+    };
+  }
+
+  if (isClosedStatus) {
+    return {
+      isSettled: true,
+      isStrictlyInvoiced: false,
+      cancelled: false,
+      closed: true,
+      settledAt: endDt || toDateOrNull(raw?.updatedAt),
+      label: 'Đã hoàn thành / đóng lệnh',
+    };
+  }
+
+  return {
+    isSettled: false,
+    isStrictlyInvoiced: false,
+    cancelled: false,
+    closed: false,
+    settledAt: null,
+    label: s || 'Đang mở',
+  };
+}
+
+function isWoClosedOrCancelled(raw) {
+  const info = isWoSettled(raw);
+  return { closed: info.closed, cancelled: info.cancelled };
+}
+
+export function hasWoLineItemDetails(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  const arrayKeys = [
+    'lineItems',
+    'workOrderLineItems',
+    'partLineItems',
+    'laborItems',
+    'parts',
+    'services',
+    'materialItems',
+    'spareParts',
+    'jobs',
+  ];
+  return arrayKeys.some((k) => Array.isArray(raw[k]) && raw[k].length > 0);
+}
+
+function opsIsBillClassWarranty(bcRaw) {
+  const bc = String(bcRaw || '').trim().toUpperCase();
+  if (!bc) return false;
+  if (
+    bc === 'W' ||
+    bc === 'WARRANTY' ||
+    bc === 'CAMPAIGN' ||
+    bc === 'RECALL' ||
+    bc === 'BẢO HÀNH' ||
+    bc === 'BAO HANH' ||
+    bc === 'GOODWILL'
+  ) {
+    return true;
+  }
+  if (/^W[\s\-_/:(]/.test(bc)) return true;
+  return false;
+}
+
+/**
+ * Trích xuất chính xác các dòng hạng mục W (Bảo hành / Chiến dịch) trong chi tiết WO
+ * (gồm cả Công lao động & Phụ tùng).
+ */
+export function extractWoWarrantyWItems(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      hasWItems: false,
+      hasLineDetails: false,
+      wItems: [],
+      wCount: 0,
+      wTotalAmount: 0,
+      wSummary: '',
+      isCampaign: false,
+      matchedBy: 'NONE',
+    };
+  }
+
+  const laborSources = [
+    ...(Array.isArray(raw.workOrderLineItems) ? raw.workOrderLineItems : []),
+    ...(Array.isArray(raw.lineItems) ? raw.lineItems : []),
+    ...(Array.isArray(raw.laborItems) ? raw.laborItems : []),
+    ...(Array.isArray(raw.services) ? raw.services : []),
+    ...(Array.isArray(raw.jobs) ? raw.jobs : []),
+  ];
+  const partSources = [
+    ...(Array.isArray(raw.partLineItems) ? raw.partLineItems : []),
+    ...(Array.isArray(raw.parts) ? raw.parts : []),
+    ...(Array.isArray(raw.materialItems) ? raw.materialItems : []),
+    ...(Array.isArray(raw.spareParts) ? raw.spareParts : []),
+  ];
+
+  const hasLineDetails = laborSources.length > 0 || partSources.length > 0;
+  const wItems = [];
+  const seenKeys = new Set();
+  let isCampaign = false;
+
+  const inspectList = (list, kind) => {
+    for (const li of list) {
+      if (!li || typeof li !== 'object') continue;
+      const st = String(li.status || li.lineStatus || '').toUpperCase();
+      if (/(CANCEL|VOID|DELETED|REJECT|HỦY)/i.test(st)) continue;
+
+      const bcRaw = pickFirst(li, [
+        'billClassification',
+        'billingClassification',
+        'billType',
+        'paymentType',
+        'payType',
+        'chargeType',
+        'billingType',
+        'payerType',
+        'accountType',
+        'claimType',
+        'warrantyType',
+      ]);
+      const bc = String(bcRaw || '').trim().toUpperCase();
+      const hasCampaign = Array.isArray(li.campaigns) && li.campaigns.length > 0;
+      const isW = opsIsBillClassWarranty(bc) || hasCampaign || li.isWarranty === true || li.isWarrantyItem === true;
+      if (!isW) continue;
+
+      const code = String(
+        pickFirst(li, kind === 'PT' ? ['partCode', 'productCode', 'code', 'sku'] : ['laborCode', 'serviceCode', 'code']) || ''
+      ).trim();
+      const name = String(
+        pickFirst(
+          li,
+          kind === 'PT'
+            ? ['partName', 'productName', 'name', 'description']
+            : ['laborName', 'serviceName', 'name', 'description', 'pscName']
+        ) || ''
+      ).trim();
+      const dedupeKey = `${kind}:${li.id || ''}:${code.toUpperCase()}:${name.toLowerCase()}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const campaignNumber = hasCampaign
+        ? String(li.campaigns[0]?.campaignNumber || li.campaigns[0]?.code || 'FAM').trim()
+        : '';
+      if (hasCampaign || bc === 'CAMPAIGN' || bc === 'RECALL') isCampaign = true;
+
+      const amount =
+        toNumberOrNull(
+          pickFirst(li, [
+            'amountInclTax',
+            'totalInclTax',
+            'totalAmountInclTax',
+            'amountAfterDiscount',
+            'amountExclTax',
+            'totalAmount',
+            'amount',
+          ])
+        ) || 0;
+
+      wItems.push({
+        kind,
+        code,
+        name: name || code || (kind === 'PT' ? 'Phụ tùng bảo hành' : 'Công việc bảo hành'),
+        billClassification: bc || (hasCampaign ? 'W (Chiến dịch)' : 'W'),
+        campaignNumber,
+        amount,
+      });
+    }
+  };
+
+  inspectList(laborSources, 'CLĐ');
+  inspectList(partSources, 'PT');
+
+  const wTotalAmount = wItems.reduce((sum, x) => sum + (Number(x.amount) || 0), 0);
+  const previewNames = wItems
+    .slice(0, 2)
+    .map((x) => `${x.kind === 'PT' ? '[PT] ' : ''}${x.name}`)
+    .join('; ');
+  const extraCount = wItems.length > 2 ? ` (+${wItems.length - 2} mục)` : '';
+  const wSummary = wItems.length > 0 ? `${wItems.length} hạng mục W: ${previewNames}${extraCount}` : '';
+
+  return {
+    hasWItems: wItems.length > 0,
+    hasLineDetails,
+    wItems,
+    wCount: wItems.length,
+    wTotalAmount,
+    wSummary,
+    isCampaign,
+    matchedBy: wItems.length > 0 ? 'LINE_ITEM_W' : 'NONE',
+  };
 }
 
 function detectWoWarrantyIndicator(raw) {
-  const lineItems = [
-    ...(Array.isArray(raw?.lineItems) ? raw.lineItems : []),
-    ...(Array.isArray(raw?.workOrderLineItems) ? raw.workOrderLineItems : []),
-    ...(Array.isArray(raw?.partLineItems) ? raw.partLineItems : []),
-    ...(Array.isArray(raw?.laborItems) ? raw.laborItems : []),
-    ...(Array.isArray(raw?.parts) ? raw.parts : []),
-  ];
+  const wInfo = extractWoWarrantyWItems(raw);
+  if (wInfo.hasWItems) {
+    const firstCamp = wInfo.wItems.find((x) => x.campaignNumber);
+    const label = wInfo.isCampaign
+      ? `Chiến dịch (${firstCamp?.campaignNumber || 'FAM'}) • ${wInfo.wCount} mục W`
+      : `Hạng mục W (${wInfo.wCount} mục)`;
+    return { isWarranty: true, label, wInfo, matchedBy: 'LINE_ITEM_W' };
+  }
 
-  for (const li of lineItems) {
-    const bc = String(li?.billClassification || li?.paymentType || li?.payType || li?.chargeType || '').trim().toUpperCase();
-    if (bc === 'W' || bc === 'WARRANTY' || bc === 'CAMPAIGN' || bc === 'RECALL' || bc === 'BẢO HÀNH') {
-      return { isWarranty: true, label: bc === 'CAMPAIGN' || bc === 'RECALL' ? 'Chiến dịch' : 'Hạng mục W (Bảo hành)' };
-    }
-    if (Array.isArray(li?.campaigns) && li.campaigns.length > 0) {
-      return { isWarranty: true, label: `Chiến dịch (${li.campaigns[0]?.campaignNumber || 'FAM'})` };
-    }
+  // Nếu đã có đầy đủ chi tiết dòng mà KHÔNG có bất kỳ dòng nào phân loại W -> không báo nhầm từ tiêu đề
+  if (wInfo.hasLineDetails) {
+    return { isWarranty: false, label: '', wInfo, matchedBy: 'NONE' };
   }
 
   const metaText = [
@@ -282,15 +479,20 @@ function detectWoWarrantyIndicator(raw) {
     .filter(Boolean)
     .join(' ');
 
-  if (/(warranty|bảo hành|campaign|chiến dịch|recall|fam)/i.test(metaText) || String(raw?.billClassification || '').toUpperCase() === 'W') {
-    return { isWarranty: true, label: /campaign|chiến dịch|recall|fam/i.test(metaText) ? 'Chiến dịch' : 'Lệnh Bảo hành' };
+  if (/(warranty|bảo hành|campaign|chiến dịch|recall|fam)/i.test(metaText) || opsIsBillClassWarranty(raw?.billClassification)) {
+    return {
+      isWarranty: true,
+      label: /campaign|chiến dịch|recall|fam/i.test(metaText) ? 'Chiến dịch (tiêu đề WO)' : 'Lệnh Bảo hành (chưa tải dòng W)',
+      wInfo,
+      matchedBy: 'WO_HEADER',
+    };
   }
 
   if (raw?.isWarranty === true || raw?.hasWarranty === true) {
-    return { isWarranty: true, label: 'Lệnh Bảo hành' };
+    return { isWarranty: true, label: 'Lệnh Bảo hành (chưa tải dòng W)', wInfo, matchedBy: 'WO_HEADER' };
   }
 
-  return { isWarranty: false, label: '' };
+  return { isWarranty: false, label: '', wInfo, matchedBy: 'NONE' };
 }
 
 function classifyWoAgingReason(raw) {
@@ -323,33 +525,150 @@ function classifyWoAgingReason(raw) {
 }
 
 /**
- * 1B. Săn WO bảo hành đã hoàn thành nhưng QUÊN TẠO WC (trước hạn 7 ngày WC-02)
+ * Tạo danh sách tin nhắn Zalo gom theo HỌ TÊN ĐẦY ĐỦ từng CVDV nhắc úp hồ sơ WC
+ * cho các lệnh WO có hạng mục W đã quyết toán.
+ */
+export function buildMissingWcZaloGroups(missingWcAlerts = []) {
+  const byCvdv = new Map();
+  for (const m of missingWcAlerts || []) {
+    const name = m.cvdvFullName || MISSING_DATA_LABEL;
+    if (!byCvdv.has(name)) byCvdv.set(name, []);
+    byCvdv.get(name).push(m);
+  }
+
+  const groups = [];
+  for (const [cvdvFullName, list] of byCvdv.entries()) {
+    const lines = [];
+    if (cvdvFullName === MISSING_DATA_LABEL) {
+      lines.push(`Có ${list.length} lệnh WO hạng mục W đã quyết toán nhưng chưa úp WC (chưa rõ tên CVDV, anh em check lại giúp a nha):`);
+    } else {
+      lines.push(`${cvdvFullName} ơi, mấy lệnh WO bảo hành (hạng mục W) này đã quyết toán rồi mà chưa thấy úp hồ sơ WC lên duyệt, làm sớm dùm a kẻo quá hạn 7 ngày nha:`);
+    }
+
+    list.forEach((m, idx) => {
+      const dlTxt =
+        m.remainingDays < 0
+          ? `đã quá hạn 7 ngày mất ${Math.abs(m.remainingDays)} ngày rồi`
+          : m.remainingDays === 0
+          ? 'hôm nay là hạn chót 7 ngày rồi'
+          : `còn ${m.remainingDays} ngày trước hạn 7 ngày (hạn ${opsFmtDateShort(m.deadlineDate)})`;
+      const wcStateTxt =
+        m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+          ? `mới tạo WC nháp (${m.draftWcNumber || 'DRAFT'}) chưa bấm nộp lên duyệt`
+          : 'chưa tạo hồ sơ WC trên DMS';
+      const itemTxt = m.wSummary ? ` • ${m.wSummary}` : ` • ${m.warrantyLabel}`;
+      const settledTxt = m.settledAt ? `quyết toán ${opsFmtDateShort(m.settledAt)}` : `xong ${m.daysSinceCompleted} ngày trước`;
+      lines.push(`${idx + 1}. ${m.workOrderNumber} (${m.licensePlate}): ${settledTxt}${itemTxt} — ${wcStateTxt}, ${dlTxt}.`);
+    });
+
+    lines.push('Úp xong nhắn a vào kiểm duyệt liền nha!');
+    groups.push({
+      cvdvFullName,
+      count: list.length,
+      overdueCount: list.filter((x) => x.remainingDays < 0).length,
+      draftCount: list.filter((x) => x.wcUploadStatus === 'DRAFT_NOT_SUBMITTED').length,
+      zaloMessage: lines.join('\n'),
+    });
+  }
+
+  return groups;
+}
+
+/**
+ * Xuất bảng TSV để copy dán trực tiếp Excel / Google Sheet cho danh sách WO quyết toán thiếu WC.
+ */
+export function buildMissingWcTsv(missingWcAlerts = []) {
+  const headers = [
+    'STT',
+    'Mã WO',
+    'Biển số',
+    'VIN',
+    'CVDV (họ tên đầy đủ)',
+    'Trạng thái WO',
+    'Ngày quyết toán',
+    'Số hạng mục W',
+    'Chi tiết hạng mục W',
+    'Giá trị W ước tính',
+    'Trạng thái WC',
+    'Hạn nộp 7 ngày',
+    'Còn lại (ngày)',
+  ];
+  const sanitize = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+  const rows = [headers.join('\t')];
+  (missingWcAlerts || []).forEach((m, idx) => {
+    const wcStatusLabel =
+      m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+        ? `Mới tạo nháp (${m.draftWcNumber || 'DRAFT'})`
+        : 'Chưa tạo WC';
+    rows.push(
+      [
+        idx + 1,
+        m.workOrderNumber,
+        m.licensePlate,
+        m.vin,
+        m.cvdvFullName,
+        m.settledLabel || m.woStatus || '',
+        opsFmtDateFull(m.settledAt || m.completedAt),
+        m.wCount || 0,
+        m.wSummary || m.warrantyLabel || '',
+        m.wTotalAmount ? Math.round(m.wTotalAmount) : '',
+        wcStatusLabel,
+        opsFmtDateFull(m.deadlineDate),
+        m.remainingDays,
+      ]
+        .map(sanitize)
+        .join('\t')
+    );
+  });
+  return rows.join('\n');
+}
+
+/**
+ * 1B. Săn WO có hạng mục W (bảo hành) trạng thái đã quyết toán / hoàn thành
+ * nhưng CHƯA úp hồ sơ bảo hành lên WC (hoặc mới để bản nháp DRAFT, trước hạn 7 ngày WC-02)
  * & Liệt kê xe nằm xưởng lâu ngày (WIP Aging).
  */
-export function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowInput = new Date()) {
+export function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}, nowInput = new Date(), options = {}) {
   const now = toDateOrNull(nowInput) || new Date();
   const firstSubmitDays = Number(config?.wc?.deadlines?.firstSubmitDays ?? 7);
-  const lookbackDays = Number(config?.opsControl?.woMissingWcLookbackDays ?? 14);
-  const missingWarnDays = Number(config?.opsControl?.woMissingWcWarnDays ?? 2);
+  const lookbackDays = Number(options.lookbackDays ?? config?.opsControl?.woMissingWcLookbackDays ?? 30);
+  const missingWarnDays = Number(options.minDays ?? config?.opsControl?.woMissingWcWarnDays ?? 0);
   const missingUrgentRemaining = Number(config?.opsControl?.woMissingWcUrgentRemainingDays ?? 2);
   const agingWarnDays = Number(config?.opsControl?.woAgingWarnDays ?? 3);
   const agingRedDays = Number(config?.opsControl?.woAgingRedDays ?? 5);
   const agingCriticalDays = Number(config?.opsControl?.woAgingCriticalDays ?? 10);
+  const strictlyInvoicedOnly = Boolean(options.settledOnly);
 
-  // Tập các WO đã có đề xuất WC (không tính WC đã CANCELLED)
-  const linkedWoNumbers = new Set();
-  const linkedWoIds = new Set();
+  // Tách rõ: WO đã nộp WC thật (không tính CANCELLED và không tính DRAFT) vs WO chỉ mới tạo bản nháp DRAFT
+  const submittedWoNumbers = new Set();
+  const submittedWoIds = new Set();
+  const draftWcByWoNumber = new Map();
+  const draftWcByWoId = new Map();
+
   for (const wc of rawWcList || []) {
     const st = String(wc?.status || '').toUpperCase();
-    if (/CANCELLED/i.test(st)) continue;
+    if (/CANCELLED|VOID|DELETED/i.test(st)) continue;
     const woNo = pickFirst(wc, ['workOrderNumber', 'woNumber']);
     const woId = pickFirst(wc, ['workOrderId', 'woId']);
-    if (woNo) linkedWoNumbers.add(String(woNo).trim().toUpperCase());
-    if (woId) linkedWoIds.add(String(woId).trim());
+    const isDraft = /^DRAFT$/i.test(st) || /NHÁP/i.test(st);
+    if (isDraft) {
+      if (woNo && !draftWcByWoNumber.has(String(woNo).trim().toUpperCase())) {
+        draftWcByWoNumber.set(String(woNo).trim().toUpperCase(), wc);
+      }
+      if (woId && !draftWcByWoId.has(String(woId).trim())) {
+        draftWcByWoId.set(String(woId).trim(), wc);
+      }
+      continue;
+    }
+    if (woNo) submittedWoNumbers.add(String(woNo).trim().toUpperCase());
+    if (woId) submittedWoIds.add(String(woId).trim());
   }
 
   const missingWcAlerts = [];
   const agingWos = [];
+  let hydratedWoCount = 0;
+  let settledWoCheckedCount = 0;
+  let unhydratedSettledCount = 0;
 
   for (const wo of rawWoList || []) {
     if (!wo || typeof wo !== 'object') continue;
@@ -359,34 +678,66 @@ export function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}
     const vin = String(pickFirst(wo, ['vin', 'vehicleVin']) || '').trim();
     const cvdvFullName = extractCvdvName(wo, 'WO');
     const status = String(wo.status || wo.workOrderStatus || '').toUpperCase();
-    const { closed, cancelled } = isWoClosedOrCancelled(wo);
-    if (cancelled) continue;
+    const settledInfo = isWoSettled(wo);
+    if (settledInfo.cancelled) continue;
+
+    const lineLoaded = hasWoLineItemDetails(wo);
+    if (lineLoaded) hydratedWoCount += 1;
 
     const openedAt = toDateOrNull(pickFirst(wo, ['repairOrderOpenedAt', 'openedAt', 'createdAt']));
-    const completedAt = toDateOrNull(pickFirst(wo, ['serviceEndTime', 'invoicedDate', 'completedAt', 'closedAt']));
-    const hasLinkedWc =
-      (woNumber && linkedWoNumbers.has(woNumber.toUpperCase())) ||
-      (woId && linkedWoIds.has(woId));
+    const completedAt = settledInfo.settledAt || toDateOrNull(pickFirst(wo, ['invoicedDate', 'serviceEndTime', 'completedAt', 'closedAt']));
+    const hasSubmittedWc =
+      (woNumber && submittedWoNumbers.has(woNumber.toUpperCase())) ||
+      (woId && submittedWoIds.has(woId));
+    const draftWc =
+      (!hasSubmittedWc && woNumber ? draftWcByWoNumber.get(woNumber.toUpperCase()) : null) ||
+      (!hasSubmittedWc && woId ? draftWcByWoId.get(woId) : null) ||
+      null;
 
-    // (1) Săn WO bảo hành đã hoàn thành mà quên lên WC
+    const isEligibleSettled = strictlyInvoicedOnly ? settledInfo.isStrictlyInvoiced : settledInfo.isSettled;
+
+    if (isEligibleSettled) {
+      settledWoCheckedCount += 1;
+      if (!lineLoaded && !hasSubmittedWc) unhydratedSettledCount += 1;
+    }
+
+    // (1) Săn WO có hạng mục W (bảo hành) đã quyết toán / hoàn thành nhưng chưa úp hồ sơ WC lên duyệt
     const warrantyInfo = detectWoWarrantyIndicator(wo);
-    if (warrantyInfo.isWarranty && !hasLinkedWc && (completedAt || closed)) {
+    if (warrantyInfo.isWarranty && !hasSubmittedWc && isEligibleSettled) {
       const baseDt = completedAt || toDateOrNull(wo.updatedAt);
       const daysSinceCompleted = baseDt ? opsDiffDays(baseDt, now) : null;
       if (daysSinceCompleted !== null && daysSinceCompleted >= missingWarnDays && daysSinceCompleted <= lookbackDays) {
         const deadlineDate = opsAddDays(baseDt, firstSubmitDays);
         const remainingDays = opsDiffDays(now, deadlineDate);
         const severity = remainingDays <= missingUrgentRemaining ? SEVERITY.RED : SEVERITY.YELLOW;
+        const wInfo = warrantyInfo.wInfo || {};
+        const draftWcNumber = draftWc
+          ? String(pickFirst(draftWc, ['warrantyClaimNumber', 'claimNumber', 'code']) || draftWc.id || 'DRAFT')
+          : null;
         missingWcAlerts.push({
+          woId,
           workOrderNumber: woNumber || woId || MISSING_DATA_LABEL,
           licensePlate: plate || MISSING_DATA_LABEL,
           vin: vin || MISSING_DATA_LABEL,
           cvdvFullName,
+          woStatus: status,
+          settledLabel: settledInfo.label,
+          isStrictlyInvoiced: settledInfo.isStrictlyInvoiced,
           warrantyLabel: warrantyInfo.label,
+          matchedBy: warrantyInfo.matchedBy,
+          wItems: wInfo.wItems || [],
+          wCount: wInfo.wCount || 0,
+          wTotalAmount: wInfo.wTotalAmount || 0,
+          wSummary: wInfo.wSummary || '',
+          isCampaign: Boolean(wInfo.isCampaign),
+          wcUploadStatus: draftWc ? 'DRAFT_NOT_SUBMITTED' : 'NO_WC',
+          draftWcNumber,
+          settledAt: baseDt.toISOString(),
           completedAt: baseDt.toISOString(),
           deadlineDate: deadlineDate.toISOString(),
           daysSinceCompleted,
           remainingDays,
+          isOverdue: remainingDays < 0,
           severity,
           customerRequest: String(wo.customerRequest || '').trim().slice(0, 100),
         });
@@ -394,7 +745,7 @@ export function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}
     }
 
     // (2) Xe nằm xưởng lâu ngày (WO đang mở)
-    if (!closed && openedAt) {
+    if (!settledInfo.closed && openedAt) {
       const openDays = opsDiffDays(openedAt, now);
       if (openDays !== null && openDays >= agingWarnDays) {
         const reason = classifyWoAgingReason(wo);
@@ -445,7 +796,14 @@ export function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}
           : m.remainingDays === 0
           ? 'hôm nay là hạn chót 7 ngày rồi'
           : `còn ${m.remainingDays} ngày trước hạn 7 ngày (hạn ${opsFmtDateShort(m.deadlineDate)})`;
-      lines.push(`${idx++}. WO ${m.workOrderNumber} (${m.licensePlate}): có ${m.warrantyLabel}, xong ${m.daysSinceCompleted} ngày rồi mà chưa thấy lên WC, tạo liền kẻo trễ (${dlTxt}).`);
+      const wcStateTxt =
+        m.wcUploadStatus === 'DRAFT_NOT_SUBMITTED'
+          ? `mới tạo WC nháp (${m.draftWcNumber || 'DRAFT'}) chưa nộp lên duyệt`
+          : 'chưa thấy úp lên WC';
+      const detailTxt = m.wSummary || m.warrantyLabel;
+      lines.push(
+        `${idx++}. WO ${m.workOrderNumber} (${m.licensePlate}): ${detailTxt}, ${m.settledLabel.toLowerCase()} ${m.daysSinceCompleted} ngày trước mà ${wcStateTxt}, làm liền kẻo trễ (${dlTxt}).`
+      );
     }
     for (const a of grp.aging) {
       lines.push(`${idx++}. WO ${a.workOrderNumber} (${a.licensePlate}): xe mở lệnh ${a.openDays} ngày rồi (${a.reasonLabel}), cập nhật tiến độ hoặc đóng lệnh giúp a nha.`);
@@ -461,7 +819,15 @@ export function analyzeWorkOrdersOps(rawWoList = [], rawWcList = [], config = {}
 
   return {
     scannedWoCount: (rawWoList || []).length,
+    hydratedWoCount,
+    settledWoCheckedCount,
+    unhydratedSettledCount,
+    noWcCount: missingWcAlerts.filter((x) => x.wcUploadStatus === 'NO_WC').length,
+    draftOnlyWcCount: missingWcAlerts.filter((x) => x.wcUploadStatus === 'DRAFT_NOT_SUBMITTED').length,
+    overdueWcCount: missingWcAlerts.filter((x) => x.isOverdue).length,
+    totalMissingWAmount: missingWcAlerts.reduce((s, x) => s + (Number(x.wTotalAmount) || 0), 0),
     missingWcAlerts,
+    missingWcZaloByCvdv: buildMissingWcZaloGroups(missingWcAlerts),
     agingWos,
     zaloByCvdv,
   };

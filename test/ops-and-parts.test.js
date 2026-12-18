@@ -12,9 +12,13 @@ import {
   analyzeUnbilledApproved,
   analyzeWorkOrdersOps,
   buildCvdvKpiBoard,
+  buildMissingWcTsv,
+  buildMissingWcZaloGroups,
   buildMorningBriefing,
+  extractWoWarrantyWItems,
 } from '../src/ops-control.js';
 import { discoverPartsApi, evaluatePartOrders } from '../src/parts-control.js';
+import { scanSettledWoMissingWc } from '../src/scanner.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'rules.json'), 'utf8'));
@@ -411,3 +415,233 @@ test('Stage 2 real DMS purchase-orders schema: shows purchaseNumber (never UUID)
   assert.doesNotMatch(audit.zaloForPartsTeam, /ab7f063b/);
   assert.match(audit.zaloForPartsTeam, /Đơn S42001PO26121210/);
 });
+
+test('WO settled W-item detector: extracts labor+part W items, flags NO_WC & DRAFT_NOT_SUBMITTED from day 0, ignores C-only WOs', () => {
+  const now = new Date('2026-12-18T09:00:00');
+  const rawWos = [
+    // 1) Đã quyết toán hôm nay (0 ngày), có 1 CLĐ W + 1 PT W + 1 CLĐ C -> PHẢI BÁO NO_WC
+    {
+      id: 'wo-1',
+      workOrderNumber: 'S42001-WO-261218-0001',
+      licensePlate: '66A12345',
+      vin: 'RLLV0000000000001',
+      assignedServiceAdvisorName: 'Nguyễn Hoàng Phúc',
+      status: 'INVOICED',
+      invoicedDate: '2026-12-18T08:00:00',
+      workOrderLineItems: [
+        { id: 'l1', laborCode: 'L01', laborName: 'Thay càng chữ I', billClassification: 'W', amountInclTax: 450000 },
+        { id: 'l2', laborCode: 'L02', laborName: 'Rửa xe', billClassification: 'C', amountInclTax: 100000 },
+      ],
+      partLineItems: [
+        { id: 'p1', partCode: 'PT-CI', partName: 'Càng chữ I sau', billClassification: 'W', amountInclTax: 2100000 },
+      ],
+    },
+    // 2) Đã quyết toán 9 ngày trước (quá hạn 7 ngày), chỉ mới tạo WC nháp DRAFT -> PHẢI BÁO DRAFT_NOT_SUBMITTED & overdue
+    {
+      id: 'wo-2',
+      workOrderNumber: 'S42001-WO-261209-0002',
+      licensePlate: '66A67890',
+      vin: 'RLLV0000000000002',
+      assignedServiceAdvisorName: 'Dương Châu Chánh',
+      status: 'INVOICED',
+      invoicedDate: '2026-12-09T10:00:00',
+      workOrderLineItems: [
+        { id: 'l3', laborCode: 'L03', laborName: 'Cập nhật phần mềm BMS', billClassification: 'W', amountInclTax: 300000 },
+      ],
+    },
+    // 3) Đã quyết toán nhưng TẤT CẢ dòng đều là C (khách trả) -> KHÔNG được báo nhầm dù customerRequest ghi "bảo hành"
+    {
+      id: 'wo-3',
+      workOrderNumber: 'S42001-WO-261216-0003',
+      licensePlate: '66A99999',
+      assignedServiceAdvisorName: 'Ngô Thị Như Ý',
+      status: 'INVOICED',
+      invoicedDate: '2026-12-16T10:00:00',
+      customerRequest: 'Khách hỏi bảo hành nhưng tự trả phí thay lọc gió',
+      workOrderLineItems: [
+        { id: 'l4', laborCode: 'L04', laborName: 'Thay lọc gió điều hòa', billClassification: 'C', amountInclTax: 200000 },
+      ],
+    },
+    // 4) Đã quyết toán có hạng mục W nhưng đã nộp WC lên duyệt cấp 1 -> KHÔNG báo
+    {
+      id: 'wo-4',
+      workOrderNumber: 'S42001-WO-261215-0004',
+      licensePlate: '66A44444',
+      assignedServiceAdvisorName: 'Nguyễn Hoàng Phúc',
+      status: 'INVOICED',
+      invoicedDate: '2026-12-15T10:00:00',
+      workOrderLineItems: [
+        { id: 'l5', laborCode: 'L05', laborName: 'Thay cảm biến ABS', billClassification: 'W', amountInclTax: 500000 },
+      ],
+    },
+  ];
+
+  const rawWcs = [
+    {
+      warrantyClaimNumber: 'WC-S42001-26-12-10-0002',
+      workOrderNumber: 'S42001-WO-261209-0002',
+      status: 'DRAFT',
+    },
+    {
+      warrantyClaimNumber: 'WC-S42001-26-12-16-0004',
+      workOrderNumber: 'S42001-WO-261215-0004',
+      status: 'PENDING_LEVEL_1_APPROVAL',
+    },
+  ];
+
+  const wCheck = extractWoWarrantyWItems(rawWos[0]);
+  assert.equal(wCheck.hasWItems, true);
+  assert.equal(wCheck.wCount, 2);
+  assert.equal(wCheck.wTotalAmount, 2550000);
+
+  const ops = analyzeWorkOrdersOps(rawWos, rawWcs, CONFIG, now);
+  assert.equal(ops.missingWcAlerts.length, 2, 'Phải bắt đúng 2 WO: wo-1 (chưa tạo WC) và wo-2 (mới tạo nháp DRAFT)');
+  assert.equal(ops.noWcCount, 1);
+  assert.equal(ops.draftOnlyWcCount, 1);
+  assert.equal(ops.overdueWcCount, 1);
+
+  const overdueDraft = ops.missingWcAlerts[0];
+  assert.equal(overdueDraft.workOrderNumber, 'S42001-WO-261209-0002');
+  assert.equal(overdueDraft.wcUploadStatus, 'DRAFT_NOT_SUBMITTED');
+  assert.equal(overdueDraft.draftWcNumber, 'WC-S42001-26-12-10-0002');
+  assert.equal(overdueDraft.remainingDays, -2);
+  assert.equal(overdueDraft.severity, SEVERITY.RED);
+
+  const todayNew = ops.missingWcAlerts[1];
+  assert.equal(todayNew.workOrderNumber, 'S42001-WO-261218-0001');
+  assert.equal(todayNew.wcUploadStatus, 'NO_WC');
+  assert.equal(todayNew.wCount, 2);
+  assert.equal(todayNew.wTotalAmount, 2550000);
+  assert.equal(todayNew.daysSinceCompleted, 0);
+
+  const zaloGroups = buildMissingWcZaloGroups(ops.missingWcAlerts);
+  assert.equal(zaloGroups.length, 2);
+  const chanhZalo = zaloGroups.find((z) => z.cvdvFullName === 'Dương Châu Chánh');
+  assert.match(chanhZalo.zaloMessage, /mới tạo WC nháp \(WC-S42001-26-12-10-0002\)/);
+  assert.match(chanhZalo.zaloMessage, /quá hạn 7 ngày mất 2 ngày/);
+
+  const tsv = buildMissingWcTsv(ops.missingWcAlerts);
+  assert.match(tsv, /S42001-WO-261218-0001/);
+  assert.match(tsv, /Mới tạo nháp \(WC-S42001-26-12-10-0002\)/);
+});
+
+test('scanSettledWoMissingWc uses strictly GET, hydrates only settled WOs without submitted WC, and finds hidden W line items', async () => {
+  const now = new Date('2026-12-18T10:00:00');
+  const requestedUrls = [];
+  const mockFetch = async (url, init = {}) => {
+    assert.equal((init.method || 'GET').toUpperCase(), 'GET', 'Phải 100% chỉ đọc GET');
+    requestedUrls.push(String(url));
+    const okJson = (body) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+
+    if (String(url).includes('/work-orders/wo-settled-w')) {
+      return okJson({
+        data: {
+          id: 'wo-settled-w',
+          workOrderNumber: 'S42001-WO-261214-0010',
+          licensePlate: '66A54880',
+          vin: 'RLLV0000000000010',
+          assignedServiceAdvisorName: 'Nguyễn Hoàng Phúc',
+          status: 'INVOICED',
+          invoicedDate: '2026-12-14T15:00:00',
+          workOrderLineItems: [
+            { id: 'wl1', laborCode: 'W-100', laborName: 'Thay mô-tơ gạt mưa', billClassification: 'W', amountInclTax: 600000 },
+          ],
+          partLineItems: [
+            { id: 'wp1', partCode: 'PT-GM', partName: 'Mô-tơ gạt mưa', billClassification: 'W', amountInclTax: 1400000 },
+          ],
+        },
+      });
+    }
+    if (String(url).includes('/work-orders/wo-settled-c')) {
+      return okJson({
+        data: {
+          id: 'wo-settled-c',
+          workOrderNumber: 'S42001-WO-261215-0011',
+          licensePlate: '66A11122',
+          status: 'INVOICED',
+          invoicedDate: '2026-12-15T15:00:00',
+          workOrderLineItems: [
+            { id: 'cl1', laborCode: 'C-100', laborName: 'Bảo dưỡng 12.000km', billClassification: 'C', amountInclTax: 500000 },
+          ],
+        },
+      });
+    }
+    if (String(url).includes('/work-orders?')) {
+      // Danh sách summary KHÔNG trả về lineItems (giống DMS thật)
+      return okJson({
+        data: [
+          {
+            id: 'wo-settled-w',
+            workOrderNumber: 'S42001-WO-261214-0010',
+            licensePlate: '66A54880',
+            assignedServiceAdvisorName: 'Nguyễn Hoàng Phúc',
+            status: 'INVOICED',
+            invoicedDate: '2026-12-14T15:00:00',
+          },
+          {
+            id: 'wo-settled-c',
+            workOrderNumber: 'S42001-WO-261215-0011',
+            licensePlate: '66A11122',
+            assignedServiceAdvisorName: 'Dương Châu Chánh',
+            status: 'INVOICED',
+            invoicedDate: '2026-12-15T15:00:00',
+          },
+          {
+            id: 'wo-already-wc',
+            workOrderNumber: 'S42001-WO-261213-0012',
+            licensePlate: '66A33344',
+            status: 'INVOICED',
+            invoicedDate: '2026-12-13T15:00:00',
+          },
+          {
+            id: 'wo-still-open',
+            workOrderNumber: 'S42001-WO-261217-0013',
+            licensePlate: '66A55566',
+            status: 'IN_PROGRESS',
+            createdAt: '2026-12-17T08:00:00',
+          },
+        ],
+        total: 4,
+        page: 1,
+        limit: 50,
+      });
+    }
+    return okJson({ data: [], total: 0, page: 1, limit: 50 });
+  };
+
+  const cachedWcs = [
+    {
+      warrantyClaimNumber: 'WC-S42001-26-12-14-0012',
+      workOrderNumber: 'S42001-WO-261213-0012',
+      status: 'APPROVED',
+    },
+  ];
+
+  const res = await scanSettledWoMissingWc({
+    config: CONFIG,
+    fetchFn: mockFetch,
+    cachedWcList: cachedWcs,
+    lookbackDays: 30,
+    now,
+  });
+
+  assert.equal(res.hydratedCount, 2, 'Chỉ tải chi tiết 2 WO đã quyết toán chưa có WC (bỏ qua wo-already-wc và wo-still-open)');
+  assert.ok(!requestedUrls.some((u) => u.includes('wo-already-wc')), 'Không gọi detail cho WO đã nộp WC');
+  assert.ok(!requestedUrls.some((u) => u.includes('wo-still-open')), 'Không gọi detail cho WO đang mở chưa quyết toán');
+
+  assert.equal(res.woOps.missingWcAlerts.length, 1);
+  const found = res.woOps.missingWcAlerts[0];
+  assert.equal(found.workOrderNumber, 'S42001-WO-261214-0010');
+  assert.equal(found.cvdvFullName, 'Nguyễn Hoàng Phúc');
+  assert.equal(found.wCount, 2);
+  assert.equal(found.wTotalAmount, 2000000);
+  assert.equal(found.matchedBy, 'LINE_ITEM_W');
+  assert.equal(found.remainingDays, 3);
+});
+
