@@ -178,6 +178,7 @@ export function mountLevel1Assistant(CONFIG) {
     woMissingFilter: 'ALL',
     woMissingSettledOnly: Boolean(saved.woMissingSettledOnly || false),
     woDeepScan: null,
+    isScanningWoMissing: false,
     lastWoMissingDiagJson: '',
     partsScan: null,
     partsFilterType: 'ALL',
@@ -514,11 +515,12 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.3</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.4</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
+          <button class="s42-btn" id="s42-btn-scan-wo-quick" type="button" style="background:#f59e0b;color:#111827;border-color:#d97706;font-weight:700;" title="Bấm 1 cái biết ngay bao nhiêu lệnh WO hạng mục W đã quyết toán chưa úp bảo hành lên WC">🔎 WO chưa úp WC <span id="s42-cnt-wo-missing" style="display:none;background:#dc2626;color:#fff;padding:1px 6px;border-radius:999px;font-size:11px;margin-left:3px;">0</span></button>
           <button class="s42-btn" id="s42-btn-scan-recent" type="button" title="Chạy thử trên 5 WC &amp; 5 WT gần nhất để đối chiếu tay">🧪 Thử 5 WC + 5 WT</button>
           <button class="s42-btn" id="s42-btn-close" type="button">✕ Đóng</button>
         </div>
@@ -2844,6 +2846,17 @@ export function mountLevel1Assistant(CONFIG) {
     if (t2CntEl) t2CntEl.textContent = String(memEnabledCnt);
     const opsCntEl = overlay.querySelector('#s42-cnt-ops');
     if (opsCntEl) opsCntEl.textContent = String(opsCnt);
+    const woMissBadgeEl = overlay.querySelector('#s42-cnt-wo-missing');
+    if (woMissBadgeEl) {
+      const missCnt = effectiveWoOps?.missingWcAlerts?.length || 0;
+      if (state.woDeepScan || missCnt > 0) {
+        woMissBadgeEl.textContent = String(missCnt);
+        woMissBadgeEl.style.display = 'inline-block';
+        woMissBadgeEl.style.background = missCnt > 0 ? '#dc2626' : '#0d8a55';
+      } else {
+        woMissBadgeEl.style.display = 'none';
+      }
+    }
     const partsCntEl = overlay.querySelector('#s42-cnt-parts');
     if (partsCntEl) partsCntEl.textContent = String(partsRedCnt);
     const urgCntEl = overlay.querySelector('#s42-cnt-urgent');
@@ -2865,6 +2878,69 @@ export function mountLevel1Assistant(CONFIG) {
     else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
 
     bindDynamicEvents();
+  }
+
+  async function runWoMissingWcDeepScan() {
+    if (state.isScanningWoMissing) return;
+    state.isScanningWoMissing = true;
+    closeMediaDrawer();
+    state.activeTab = 'ops';
+    state.opsSubTab = 'wo';
+    renderActiveTab();
+
+    const quickBtn = overlay.querySelector('#s42-btn-scan-wo-quick');
+    const tabBtn = bodyEl.querySelector('#s42-btn-scan-wo-missing');
+    if (quickBtn) quickBtn.disabled = true;
+    if (tabBtn) tabBtn.disabled = true;
+
+    statusEl.textContent = `Đang dò lệnh WO hạng mục W đã quyết toán chưa úp lên WC (${state.woMissingLookbackDays} ngày)...`;
+    try {
+      const cachedHydrated = [
+        ...(state.woDeepScan?.enrichedWos || []),
+        ...(state.revScan?.enrichedWos || []),
+      ];
+      const res = await scanSettledWoMissingWc({
+        config: getEffectiveConfig(),
+        lookbackDays: state.woMissingLookbackDays,
+        settledOnly: state.woMissingSettledOnly,
+        cachedWcList: state.lastScan?.rawWcList || state.woDeepScan?.rawWcList || [],
+        cachedWoList: state.lastScan?.rawWoList || [],
+        cachedHydratedWos: cachedHydrated,
+        onProgress: (m) => {
+          statusEl.textContent = m;
+        },
+      });
+      state.woDeepScan = res;
+      state.lastWoMissingDiagJson = JSON.stringify(res.diagnosticJson || {}, null, 2);
+      if (state.lastScan?.opsControl) {
+        state.lastScan.opsControl.woOps = res.woOps;
+        if (Array.isArray(res.enrichedWos) && res.enrichedWos.length > 0) {
+          state.lastScan.rawWoList = res.enrichedWos;
+        }
+      }
+      if (res.sessionExpired) {
+        statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
+        toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
+      } else {
+        const foundCnt = res.woOps.missingWcAlerts.length;
+        const rlTxt = res.rateLimited ? ' (DMS tạm giới hạn 429 ở cuối, vẫn giữ đủ phần đã soi)' : '';
+        statusEl.textContent = `Có ${foundCnt} lệnh WO hạng mục W đã quyết toán chưa úp WC (${res.woOps.noWcCount} chưa tạo, ${res.woOps.draftOnlyWcCount} mới nháp)${rlTxt}.`;
+        toast(
+          foundCnt > 0
+            ? `Đang có ${foundCnt} lệnh WO hạng mục W chưa úp bảo hành WC!`
+            : 'Tuyệt vời! Không có lệnh WO hạng mục W nào bị sót chưa úp WC.'
+        );
+      }
+      renderActiveTab();
+    } catch (err) {
+      statusEl.textContent = 'Lỗi dò WO thiếu WC: ' + err.message;
+      toast('Lỗi dò WO thiếu WC: ' + err.message);
+    } finally {
+      state.isScanningWoMissing = false;
+      if (quickBtn) quickBtn.disabled = false;
+      const refreshedTabBtn = bodyEl.querySelector('#s42-btn-scan-wo-missing');
+      if (refreshedTabBtn) refreshedTabBtn.disabled = false;
+    }
   }
 
   async function syncScanToMobile(silent = false) {
@@ -3110,50 +3186,7 @@ export function mountLevel1Assistant(CONFIG) {
 
     const scanWoMissingBtn = bodyEl.querySelector('#s42-btn-scan-wo-missing');
     if (scanWoMissingBtn) {
-      scanWoMissingBtn.addEventListener('click', async () => {
-        scanWoMissingBtn.disabled = true;
-        statusEl.textContent = `Đang dò lệnh WO có hạng mục W đã quyết toán chưa úp lên WC (${state.woMissingLookbackDays} ngày)...`;
-        try {
-          const cachedHydrated = [
-            ...(state.woDeepScan?.enrichedWos || []),
-            ...(state.revScan?.enrichedWos || []),
-          ];
-          const res = await scanSettledWoMissingWc({
-            config: getEffectiveConfig(),
-            lookbackDays: state.woMissingLookbackDays,
-            settledOnly: state.woMissingSettledOnly,
-            cachedWcList: state.lastScan?.rawWcList || state.woDeepScan?.rawWcList || [],
-            cachedWoList: state.lastScan?.rawWoList || [],
-            cachedHydratedWos: cachedHydrated,
-            onProgress: (m) => {
-              statusEl.textContent = m;
-            },
-          });
-          state.woDeepScan = res;
-          state.lastWoMissingDiagJson = JSON.stringify(res.diagnosticJson || {}, null, 2);
-          if (state.lastScan?.opsControl) {
-            state.lastScan.opsControl.woOps = res.woOps;
-            if (Array.isArray(res.enrichedWos) && res.enrichedWos.length > 0) {
-              state.lastScan.rawWoList = res.enrichedWos;
-            }
-          }
-          if (res.sessionExpired) {
-            statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
-            toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
-          } else {
-            const foundCnt = res.woOps.missingWcAlerts.length;
-            const rlTxt = res.rateLimited ? ' (DMS tạm giới hạn 429 ở cuối, vẫn giữ đủ phần đã soi)' : '';
-            statusEl.textContent = `Dò xong ${res.totalWosScanned} WO: tìm thấy ${foundCnt} WO hạng mục W đã quyết toán chưa úp WC (${res.woOps.noWcCount} chưa tạo, ${res.woOps.draftOnlyWcCount} mới nháp)${rlTxt}.`;
-            toast(`Tìm thấy ${foundCnt} lệnh WO hạng mục W đã quyết toán chưa úp lên WC!`);
-          }
-          renderActiveTab();
-        } catch (err) {
-          statusEl.textContent = 'Lỗi dò WO thiếu WC: ' + err.message;
-          toast('Lỗi dò WO thiếu WC: ' + err.message);
-        } finally {
-          scanWoMissingBtn.disabled = false;
-        }
-      });
+      scanWoMissingBtn.addEventListener('click', () => runWoMissingWcDeepScan());
     }
 
     const copyWoTsvBtn = bodyEl.querySelector('#s42-btn-copy-wo-tsv');
@@ -3787,6 +3820,7 @@ export function mountLevel1Assistant(CONFIG) {
   });
 
   overlay.querySelector('#s42-btn-scan-l1').addEventListener('click', () => runScan('pending_l1', false));
+  overlay.querySelector('#s42-btn-scan-wo-quick').addEventListener('click', () => runWoMissingWcDeepScan());
   overlay.querySelector('#s42-btn-scan-recent').addEventListener('click', () => runScan('recent_5', false));
 
   overlay.querySelector('#s42-autopoll-chk').addEventListener('change', (e) => {
