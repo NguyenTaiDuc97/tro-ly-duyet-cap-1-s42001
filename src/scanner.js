@@ -35,6 +35,7 @@ import {
 } from './ops-control.js';
 import { discoverPartsApi, evaluatePartOrders } from './parts-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
+import { analyzeVehicleStock, discoverVehicleStockApi } from './vehicle-stock.js';
 
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
@@ -984,4 +985,102 @@ export async function scanSettledWoMissingWc(options = {}) {
     diagnosticJson,
   };
 }
+
+/**
+ * Quét Tổng tồn kho xe mới, Phân loại dòng xe, Xe đang đặt & Đối chiếu công nợ bán hàng
+ * (CHỈ ĐỌC GET-only, tự dò endpoint từ phiên DMS hiện tại + phân trang êm chống HTTP 429).
+ */
+export async function scanVehicleStock(options = {}) {
+  const config = options.config || {};
+  const pageLimit = Number(config?.api?.pageLimit || 50);
+  const maxPages = Number(options.maxPages || config?.vehicleStock?.maxPages || 10);
+  const isMockFetch = typeof options.fetchFn === 'function' || Boolean(options.client);
+  const client =
+    options.client ||
+    createDmsClient({
+      baseUrl: config?.api?.baseUrl,
+      pageLimit,
+      maxConcurrency: 2,
+      fetchFn: options.fetchFn,
+    });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const discovery = await discoverVehicleStockApi({
+    client,
+    config,
+    customInventoryEndpoint: options.customInventoryEndpoint,
+    customOrderEndpoint: options.customOrderEndpoint,
+    customReceivableEndpoint: options.customReceivableEndpoint,
+    onProgress,
+  });
+
+  let sessionExpired = Boolean(discovery.sessionExpired);
+  let rateLimited = Boolean(discovery.rateLimited);
+
+  const paginateEndpoint = async (endpoint, initialItems, label) => {
+    if (!endpoint || sessionExpired || rateLimited) return initialItems || [];
+    try {
+      onProgress(`Đang tải đầy đủ dữ liệu ${label} từ ${endpoint}...`);
+      const pages = await client.getAllPages(
+        endpoint,
+        {},
+        {
+          maxPages,
+          limit: pageLimit,
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 400),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc ${label}, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`${label}: đã đọc trang ${page} (${totalCollected} dòng)...`),
+        }
+      );
+      if (pages.rateLimited) rateLimited = true;
+      return (pages.items || []).length > 0 ? pages.items : initialItems || [];
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+      return initialItems || [];
+    }
+  };
+
+  const inventoryItems = await paginateEndpoint(
+    discovery.winningInventoryEndpoint,
+    discovery.inventoryItems,
+    'Tồn kho xe mới'
+  );
+  const orderItems = await paginateEndpoint(
+    discovery.winningOrderEndpoint,
+    discovery.orderItems,
+    'Xe đang đặt'
+  );
+  const receivableItems = await paginateEndpoint(
+    discovery.winningReceivableEndpoint,
+    discovery.receivableItems,
+    'Đối chiếu công nợ'
+  );
+
+  const hasAnyData = inventoryItems.length > 0 || orderItems.length > 0 || receivableItems.length > 0;
+  const analysis = hasAnyData
+    ? analyzeVehicleStock({ inventoryItems, orderItems, receivableItems }, config, options.now)
+    : null;
+
+  onProgress(
+    analysis
+      ? `Kho xe mới: tổng ${analysis.summary.totalAll} xe (Sẵn kho ${analysis.summary.inStockCount} • Đang đặt ${analysis.summary.onOrderCount} • Giữ chỗ ${analysis.summary.reservedCount}).`
+      : 'Chưa thấy API Kho xe mới / Xe đang đặt — mở trang Kho xe / Đặt xe / Công nợ trên DMS rồi bấm Quét lại.'
+  );
+
+  return {
+    scannedAt: new Date().toISOString(),
+    discovery,
+    analysis,
+    rawInventoryCount: inventoryItems.length,
+    rawOrderCount: orderItems.length,
+    rawReceivableCount: receivableItems.length,
+    sessionExpired,
+    rateLimited,
+  };
+}
+
 

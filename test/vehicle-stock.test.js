@@ -1,0 +1,238 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  analyzeVehicleStock,
+  buildVehicleStockExcelSheets,
+  vehClassifyStatus,
+  vehNormalizeModelName,
+} from '../src/vehicle-stock.js';
+import { scanVehicleStock } from '../src/scanner.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'rules.json'), 'utf8'));
+
+test('vehNormalizeModelName and vehClassifyStatus handle VinFast models and status buckets cleanly', () => {
+  assert.equal(vehNormalizeModelName('VF3'), 'VF 3');
+  assert.equal(vehNormalizeModelName('VF5', 'Plus'), 'VF 5 Plus');
+  assert.equal(vehNormalizeModelName('Limo Green'), 'Limo Green');
+
+  assert.equal(vehClassifyStatus('IN_STOCK', 'inventory').bucket, 'IN_STOCK');
+  assert.equal(vehClassifyStatus('IN_TRANSIT', 'inventory').bucket, 'ON_ORDER');
+  assert.equal(vehClassifyStatus('RESERVED', 'inventory').bucket, 'RESERVED');
+  assert.equal(vehClassifyStatus('DELIVERED', 'inventory').bucket, 'EXCLUDED');
+  assert.equal(vehClassifyStatus('CANCELLED', 'order').bucket, 'EXCLUDED');
+});
+
+test('analyzeVehicleStock aggregates total inventory, model breakdown, multi-qty on-order, deduplicates VIN, and formats Zalo/TSV/Excel', () => {
+  const now = new Date('2026-12-19T10:00:00');
+  const inventoryItems = [
+    {
+      id: 'v1',
+      vin: 'RLLV3000000000001',
+      vehicleModelName: 'VF3',
+      exteriorColorName: 'Vàng',
+      status: 'IN_STOCK',
+      warehouseName: 'Kho Sa Đéc',
+      receivedDate: '2026-12-09T08:00:00',
+      retailPrice: 299000000,
+    },
+    {
+      id: 'v2',
+      vin: 'RLLV3000000000002',
+      vehicleModelName: 'VF 3',
+      exteriorColorName: 'Trắng',
+      status: 'RESERVED',
+      warehouseName: 'Showroom Sa Đéc',
+      retailPrice: 299000000,
+    },
+    {
+      id: 'v3',
+      vin: 'RLLV5000000000003',
+      vehicleModelName: 'VF5',
+      variantName: 'Plus',
+      exteriorColorName: 'Đỏ',
+      status: 'IN_STOCK',
+      warehouseName: 'Kho Sa Đéc',
+      receivedDate: '2026-12-14T08:00:00',
+    },
+    // Đã giao khách -> KHÔNG tính vào tồn kho hiện tại
+    {
+      id: 'v4',
+      vin: 'RLLV5000000000004',
+      vehicleModelName: 'VF5',
+      variantName: 'Plus',
+      status: 'DELIVERED',
+    },
+  ];
+
+  const orderItems = [
+    {
+      id: 'o1',
+      orderNumber: 'S42001-VO-2612-001',
+      vehicleModelName: 'VF3',
+      exteriorColorName: 'Xanh dương',
+      orderQuantity: 3,
+      status: 'IN_TRANSIT',
+      expectedDeliveryDate: '2026-12-23',
+      totalAmount: 897000000,
+    },
+    {
+      id: 'o2',
+      orderNumber: 'S42001-VO-2612-002',
+      vehicleModelName: 'VF 6',
+      variantName: 'Eco',
+      exteriorColorName: 'Đen',
+      orderQuantity: 2,
+      status: 'ALLOCATED',
+      expectedDeliveryDate: '2026-12-26',
+    },
+  ];
+
+  // Đối chiếu công nợ có 1 xe trùng VIN với v1 (không được đếm trùng!) + 1 xe đang chờ về mới
+  const receivableItems = [
+    {
+      id: 'r1',
+      reconciliationNumber: 'REC-2612-001',
+      vin: 'RLLV3000000000001',
+      vehicleModelName: 'VF 3',
+      status: 'IN_STOCK',
+      receivableAmount: 280000000,
+      paidAmount: 200000000,
+      remainingAmount: 80000000,
+    },
+    {
+      id: 'r2',
+      reconciliationNumber: 'REC-2612-002',
+      vin: 'RLLV7000000000009',
+      vehicleModelName: 'VF 7',
+      variantName: 'Plus',
+      exteriorColorName: 'Xám',
+      status: 'IN_TRANSIT',
+      receivableAmount: 900000000,
+      paidAmount: 0,
+      remainingAmount: 900000000,
+    },
+  ];
+
+  const res = analyzeVehicleStock({ inventoryItems, orderItems, receivableItems }, CONFIG, now);
+  assert.equal(res.summary.inStockCount, 2, '2 xe sẵn kho (VF 3 Vàng + VF 5 Plus Đỏ)');
+  assert.equal(res.summary.reservedCount, 1, '1 xe giữ chỗ (VF 3 Trắng)');
+  assert.equal(res.summary.onOrderCount, 6, '3 VF 3 + 2 VF 6 Eco + 1 VF 7 Plus từ công nợ đang về');
+  assert.equal(res.summary.totalAll, 9);
+  assert.equal(res.summary.excludedCount, 1, 'Bỏ qua 1 xe DELIVERED');
+  assert.equal(res.summary.receivableCount, 2);
+  assert.equal(res.summary.totalOutstandingVnd, 980000000);
+
+  const vf3 = res.byModel.find((m) => m.model === 'VF 3');
+  assert.ok(vf3);
+  assert.equal(vf3.inStock, 1);
+  assert.equal(vf3.reserved, 1);
+  assert.equal(vf3.onOrder, 3);
+  assert.equal(vf3.total, 5);
+
+  assert.match(res.zaloMessage, /Tổng xe đang quản lý: 9 xe/);
+  assert.match(res.zaloMessage, /VF 3: 5 xe/);
+  assert.match(res.zaloMessage, /S42001-VO-2612-001/);
+  assert.match(res.tsvText, /TỔNG CỘNG\t2\t6\t1\t9/);
+
+  const sheets = buildVehicleStockExcelSheets(res);
+  assert.equal(sheets.length, 4);
+  assert.equal(sheets[0].name, 'TongHop_DongXe');
+});
+
+test('scanVehicleStock runs strictly GET-only discovery and paginates sales inventory, orders, and receivable-reconciliations', async () => {
+  const methods = [];
+  const mockFetch = async (url, init = {}) => {
+    methods.push((init.method || 'GET').toUpperCase());
+    const u = String(url);
+    const okJson = (body) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+    const notFound = () => ({
+      ok: false,
+      status: 404,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ statusCode: 404 }),
+      text: async () => '{"statusCode":404}',
+    });
+
+    if (u.includes('/sales/receivable-reconciliations')) {
+      return okJson({
+        data: [
+          {
+            id: 'rec-1',
+            reconciliationNumber: 'RR-2026-01',
+            vin: 'RLLV6000000000011',
+            vehicleModelName: 'VF 6',
+            exteriorColorName: 'Xanh',
+            status: 'IN_TRANSIT',
+            receivableAmount: 650000000,
+            remainingAmount: 650000000,
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 50,
+      });
+    }
+    if (u.includes('/sales/vehicle-inventory')) {
+      return okJson({
+        data: [
+          {
+            id: 'inv-1',
+            vin: 'RLLV3000000000022',
+            vehicleModelName: 'VF 3',
+            exteriorColorName: 'Đỏ',
+            status: 'IN_STOCK',
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 50,
+      });
+    }
+    if (u.includes('/sales/vehicle-orders')) {
+      return okJson({
+        data: [
+          {
+            id: 'ord-1',
+            orderNumber: 'VO-2026-99',
+            vehicleModelName: 'VF 5',
+            orderQuantity: 4,
+            status: 'ORDERED',
+            expectedDeliveryDate: '2026-12-28',
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 50,
+      });
+    }
+    return notFound();
+  };
+
+  const res = await scanVehicleStock({
+    config: CONFIG,
+    fetchFn: mockFetch,
+    now: new Date('2026-12-19T10:00:00'),
+  });
+
+  assert.ok(methods.length > 0);
+  assert.ok(methods.every((m) => m === 'GET'), 'Mọi request quét Kho xe mới phải 100% chỉ đọc GET');
+  assert.equal(res.discovery.winningReceivableEndpoint, 'sales/receivable-reconciliations');
+  assert.equal(res.discovery.winningInventoryEndpoint, 'sales/vehicle-inventory');
+  assert.equal(res.discovery.winningOrderEndpoint, 'sales/vehicle-orders');
+  assert.ok(res.analysis);
+  assert.equal(res.analysis.summary.inStockCount, 1);
+  assert.equal(res.analysis.summary.onOrderCount, 5);
+  assert.equal(res.analysis.summary.totalAll, 6);
+  assert.equal(res.analysis.summary.receivableCount, 1);
+});
