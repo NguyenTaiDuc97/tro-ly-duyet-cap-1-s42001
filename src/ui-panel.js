@@ -27,9 +27,11 @@ import {
   scanPartsOrders,
   scanSettledWoMissingWc,
   scanTier2History,
+  scanVehicleStock,
 } from './scanner.js';
 import { buildMissingWcTsv, buildMissingWcZaloGroups, buildMorningBriefing } from './ops-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
+import { buildVehicleStockExcelSheets } from './vehicle-stock.js';
 import { dumpSample } from './dump-sample.js';
 import {
   QUICK_PHOTO_DEFECTS,
@@ -183,6 +185,15 @@ export function mountLevel1Assistant(CONFIG) {
     partsScan: null,
     partsFilterType: 'ALL',
     lastPartsDiagJson: '',
+    vehInventoryEndpoint: String(saved.vehInventoryEndpoint || CONFIG?.vehicleStock?.customInventoryEndpoint || ''),
+    vehOrderEndpoint: String(saved.vehOrderEndpoint || CONFIG?.vehicleStock?.customOrderEndpoint || ''),
+    vehReceivableEndpoint: String(saved.vehReceivableEndpoint || CONFIG?.vehicleStock?.customReceivableEndpoint || ''),
+    vehScan: null,
+    vehSubTab: 'models',
+    vehModelFilter: 'ALL',
+    vehSearchQuery: '',
+    isScanningVehicles: false,
+    lastVehDiagJson: '',
     opsSubTab: 'wo',
     revDate: (() => {
       const d = new Date();
@@ -226,6 +237,11 @@ export function mountLevel1Assistant(CONFIG) {
         if (state.partsCutoffUrgentVor) cloned.parts.cutoffTime.urgentVor = state.partsCutoffUrgentVor;
       }
     }
+    if (cloned.vehicleStock) {
+      if (state.vehInventoryEndpoint) cloned.vehicleStock.customInventoryEndpoint = state.vehInventoryEndpoint;
+      if (state.vehOrderEndpoint) cloned.vehicleStock.customOrderEndpoint = state.vehOrderEndpoint;
+      if (state.vehReceivableEndpoint) cloned.vehicleStock.customReceivableEndpoint = state.vehReceivableEndpoint;
+    }
     return cloned;
   }
 
@@ -260,6 +276,9 @@ export function mountLevel1Assistant(CONFIG) {
       partsInventoryEndpoint: state.partsInventoryEndpoint,
       partsCutoffVor: state.partsCutoffVor,
       partsCutoffUrgentVor: state.partsCutoffUrgentVor,
+      vehInventoryEndpoint: state.vehInventoryEndpoint,
+      vehOrderEndpoint: state.vehOrderEndpoint,
+      vehReceivableEndpoint: state.vehReceivableEndpoint,
       woAgingRedDays: state.woAgingRedDays,
       woMissingLookbackDays: state.woMissingLookbackDays,
       woMissingSettledOnly: state.woMissingSettledOnly,
@@ -515,8 +534,8 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.6.4</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.0</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
@@ -530,6 +549,7 @@ export function mountLevel1Assistant(CONFIG) {
         <div class="s42-tabs">
           <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
           <button class="s42-tab" data-tab="revenue" type="button">💰 Doanh thu</button>
+          <button class="s42-tab" data-tab="vehicles" type="button">🚗 Kho xe mới (<span id="s42-cnt-vehicles">0</span>)</button>
           <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
           <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
           <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
@@ -2274,6 +2294,344 @@ export function mountLevel1Assistant(CONFIG) {
     `;
   }
 
+  function renderVehiclesTab() {
+    const vs = state.vehScan;
+    const disc = vs?.discovery || null;
+    const analysis = vs?.analysis || null;
+    const summary = analysis?.summary || {
+      totalAll: 0,
+      inStockCount: 0,
+      onOrderCount: 0,
+      reservedCount: 0,
+      modelCount: 0,
+      receivableCount: 0,
+      totalReceivableVnd: 0,
+      totalPaidVnd: 0,
+      totalOutstandingVnd: 0,
+    };
+
+    const fmtDate = (iso) => {
+      if (!iso) return '--';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '--';
+      return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+    };
+
+    const activeEps = [
+      disc?.winningInventoryEndpoint ? `Tồn kho: <code>${esc(disc.winningInventoryEndpoint)}</code>` : '',
+      disc?.winningOrderEndpoint ? `Đặt xe: <code>${esc(disc.winningOrderEndpoint)}</code>` : '',
+      disc?.winningReceivableEndpoint ? `Công nợ: <code>${esc(disc.winningReceivableEndpoint)}</code>` : '',
+    ].filter(Boolean);
+
+    let noticeHtml = '';
+    if (vs?.sessionExpired) {
+      noticeHtml = `<div class="s42-card" style="background:#fef2f2;border-color:#dc2626;font-size:12.5px;">⚠️ Phiên đăng nhập DMS hết hạn (HTTP 401). Anh tải lại trang DMS rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nha.</div>`;
+    } else if (vs?.rateLimited) {
+      noticeHtml = `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">⚠️ DMS có tạm giới hạn tốc độ (HTTP 429) — bảng bên dưới vẫn giữ phần dữ liệu đã đọc được. Chờ 15–20 giây rồi quét lại nếu cần.</div>`;
+    } else if (vs && !analysis) {
+      noticeHtml = `
+        <div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">
+          <strong>🔎 Chưa bắt được API Kho xe mới / Xe đang đặt trên trang hiện tại</strong>
+          <div style="margin-top:4px;color:#475569;">
+            1. Anh mở menu <strong>Bán hàng → Kho xe mới / Đơn đặt xe / Đối chiếu công nợ</strong> (<code>dealer/sales/receivable-reconciliations</code>) trên DMS để trang tải dữ liệu trước.<br/>
+            2. Sau đó bấm lại <strong>🔄 Quét Kho xe mới</strong> — app sẽ tự nhìn thấy đúng API của DMS.<br/>
+            3. Hoặc bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi qua cho em map chuẩn 100% trong 1 phút nhé!
+          </div>
+        </div>
+      `;
+    }
+
+    const kpiHtml = analysis
+      ? `
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi" style="border-left:4px solid #1464f4;">
+            <div class="s42-kpi-label">🚗 Tổng xe mới &amp; đang đặt</div>
+            <div class="s42-kpi-val" style="color:#1464f4;">${summary.totalAll} <span style="font-size:13px;color:#64748b;">xe</span></div>
+            <div style="font-size:11.5px;">Số dòng xe: <strong>${summary.modelCount}</strong></div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #0d8a55;">
+            <div class="s42-kpi-label">🏢 Sẵn tại kho / Showroom</div>
+            <div class="s42-kpi-val" style="color:#0d8a55;">${summary.inStockCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
+            <div style="font-size:11.5px;">Sẵn sàng giao ngay</div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #d97706;">
+            <div class="s42-kpi-label">🚚 Xe đang đặt / Chờ về</div>
+            <div class="s42-kpi-val" style="color:#b45309;">${summary.onOrderCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
+            <div style="font-size:11.5px;">${analysis.onOrderList.length} dòng/đơn đặt</div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #7c3aed;">
+            <div class="s42-kpi-label">🔵 Giữ chỗ &amp; Công nợ</div>
+            <div class="s42-kpi-val" style="color:#6d28d9;">${summary.reservedCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
+            <div style="font-size:11.5px;">Đối chiếu công nợ: <strong>${summary.receivableCount}</strong> dòng</div>
+          </div>
+        </div>
+      `
+      : '';
+
+    let bodyContent = '';
+    if (analysis) {
+      const subTabs = [
+        { id: 'models', label: `📊 Theo dòng xe (${analysis.byModel.length})` },
+        { id: 'on_order', label: `🚚 Xe đang đặt (${summary.onOrderCount})` },
+        { id: 'in_stock', label: `🏢 Sẵn tại kho (${summary.inStockCount})` },
+        { id: 'receivable', label: `💳 Công nợ đối chiếu (${summary.receivableCount})` },
+      ];
+
+      const modelOptions = ['ALL', ...analysis.byModel.map((m) => m.model)];
+      const q = String(state.vehSearchQuery || '').trim().toLowerCase();
+      const filterRow = (item) => {
+        if (state.vehModelFilter !== 'ALL' && item.model !== state.vehModelFilter) return false;
+        if (q) {
+          const hay = `${item.model} ${item.color} ${item.vin} ${item.orderNumber} ${item.statusLabel} ${item.warehouse}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      };
+
+      const filterBarHtml =
+        state.vehSubTab === 'on_order' || state.vehSubTab === 'in_stock'
+          ? `
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+              <select id="s42-veh-model-filter" class="s42-input" style="padding:5px 8px;font-size:12px;">
+                ${modelOptions
+                  .map(
+                    (m) =>
+                      `<option value="${esc(m)}" ${state.vehModelFilter === m ? 'selected' : ''}>${m === 'ALL' ? 'Tất cả dòng xe' : esc(m)}</option>`
+                  )
+                  .join('')}
+              </select>
+              <input id="s42-veh-search" class="s42-input" type="text" value="${esc(state.vehSearchQuery)}" placeholder="Tìm VIN, mã đơn, màu xe..." style="padding:5px 8px;font-size:12px;min-width:180px;flex:1;" />
+            </div>
+          `
+          : '';
+
+      let subHtml = '';
+      if (state.vehSubTab === 'models') {
+        subHtml = `
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">📊 Tổng hợp số lượng theo từng Dòng xe</strong>
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>Dòng xe</th>
+                    <th style="text-align:right;">Sẵn kho</th>
+                    <th style="text-align:right;">Đang đặt</th>
+                    <th style="text-align:right;">Giữ chỗ</th>
+                    <th style="text-align:right;">Tổng</th>
+                    <th>Phân bổ màu sắc</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    analysis.byModel
+                      .map(
+                        (m) => `<tr>
+                          <td><strong>${esc(m.model)}</strong></td>
+                          <td style="text-align:right;color:#0d8a55;font-weight:700;">${m.inStock}</td>
+                          <td style="text-align:right;color:#b45309;font-weight:700;">${m.onOrder}</td>
+                          <td style="text-align:right;color:#6d28d9;">${m.reserved}</td>
+                          <td style="text-align:right;"><span class="s42-pill blue">${m.total}</span></td>
+                          <td style="font-size:11.5px;">${esc(m.colorsText)}</td>
+                        </tr>`
+                      )
+                      .join('') || '<tr><td colspan="6">Chưa có dữ liệu dòng xe.</td></tr>'
+                  }
+                  <tr style="background:#f1f5f9;font-weight:700;">
+                    <td>TỔNG CỘNG</td>
+                    <td style="text-align:right;color:#0d8a55;">${summary.inStockCount}</td>
+                    <td style="text-align:right;color:#b45309;">${summary.onOrderCount}</td>
+                    <td style="text-align:right;color:#6d28d9;">${summary.reservedCount}</td>
+                    <td style="text-align:right;">${summary.totalAll}</td>
+                    <td></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      } else if (state.vehSubTab === 'on_order') {
+        const list = analysis.onOrderList.filter(filterRow);
+        subHtml = `
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">🚚 Danh sách xe đang đặt / chờ phân bổ / đang về (${list.reduce((s, x) => s + x.quantity, 0)} xe)</strong>
+            ${filterBarHtml}
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>Mã đơn / VIN</th>
+                    <th>Dòng xe &amp; Màu</th>
+                    <th style="text-align:right;">SL</th>
+                    <th>Trạng thái</th>
+                    <th>Ngày đặt / ETA</th>
+                    <th>Kho / Giá trị</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    list
+                      .map(
+                        (o) => `<tr>
+                          <td><code>${esc(o.orderNumber || o.vin || '--')}</code>${o.orderNumber && o.vin ? `<div style="font-size:10.5px;color:#64748b;">${esc(o.vin)}</div>` : ''}</td>
+                          <td><strong>${esc(o.model)}</strong><div style="font-size:11px;color:#475569;">Màu: ${esc(o.color)}${o.interiorColor ? ` / NT: ${esc(o.interiorColor)}` : ''}</div></td>
+                          <td style="text-align:right;"><strong>${o.quantity}</strong></td>
+                          <td><span class="s42-pill yellow">${esc(o.statusLabel)}</span></td>
+                          <td style="font-size:11.5px;">Đặt: ${fmtDate(o.orderDate)}<div style="color:#0f766e;">ETA: <strong>${fmtDate(o.etaDate)}</strong></div></td>
+                          <td style="font-size:11.5px;">${esc(o.warehouse || '--')}${o.amount > 0 ? `<div style="color:#1464f4;font-weight:600;">${fmtVnd(o.amount)}</div>` : ''}</td>
+                        </tr>`
+                      )
+                      .join('') || '<tr><td colspan="6">Không có xe đang đặt khớp bộ lọc.</td></tr>'
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      } else if (state.vehSubTab === 'in_stock') {
+        const list = [...analysis.inStockList, ...analysis.reservedList].filter(filterRow);
+        subHtml = `
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">🏢 Danh sách xe sẵn tại kho &amp; giữ chỗ (${list.reduce((s, x) => s + x.quantity, 0)} xe)</strong>
+            ${filterBarHtml}
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>VIN / Mã</th>
+                    <th>Dòng xe &amp; Màu</th>
+                    <th>Trạng thái</th>
+                    <th>Kho / Vị trí</th>
+                    <th>Tồn kho</th>
+                    <th>Giá trị</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    list
+                      .map(
+                        (v) => `<tr>
+                          <td><code>${esc(v.vin || v.orderNumber || '--')}</code></td>
+                          <td><strong>${esc(v.model)}</strong><div style="font-size:11px;color:#475569;">${esc(v.color)}${v.interiorColor ? ` / NT: ${esc(v.interiorColor)}` : ''}</div></td>
+                          <td><span class="s42-pill ${v.bucket === 'RESERVED' ? 'blue' : 'green'}">${esc(v.statusLabel)}</span></td>
+                          <td style="font-size:11.5px;">${esc(v.warehouse || '--')}</td>
+                          <td style="font-size:11.5px;">${v.daysInStock !== null ? `${v.daysInStock} ngày` : '--'}</td>
+                          <td style="font-size:11.5px;">${v.amount > 0 ? fmtVnd(v.amount) : '--'}</td>
+                        </tr>`
+                      )
+                      .join('') || '<tr><td colspan="6">Không có xe sẵn kho khớp bộ lọc.</td></tr>'
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      } else if (state.vehSubTab === 'receivable') {
+        subHtml = `
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">💳 Đối chiếu công nợ bán hàng (receivable-reconciliations)</strong>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;margin-bottom:8px;color:#334155;">
+              <span>Số dòng: <strong>${summary.receivableCount}</strong></span>
+              <span>Tổng tiền: <strong style="color:#1464f4;">${fmtVnd(summary.totalReceivableVnd)}</strong></span>
+              <span>Đã thanh toán: <strong style="color:#0d8a55;">${fmtVnd(summary.totalPaidVnd)}</strong></span>
+              <span>Còn lại: <strong style="color:#c62828;">${fmtVnd(summary.totalOutstandingVnd)}</strong></span>
+            </div>
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>Mã chứng từ / VIN</th>
+                    <th>Dòng xe</th>
+                    <th>Trạng thái</th>
+                    <th style="text-align:right;">Tổng tiền</th>
+                    <th style="text-align:right;">Còn lại</th>
+                    <th>Ghi chú</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    analysis.receivableList
+                      .slice(0, 100)
+                      .map(
+                        (r) => `<tr>
+                          <td><code>${esc(r.orderNumber || r.vin || r.id || '--')}</code>${r.orderNumber && r.vin ? `<div style="font-size:10.5px;color:#64748b;">${esc(r.vin)}</div>` : ''}</td>
+                          <td>${esc(r.model)}</td>
+                          <td><span class="s42-pill blue">${esc(r.statusLabel)}</span></td>
+                          <td style="text-align:right;">${r.amount > 0 ? fmtVnd(r.amount) : '--'}</td>
+                          <td style="text-align:right;color:#c62828;font-weight:600;">${r.outstandingAmount > 0 ? fmtVnd(r.outstandingAmount) : '--'}</td>
+                          <td style="font-size:11.5px;">${esc(r.note || '--')}</td>
+                        </tr>`
+                      )
+                      .join('') || '<tr><td colspan="6">Chưa có dữ liệu đối chiếu công nợ.</td></tr>'
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+
+      bodyContent = `
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+          ${subTabs
+            .map(
+              (st) =>
+                `<button class="s42-btn s42-veh-subtab ${state.vehSubTab === st.id ? 'primary' : ''}" data-vsub="${st.id}" type="button">${esc(st.label)}</button>`
+            )
+            .join('')}
+        </div>
+        ${subHtml}
+        <div class="s42-card" style="background:#f8fafc;border-color:#93c5fd;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong style="font-size:13px;">💬 Báo cáo nhanh Tồn kho xe mới &amp; Xe đang đặt (gửi Zalo)</strong>
+            <button class="s42-btn primary s42-copy-inline" data-ta="s42-veh-zalo" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+          </div>
+          <textarea id="s42-veh-zalo" class="s42-zalo-box" rows="7">${esc(analysis.zaloMessage)}</textarea>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <strong style="font-size:13.5px;display:block;margin-bottom:4px;">🚗 Tổng tồn kho xe mới, Dòng xe, Xe đang đặt &amp; Công nợ bán hàng</strong>
+        <div style="font-size:12px;color:#475569;margin-bottom:8px;">
+          Hỗ trợ trực tiếp trang <code>dealer/sales/receivable-reconciliations</code> và các màn hình Bán hàng / Kho xe mới trên DMS (100% CHỈ ĐỌC GET).
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button class="s42-btn primary" id="s42-btn-scan-vehicles" type="button" ${state.isScanningVehicles ? 'disabled' : ''}>🔄 Quét Kho xe mới</button>
+          <button class="s42-btn" id="s42-btn-copy-veh-tsv" type="button" ${analysis ? '' : 'disabled'}>📋 Copy bảng (TSV)</button>
+          <button class="s42-btn" id="s42-btn-export-veh-xlsx" type="button" ${analysis ? '' : 'disabled'}>📥 Xuất Excel</button>
+          <button class="s42-btn" id="s42-btn-copy-veh-diag" type="button" ${state.lastVehDiagJson ? '' : 'disabled'}>🛠️ Copy chẩn đoán API Xe mới</button>
+        </div>
+        ${
+          activeEps.length > 0
+            ? `<div style="font-size:11.5px;color:#0d8a55;margin-top:6px;">✅ API đang đọc: ${activeEps.join(' • ')}</div>`
+            : ''
+        }
+        <details style="margin-top:8px;font-size:12px;">
+          <summary style="cursor:pointer;color:#475569;">⚙️ Tùy chỉnh đường dẫn API Bán hàng / Kho xe (nếu muốn nhập tay)</summary>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:6px;">
+            <div>
+              <label style="display:block;font-size:11px;font-weight:700;">Endpoint Tồn kho xe mới</label>
+              <input id="s42-veh-ep-inv" class="s42-input" type="text" value="${esc(state.vehInventoryEndpoint)}" placeholder="vd: sales/vehicle-inventory" style="width:100%;padding:5px;" />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;font-weight:700;">Endpoint Xe đang đặt</label>
+              <input id="s42-veh-ep-ord" class="s42-input" type="text" value="${esc(state.vehOrderEndpoint)}" placeholder="vd: sales/vehicle-orders" style="width:100%;padding:5px;" />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;font-weight:700;">Endpoint Đối chiếu công nợ</label>
+              <input id="s42-veh-ep-rec" class="s42-input" type="text" value="${esc(state.vehReceivableEndpoint)}" placeholder="vd: sales/receivable-reconciliations" style="width:100%;padding:5px;" />
+            </div>
+          </div>
+        </details>
+      </div>
+      ${noticeHtml}
+      ${kpiHtml}
+      ${bodyContent}
+    `;
+  }
+
   function renderOpsTab() {
     const ops = state.lastScan?.opsControl || null;
     const returnedWatch = ops?.returnedWatch || { total: 0, lockedCount: 0, urgentCount: 0, items: [], zaloByCvdv: [] };
@@ -2859,6 +3217,8 @@ export function mountLevel1Assistant(CONFIG) {
     }
     const partsCntEl = overlay.querySelector('#s42-cnt-parts');
     if (partsCntEl) partsCntEl.textContent = String(partsRedCnt);
+    const vehCntEl = overlay.querySelector('#s42-cnt-vehicles');
+    if (vehCntEl) vehCntEl.textContent = String(state.vehScan?.analysis?.summary?.totalAll || 0);
     const urgCntEl = overlay.querySelector('#s42-cnt-urgent');
     if (urgCntEl) urgCntEl.textContent = String(urgentTotal);
 
@@ -2868,6 +3228,7 @@ export function mountLevel1Assistant(CONFIG) {
 
     if (state.activeTab === 'briefing') bodyEl.innerHTML = renderBriefingTab();
     else if (state.activeTab === 'revenue') bodyEl.innerHTML = renderRevenueTab();
+    else if (state.activeTab === 'vehicles') bodyEl.innerHTML = renderVehiclesTab();
     else if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
     else if (state.activeTab === 'wc') bodyEl.innerHTML = renderWcTab();
     else if (state.activeTab === 'wt') bodyEl.innerHTML = renderWtTab();
@@ -3258,6 +3619,143 @@ export function mountLevel1Assistant(CONFIG) {
         if (!state.lastWoMissingDiagJson) return;
         await copyClipboard(state.lastWoMissingDiagJson);
         toast('Đã copy chẩn đoán WO (đã ẩn PII)! Anh dán gửi em nha.');
+      });
+    }
+
+    // Tab 🚗 Kho xe mới & Xe đang đặt (Bán hàng DMS)
+    bodyEl.querySelectorAll('.s42-veh-subtab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.vehSubTab = btn.getAttribute('data-vsub') || 'models';
+        renderActiveTab();
+      });
+    });
+
+    const vehModelFilterSel = bodyEl.querySelector('#s42-veh-model-filter');
+    if (vehModelFilterSel) {
+      vehModelFilterSel.addEventListener('change', () => {
+        state.vehModelFilter = vehModelFilterSel.value || 'ALL';
+        renderActiveTab();
+      });
+    }
+
+    const vehSearchInp = bodyEl.querySelector('#s42-veh-search');
+    if (vehSearchInp) {
+      vehSearchInp.addEventListener('input', () => {
+        state.vehSearchQuery = vehSearchInp.value || '';
+        clearTimeout(vehSearchInp._t);
+        vehSearchInp._t = setTimeout(() => {
+          const curPos = vehSearchInp.selectionStart || 0;
+          renderActiveTab();
+          const nextInp = bodyEl.querySelector('#s42-veh-search');
+          if (nextInp) {
+            nextInp.focus();
+            try {
+              nextInp.setSelectionRange(curPos, curPos);
+            } catch (_) {
+              // bỏ qua
+            }
+          }
+        }, 250);
+      });
+    }
+
+    const scanVehBtn = bodyEl.querySelector('#s42-btn-scan-vehicles');
+    if (scanVehBtn) {
+      scanVehBtn.addEventListener('click', async () => {
+        if (state.isScanningVehicles) return;
+        const invEp = bodyEl.querySelector('#s42-veh-ep-inv')?.value.trim() ?? state.vehInventoryEndpoint;
+        const ordEp = bodyEl.querySelector('#s42-veh-ep-ord')?.value.trim() ?? state.vehOrderEndpoint;
+        const recEp = bodyEl.querySelector('#s42-veh-ep-rec')?.value.trim() ?? state.vehReceivableEndpoint;
+        state.vehInventoryEndpoint = invEp;
+        state.vehOrderEndpoint = ordEp;
+        state.vehReceivableEndpoint = recEp;
+        state.isScanningVehicles = true;
+        scanVehBtn.disabled = true;
+        statusEl.textContent = 'Đang dò & quét Tổng tồn kho xe mới, Xe đang đặt & Công nợ bán hàng...';
+        try {
+          const vRes = await scanVehicleStock({
+            config: getEffectiveConfig(),
+            customInventoryEndpoint: state.vehInventoryEndpoint,
+            customOrderEndpoint: state.vehOrderEndpoint,
+            customReceivableEndpoint: state.vehReceivableEndpoint,
+            onProgress: (m) => {
+              statusEl.textContent = m;
+            },
+          });
+          state.vehScan = vRes;
+          state.lastVehDiagJson = JSON.stringify(vRes.discovery?.diagnosticJson || {}, null, 2);
+          if (vRes.discovery?.winningInventoryEndpoint) {
+            state.vehInventoryEndpoint = vRes.discovery.winningInventoryEndpoint;
+          }
+          if (vRes.discovery?.winningOrderEndpoint) {
+            state.vehOrderEndpoint = vRes.discovery.winningOrderEndpoint;
+          }
+          if (vRes.discovery?.winningReceivableEndpoint) {
+            state.vehReceivableEndpoint = vRes.discovery.winningReceivableEndpoint;
+          }
+          persistState();
+          if (vRes.sessionExpired) {
+            statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
+            toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
+          } else if (vRes.analysis) {
+            const s = vRes.analysis.summary;
+            statusEl.textContent = `Kho xe mới: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount} • Giữ chỗ ${s.reservedCount} • ${s.modelCount} dòng xe).`;
+            toast(`Quét xong: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount})!`);
+          } else {
+            statusEl.textContent = 'Chưa thấy API Kho xe mới — hãy mở trang Kho xe / Đặt xe / Đối chiếu công nợ trên DMS rồi bấm Quét lại.';
+            toast('Hãy mở trang Kho xe / Đặt xe trên DMS rồi bấm Quét lại, hoặc Copy chẩn đoán API gửi em nha!');
+          }
+          renderActiveTab();
+        } catch (err) {
+          statusEl.textContent = 'Lỗi quét Kho xe mới: ' + err.message;
+          toast('Lỗi quét Kho xe mới: ' + err.message);
+        } finally {
+          state.isScanningVehicles = false;
+          const refreshedBtn = bodyEl.querySelector('#s42-btn-scan-vehicles');
+          if (refreshedBtn) refreshedBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyVehTsvBtn = bodyEl.querySelector('#s42-btn-copy-veh-tsv');
+    if (copyVehTsvBtn) {
+      copyVehTsvBtn.addEventListener('click', async () => {
+        const analysis = state.vehScan?.analysis;
+        if (!analysis) return toast('Chưa có dữ liệu Kho xe mới để copy.');
+        await copyClipboard(analysis.tsvText);
+        toast('Đã copy bảng tổng hợp Tồn kho xe mới (TSV) dán thẳng Excel!');
+      });
+    }
+
+    const exportVehXlsxBtn = bodyEl.querySelector('#s42-btn-export-veh-xlsx');
+    if (exportVehXlsxBtn) {
+      exportVehXlsxBtn.addEventListener('click', async () => {
+        const analysis = state.vehScan?.analysis;
+        if (!analysis) return toast('Chưa có dữ liệu Kho xe mới để xuất Excel.');
+        try {
+          exportVehXlsxBtn.disabled = true;
+          const XLSX = await loadSheetJsOnDemand();
+          const sheets = buildVehicleStockExcelSheets(analysis);
+          const wb = XLSX.utils.book_new();
+          for (const sh of sheets) {
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sh.rows), sh.name);
+          }
+          XLSX.writeFile(wb, `S42001_TonKho_XeMoi_${new Date().toISOString().slice(0, 10)}.xlsx`);
+          toast(`Đã xuất Excel Tồn kho xe mới (${analysis.summary.totalAll} xe)!`);
+        } catch (err) {
+          toast('Lỗi xuất Excel: ' + err.message);
+        } finally {
+          exportVehXlsxBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyVehDiagBtn = bodyEl.querySelector('#s42-btn-copy-veh-diag');
+    if (copyVehDiagBtn) {
+      copyVehDiagBtn.addEventListener('click', async () => {
+        if (!state.lastVehDiagJson) return;
+        await copyClipboard(state.lastVehDiagJson);
+        toast('Đã copy chẩn đoán API Xe mới (đã ẩn PII)! Anh dán gửi em nha.');
       });
     }
 

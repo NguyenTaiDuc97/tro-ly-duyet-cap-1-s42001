@@ -317,6 +317,43 @@ const CONFIG = {
       "tires": ["vỏ xe", "vo xe", "lốp xe", "lop xe", "lốp ", "tire", "tyre", "michelin", "bridgestone", "kumho", "hankook", "goodyear", "continental"],
       "carcare": ["carcare", "car care", "chăm sóc xe", "phủ gầm", "phủ ceramic", "ceramic", "vệ sinh khoang máy", "vệ sinh nội thất", "rửa xe cao cấp", "khử mùi"]
     }
+  },
+  "vehicleStock": {
+    "customInventoryEndpoint": "",
+    "customOrderEndpoint": "",
+    "customReceivableEndpoint": "",
+    "maxPages": 10,
+    "candidateInventoryEndpoints": [
+      "sales/vehicle-inventory",
+      "sales/vehicles",
+      "sales/inventory",
+      "sales/stock",
+      "vehicle-inventory",
+      "vehicles/inventory",
+      "vehicles/stock",
+      "inventory/vehicles",
+      "dealer-vehicles",
+      "sales/dealer-vehicles",
+      "vehicles"
+    ],
+    "candidateOrderEndpoints": [
+      "sales/vehicle-orders",
+      "sales/orders",
+      "sales/dealer-orders",
+      "sales/wholesale-orders",
+      "sales/allocations",
+      "vehicle-orders",
+      "dealer-orders",
+      "wholesale-orders",
+      "vehicle-purchase-orders"
+    ],
+    "candidateReceivableEndpoints": [
+      "sales/receivable-reconciliations",
+      "receivable-reconciliations",
+      "sales/reconciliations",
+      "dealer/sales/receivable-reconciliations",
+      "finance/receivable-reconciliations"
+    ]
   }
 };
 
