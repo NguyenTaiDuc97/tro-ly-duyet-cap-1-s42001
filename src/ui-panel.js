@@ -534,7 +534,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.0</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.1</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -3304,12 +3304,22 @@ export function mountLevel1Assistant(CONFIG) {
     }
   }
 
+  function buildFullSyncOptions() {
+    return {
+      includeNeedPhoto: state.includeNeedPhotoInZalo,
+      woOps: state.woDeepScan?.woOps || state.lastScan?.opsControl?.woOps || null,
+      returnedWatch: state.lastScan?.opsControl?.returnedWatch || null,
+      partsAudit: state.partsScan?.audit || null,
+      dailyRevenue: state.revScan?.report || null,
+      vehicleStock: state.vehScan?.analysis || null,
+    };
+  }
+
   async function syncScanToMobile(silent = false) {
-    if (!state.lastScan || !state.githubGistToken) return;
+    if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan) return;
+    if (!state.githubGistToken) return;
     try {
-      const payload = buildMobileSyncPayload(state.lastScan, {
-        includeNeedPhoto: state.includeNeedPhotoInZalo,
-      });
+      const payload = buildMobileSyncPayload(state.lastScan || { wcResults: [], wtResults: [] }, buildFullSyncOptions());
       const res = await pushSnapshotToGist({
         token: state.githubGistToken,
         gistId: state.githubGistId,
@@ -4174,10 +4184,12 @@ export function mountLevel1Assistant(CONFIG) {
     const copyMobileJsonBtn = bodyEl.querySelector('#s42-btn-copy-mobile-json');
     if (copyMobileJsonBtn) {
       copyMobileJsonBtn.addEventListener('click', async () => {
-        if (!state.lastScan) return toast('Chưa có dữ liệu quét để copy.');
-        const payload = buildMobileSyncPayload(state.lastScan, { includeNeedPhoto: state.includeNeedPhotoInZalo });
+        if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan) {
+          return toast('Chưa có dữ liệu quét để copy.');
+        }
+        const payload = buildMobileSyncPayload(state.lastScan || { wcResults: [], wtResults: [] }, buildFullSyncOptions());
         await copyClipboard(JSON.stringify(payload));
-        toast('Đã copy gói dữ liệu! Gửi qua Zalo Cloud của tôi rồi dán vào App Điện thoại.');
+        toast('Đã copy gói dữ liệu đầy đủ (6 phân hệ)! Dán vào mục Đồng bộ DMS trong App Quản trị XDV 3S.');
       });
     }
 

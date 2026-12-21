@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0055CC">
+<title>Xem trước Giao diện Mới — Quản trị XDV 3S + Trợ lý Duyệt cấp 1</title>
+<meta name="description" content="Bản xem trước trực tiếp tích hợp Trợ lý Duyệt cấp 1 (WC/WT, WO tồn W chưa úp WC, Doanh thu 5 cột, Phụ tùng VOR, Bài học Cấp 2, Máy tính WT) & Kho Xe Mới vào App Quản trị Xưởng Dịch Vụ 3S VinFast S42001.">
+<link rel="stylesheet" href="tro-ly-dms.css">
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{
+  --bg:#F0F4F8;--surface:#FFFFFF;--surface2:#F5F7FA;--border:#D6DCE8;--border2:#C5CDD8;
+  --vf:#0055CC;--vf2:rgba(0,85,204,0.10);--vf3:rgba(0,85,204,0.06);
+  --ok:#059669;--ok2:rgba(5,150,105,0.10);--warn:#D97706;--warn2:rgba(217,119,6,0.12);
+  --danger:#DC2626;--danger2:rgba(220,38,38,0.10);--purple:#6D28D9;--purple2:rgba(109,40,217,0.10);
+  --text:#111827;--muted:#6B7280;--dim:#374151;--mono:'JetBrains Mono',ui-monospace,monospace;
+  --radius:16px;--radius-sm:10px;--radius-lg:20px;
+  --shadow:0 1px 3px rgba(17,24,39,0.05),0 1px 2px rgba(17,24,39,0.04);
+  --shadow-md:0 8px 24px rgba(17,24,39,0.08),0 2px 6px rgba(17,24,39,0.04);
+  --top-h:62px;
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+.app{display:flex;flex-direction:column;min-height:100dvh}
+.topbar{height:var(--top-h);background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 20px;gap:12px;position:sticky;top:0;z-index:40;box-shadow:var(--shadow)}
+.tb-left{display:flex;align-items:center;gap:10px;min-width:0}
+.tb-logo{font-size:10px;font-weight:800;letter-spacing:.5px;color:var(--vf);text-transform:uppercase;background:var(--vf2);padding:5px 11px;border-radius:99px;white-space:nowrap}
+.tb-title{font-size:15px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tb-right{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.u-pill{display:inline-flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--border);border-radius:99px;padding:4px 12px 4px 5px;font-size:12px;font-weight:600}
+.u-av{width:26px;height:26px;border-radius:50%;background:var(--ok);color:#fff;font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center}
+.main-wrap{display:flex;flex:1;min-height:0}
+.sidebar{width:236px;background:var(--surface);border-right:1px solid var(--border);padding:14px 12px;display:flex;flex-direction:column;gap:4px;flex-shrink:0}
+.sb-brand{display:flex;align-items:center;gap:10px;padding:6px 8px 14px;border-bottom:1px solid var(--border);margin-bottom:6px}
+.sb-brand-name{font-size:13px;font-weight:800;line-height:1.25}
+.sb-brand-date{font-size:11px;color:var(--muted)}
+.sb-group{font-size:10px;font-weight:800;letter-spacing:.8px;color:var(--muted);text-transform:uppercase;padding:10px 10px 4px}
+.nav-item{display:flex;align-items:center;gap:9px;padding:9px 11px;border-radius:11px;cursor:pointer;font-size:13px;font-weight:600;color:var(--dim);transition:all .14s;user-select:none}
+.nav-item:hover{background:var(--surface2);color:var(--text)}
+.nav-item.active{background:var(--vf);color:#fff;box-shadow:0 4px 12px rgba(0,85,204,.24)}
+.nav-label{flex:1;white-space:nowrap}
+.nav-badge{font-size:10px;font-weight:800;padding:1px 7px;border-radius:99px;background:var(--danger);color:#fff}
+.nav-badge.ok{background:var(--ok)}
+.nav-badge.hidden{display:none}
+.nav-item.active .nav-badge{background:rgba(255,255,255,.26);color:#fff}
+.content{flex:1;padding:20px 24px;min-width:0;max-width:1320px;margin:0 auto;width:100%}
+.pane{display:none}.pane.active{display:block}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 15px;border-radius:99px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid transparent;transition:all .15s;font-family:inherit;white-space:nowrap}
+.btn-sm{padding:6px 12px;font-size:11.5px}
+.btn-primary{background:var(--vf);color:#fff;border-color:var(--vf)}
+.btn-primary:hover{background:#003FA3}
+.btn-ghost{background:var(--surface);color:var(--dim);border-color:var(--border)}
+.btn-ghost:hover{background:var(--surface2);color:var(--text)}
+.tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;min-width:600px}
+th{padding:10px 12px;text-align:left;font-size:10.5px;font-weight:700;letter-spacing:.4px;text-transform:uppercase;color:var(--muted);background:var(--surface2);border-bottom:1px solid var(--border);white-space:nowrap}
+td{padding:10px 12px;border-bottom:1px solid #F0F0F4;font-size:12px;vertical-align:middle}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover{background:#F5F8FF}
+tbody tr.row-danger{background:rgba(220,38,38,0.04);box-shadow:inset 3px 0 0 var(--danger)}
+.mono{font-family:var(--mono)}
+.fs10{font-size:10.5px}.fs11{font-size:11.5px}.fc-muted{color:var(--muted)}
+.fi{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:10px;font-size:13px;font-family:inherit;background:#fff;color:var(--text);outline:none}
+.fi:focus{border-color:var(--vf);box-shadow:0 0 0 3px var(--vf2)}
+.form-group{display:flex;flex-direction:column;gap:4px}
+.form-label{font-size:11.5px;font-weight:700;color:var(--dim)}
+.form-label.req::after{content:' *';color:var(--danger)}
+.form-grid{display:grid;gap:12px}.form-grid.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.mb12{margin-bottom:12px}
+/* Modals & Toasts */
+.overlay{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;padding:16px;z-index:100}
+.overlay.open{display:flex}
+.modal{background:#fff;border-radius:18px;width:100%;max-width:520px;max-height:90dvh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.28)}
+.modal.modal-lg{max-width:700px}
+.modal-hdr{padding:15px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-weight:800;font-size:14px}
+.modal-close{cursor:pointer;padding:4px 8px;border-radius:8px;color:var(--muted)}
+.modal-close:hover{background:var(--surface2);color:var(--text)}
+.modal-body{padding:16px 18px;overflow-y:auto}
+.modal-footer{padding:12px 18px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px}
+#toast-wrap{position:fixed;bottom:22px;right:20px;z-index:200;display:flex;flex-direction:column;gap:8px;pointer-events:none}
+.toast{padding:10px 16px;border-radius:12px;color:#fff;font-size:12.5px;font-weight:600;box-shadow:0 10px 24px rgba(0,0,0,.18);background:#111827}
+.toast-ok{background:#059669}.toast-warn{background:#d97706}.toast-err{background:#dc2626}
+.mob-bar{display:none;position:fixed;bottom:0;left:0;right:0;height:60px;background:#fff;border-top:1px solid var(--border);z-index:50;padding:4px 8px;justify-content:space-around;align-items:center;box-shadow:0 -4px 16px rgba(0,0,0,.06)}
+.mob-btn{display:flex;flex-direction:column;align-items:center;gap:2px;border:none;background:transparent;color:var(--muted);font-size:10.5px;font-weight:700;cursor:pointer;padding:4px 10px;border-radius:10px;font-family:inherit}
+.mob-btn.active{color:var(--vf);background:var(--vf2)}
+@media (max-width:860px){
+  .sidebar{display:none}
+  .mob-bar{display:flex}
+  .content{padding:14px 12px 76px}
+  .tb-logo{display:none}
+  .form-grid.g2{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="tb-left">
+      <span class="tb-logo">VINFAST HUY TIẾN DŨNG ĐỒNG THÁP</span>
+      <span class="tb-title" id="tb-title">Trợ lý Duyệt cấp 1 &amp; Kiểm soát DMS</span>
+    </div>
+    <div class="tb-right">
+      <a href="https://nguyentaiduc97.github.io/quan-tri-xdv-web/" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm" style="text-decoration:none">↗ Mở App 3S gốc</a>
+      <div class="u-pill"><div class="u-av">AD</div><span>Admin/GĐX</span></div>
+    </div>
+  </header>
+
+  <div class="main-wrap">
+    <aside class="sidebar">
+      <div class="sb-brand">
+        <span style="font-size:22px">🚗</span>
+        <div>
+          <div class="sb-brand-name">Quản trị Xưởng Dịch Vụ 3S</div>
+          <div class="sb-brand-date" id="sb-date"></div>
+        </div>
+      </div>
+
+      <div class="sb-group">Điều hành</div>
+      <div class="nav-item active" data-pane="pane-troly" onclick="goPane('pane-troly')">
+        <span>🤖</span><span class="nav-label">Trợ lý Duyệt cấp 1</span>
+        <span class="nav-badge hidden" id="badge-troly">0</span>
+      </div>
+
+      <div class="sb-group">Bán Hàng</div>
+      <div class="nav-item" data-pane="pane-khoxemoi" onclick="goPane('pane-khoxemoi')">
+        <span>🚗</span><span class="nav-label">Kho Xe Mới</span>
+        <span class="nav-badge ok hidden" id="badge-khoxemoi">0</span>
+      </div>
+
+      <div class="sb-group">Lối tắt nhanh</div>
+      <div class="nav-item" onclick="goPane('pane-troly');window.TLApp&&window.TLApp.setTab('wo_missing')">
+        <span>🔎</span><span class="nav-label">WO tồn W chưa úp WC</span>
+      </div>
+      <div class="nav-item" onclick="goPane('pane-troly');window.TLApp&&window.TLApp.setTab('revenue')">
+        <span>💰</span><span class="nav-label">Doanh thu tháng (5 cột)</span>
+      </div>
+      <div class="nav-item" onclick="goPane('pane-troly');window.TLApp&&window.TLApp.setTab('parts')">
+        <span>📦</span><span class="nav-label">Phụ tùng VOR</span>
+      </div>
+      <div class="nav-item" onclick="goPane('pane-troly');window.TLApp&&window.TLApp.setTab('tier2')">
+        <span>🧠</span><span class="nav-label">Bài học Cấp 2</span>
+      </div>
+      <div class="nav-item" onclick="goPane('pane-troly');window.TLApp&&window.TLApp.setTab('wt_calc')">
+        <span>🧮</span><span class="nav-label">Máy tính nhanh WT</span>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="pane active" id="pane-troly"></div>
+      <div class="pane" id="pane-khoxemoi"></div>
+    </main>
+  </div>
+</div>
+
+<nav class="mob-bar">
+  <button class="mob-btn active" id="mb-troly" onclick="goPane('pane-troly')">
+    <span style="font-size:17px">🤖</span><span>Duyệt Cấp 1</span>
+  </button>
+  <button class="mob-btn" id="mb-wo" onclick="goPane('pane-troly');window.TLApp.setTab('wo_missing')">
+    <span style="font-size:17px">🔎</span><span>WO tồn W</span>
+  </button>
+  <button class="mob-btn" id="mb-rev" onclick="goPane('pane-troly');window.TLApp.setTab('revenue')">
+    <span style="font-size:17px">💰</span><span>Doanh thu</span>
+  </button>
+  <button class="mob-btn" id="mb-veh" onclick="goPane('pane-khoxemoi')">
+    <span style="font-size:17px">🚗</span><span>Kho xe mới</span>
+  </button>
+  <button class="mob-btn" id="mb-wt" onclick="goPane('pane-troly');window.TLApp.setTab('wt_calc')">
+    <span style="font-size:17px">🧮</span><span>Tính WT</span>
+  </button>
+</nav>
+
+<div id="toast-wrap"></div>
+
+<script>
+window.DB = { ycbh: [], rsa: [], ksdhKhan: [], ksdhBaoHanh: [] };
+window.toast = function (msg, type) {
+  var w = document.getElementById('toast-wrap');
+  if (!w) return;
+  var d = document.createElement('div');
+  d.className = 'toast toast-' + (type || 'ok');
+  d.textContent = msg;
+  w.appendChild(d);
+  setTimeout(function () { d.remove(); }, 3200);
+};
+window.openModal = function (id) {
+  var el = document.getElementById(id);
+  if (el) el.classList.add('open');
+};
+window.closeModal = function (id) {
+  var el = document.getElementById(id);
+  if (el) el.classList.remove('open');
+};
+var TITLES = {
+  'pane-troly': 'Trợ lý Duyệt cấp 1 & Kiểm soát DMS',
+  'pane-khoxemoi': 'Tổng Tồn Kho Xe Mới & Xe Đang Đặt',
+};
+window.goPane = function (id) {
+  document.querySelectorAll('.pane').forEach(function (p) { p.classList.remove('active'); });
+  document.querySelectorAll('.nav-item[data-pane]').forEach(function (n) { n.classList.remove('active'); });
+  var pane = document.getElementById(id);
+  if (pane) pane.classList.add('active');
+  var nav = document.querySelector('.nav-item[data-pane="' + id + '"]');
+  if (nav) nav.classList.add('active');
+  document.getElementById('tb-title').textContent = TITLES[id] || id;
+  document.querySelectorAll('.mob-btn').forEach(function (b) { b.classList.remove('active'); });
+  var mb = document.getElementById(id === 'pane-khoxemoi' ? 'mb-veh' : 'mb-troly');
+  if (mb) mb.classList.add('active');
+  if (id === 'pane-troly' && typeof window.renderTroLyDms === 'function') window.renderTroLyDms();
+  if (id === 'pane-khoxemoi' && typeof window.renderKhoXeMoi === 'function') window.renderKhoXeMoi();
+};
+document.getElementById('sb-date').textContent = new Date().toLocaleDateString('vi-VN', { weekday: 'short', day: '2-digit', month: '2-digit', year: 'numeric' });
+</script>
+<script src="tro-ly-dms.js"></script>
+<script>
+// Tự nạp dữ liệu mẫu ở lần mở xem trước đầu tiên nếu chưa có dữ liệu đồng bộ thật
+(function () {
+  try {
+    var raw = localStorage.getItem('s42001_xdv3s_troly_v1');
+    var parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || !parsed.syncPayload) {
+      window.TLApp.loadDemoData();
+      return;
+    }
+  } catch (_) {}
+  window.renderTroLyDms();
+})();
+</script>
+</body>
+</html>
