@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.7.0
+// @version      1.7.1
 // @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Tổng tồn kho xe mới & xe đang đặt, dò WO hạng mục W đã quyết toán chưa úp WC, Báo cáo Doanh thu hàng ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng VOR, săn WCS, kho WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -8625,8 +8625,80 @@ function buildMobileSyncPayload(scanResult, options = {}) {
     attachmentCount: (r.record?.attachments || []).length,
   });
 
+  const effectiveWoOps = options.woOps || scanResult?.opsControl?.woOps || null;
+  const effectiveReturned = options.returnedWatch || scanResult?.opsControl?.returnedWatch || null;
+  const effectiveParts = options.partsAudit || null;
+  const effectiveRev = options.dailyRevenue || null;
+  const effectiveVeh = options.vehicleStock || null;
+
+  const woMissingWc = (effectiveWoOps?.missingWcAlerts || []).map((m) => ({
+    workOrderNumber: m.workOrderNumber,
+    licensePlate: m.licensePlate,
+    vin: m.vin,
+    cvdvFullName: m.cvdvFullName,
+    settledLabel: m.settledLabel || 'Đã quyết toán',
+    settledAt: m.settledAt || m.completedAt || null,
+    daysSinceCompleted: m.daysSinceCompleted ?? 0,
+    remainingDays: m.remainingDays ?? 0,
+    wCount: m.wCount || 0,
+    wSummary: m.wSummary || m.warrantyLabel || '',
+    wTotalAmount: m.wTotalAmount || 0,
+    wcUploadStatus: m.wcUploadStatus || 'NO_WC',
+    draftWcNumber: m.draftWcNumber || null,
+    isOverdue: Boolean(m.isOverdue || (m.remainingDays != null && m.remainingDays < 0)),
+  }));
+
+  const returnedWatch = (effectiveReturned?.items || []).map((x) => ({
+    entityType: x.entityType,
+    code: x.code,
+    workOrderNumber: x.workOrderNumber || '',
+    licensePlate: x.licensePlate || '',
+    cvdvFullName: x.cvdvFullName,
+    remainingDays: x.remainingDays ?? null,
+    returnCount: x.returnCount || 1,
+    isLocked: Boolean(x.isLocked),
+    reason: x.reason || '',
+  }));
+
+  const partsItems = (effectiveParts?.items || []).slice(0, 100).map((p) => ({
+    orderNumber: p.orderNumber || '',
+    orderType: p.orderType || 'STOCK',
+    plate: p.licensePlate || '—',
+    workOrderNumber: p.workOrderNumber || '—',
+    cvdvFullName: p.cvdvFullName || '—',
+    partSummary: p.summary || p.partSummary || '',
+    statusLabel: p.statusLabel || '',
+    etaDate: p.etaDate || null,
+    severity: p.severity || 'GREEN',
+  }));
+
+  let dailyRevenue = null;
+  if (effectiveRev) {
+    const cvdvMap = {};
+    for (const c of effectiveRev.cvdvRows || []) {
+      if (c.key) cvdvMap[c.key] = { day: c.day || 0, mtd: c.mtd || 0 };
+    }
+    dailyRevenue = {
+      reportDate: effectiveRev.reportDate || new Date().toISOString().slice(0, 10),
+      day: effectiveRev.day || {},
+      mtd: effectiveRev.mtd || {},
+      cvdv: cvdvMap,
+    };
+  }
+
+  const vehicleStock = effectiveVeh
+    ? {
+        summary: effectiveVeh.summary || null,
+        byModel: effectiveVeh.byModel || [],
+        inStockList: (effectiveVeh.inStockList || []).slice(0, 200),
+        onOrderList: (effectiveVeh.onOrderList || []).slice(0, 200),
+        reservedList: (effectiveVeh.reservedList || []).slice(0, 100),
+        receivableList: (effectiveVeh.receivableList || []).slice(0, 100),
+      }
+    : null;
+
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     dealerCode: 'S42001',
     syncedAt: new Date().toISOString(),
     scannedAt: scanResult?.scannedAt || new Date().toISOString(),
@@ -8641,6 +8713,11 @@ function buildMobileSyncPayload(scanResult, options = {}) {
     zaloGroups,
     wcItems: wcResults.map(mapItem),
     wtItems: wtResults.map(mapItem),
+    woMissingWc,
+    returnedWatch,
+    partsItems,
+    dailyRevenue,
+    vehicleStock,
   };
 }
 
@@ -10311,7 +10388,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.0</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.1</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -13081,12 +13158,22 @@ function mountLevel1Assistant(CONFIG) {
     }
   }
 
+  function buildFullSyncOptions() {
+    return {
+      includeNeedPhoto: state.includeNeedPhotoInZalo,
+      woOps: state.woDeepScan?.woOps || state.lastScan?.opsControl?.woOps || null,
+      returnedWatch: state.lastScan?.opsControl?.returnedWatch || null,
+      partsAudit: state.partsScan?.audit || null,
+      dailyRevenue: state.revScan?.report || null,
+      vehicleStock: state.vehScan?.analysis || null,
+    };
+  }
+
   async function syncScanToMobile(silent = false) {
-    if (!state.lastScan || !state.githubGistToken) return;
+    if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan) return;
+    if (!state.githubGistToken) return;
     try {
-      const payload = buildMobileSyncPayload(state.lastScan, {
-        includeNeedPhoto: state.includeNeedPhotoInZalo,
-      });
+      const payload = buildMobileSyncPayload(state.lastScan || { wcResults: [], wtResults: [] }, buildFullSyncOptions());
       const res = await pushSnapshotToGist({
         token: state.githubGistToken,
         gistId: state.githubGistId,
@@ -13951,10 +14038,12 @@ function mountLevel1Assistant(CONFIG) {
     const copyMobileJsonBtn = bodyEl.querySelector('#s42-btn-copy-mobile-json');
     if (copyMobileJsonBtn) {
       copyMobileJsonBtn.addEventListener('click', async () => {
-        if (!state.lastScan) return toast('Chưa có dữ liệu quét để copy.');
-        const payload = buildMobileSyncPayload(state.lastScan, { includeNeedPhoto: state.includeNeedPhotoInZalo });
+        if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan) {
+          return toast('Chưa có dữ liệu quét để copy.');
+        }
+        const payload = buildMobileSyncPayload(state.lastScan || { wcResults: [], wtResults: [] }, buildFullSyncOptions());
         await copyClipboard(JSON.stringify(payload));
-        toast('Đã copy gói dữ liệu! Gửi qua Zalo Cloud của tôi rồi dán vào App Điện thoại.');
+        toast('Đã copy gói dữ liệu đầy đủ (6 phân hệ)! Dán vào mục Đồng bộ DMS trong App Quản trị XDV 3S.');
       });
     }
 

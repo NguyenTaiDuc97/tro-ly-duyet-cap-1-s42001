@@ -64,8 +64,80 @@ export function buildMobileSyncPayload(scanResult, options = {}) {
     attachmentCount: (r.record?.attachments || []).length,
   });
 
+  const effectiveWoOps = options.woOps || scanResult?.opsControl?.woOps || null;
+  const effectiveReturned = options.returnedWatch || scanResult?.opsControl?.returnedWatch || null;
+  const effectiveParts = options.partsAudit || null;
+  const effectiveRev = options.dailyRevenue || null;
+  const effectiveVeh = options.vehicleStock || null;
+
+  const woMissingWc = (effectiveWoOps?.missingWcAlerts || []).map((m) => ({
+    workOrderNumber: m.workOrderNumber,
+    licensePlate: m.licensePlate,
+    vin: m.vin,
+    cvdvFullName: m.cvdvFullName,
+    settledLabel: m.settledLabel || 'Đã quyết toán',
+    settledAt: m.settledAt || m.completedAt || null,
+    daysSinceCompleted: m.daysSinceCompleted ?? 0,
+    remainingDays: m.remainingDays ?? 0,
+    wCount: m.wCount || 0,
+    wSummary: m.wSummary || m.warrantyLabel || '',
+    wTotalAmount: m.wTotalAmount || 0,
+    wcUploadStatus: m.wcUploadStatus || 'NO_WC',
+    draftWcNumber: m.draftWcNumber || null,
+    isOverdue: Boolean(m.isOverdue || (m.remainingDays != null && m.remainingDays < 0)),
+  }));
+
+  const returnedWatch = (effectiveReturned?.items || []).map((x) => ({
+    entityType: x.entityType,
+    code: x.code,
+    workOrderNumber: x.workOrderNumber || '',
+    licensePlate: x.licensePlate || '',
+    cvdvFullName: x.cvdvFullName,
+    remainingDays: x.remainingDays ?? null,
+    returnCount: x.returnCount || 1,
+    isLocked: Boolean(x.isLocked),
+    reason: x.reason || '',
+  }));
+
+  const partsItems = (effectiveParts?.items || []).slice(0, 100).map((p) => ({
+    orderNumber: p.orderNumber || '',
+    orderType: p.orderType || 'STOCK',
+    plate: p.licensePlate || '—',
+    workOrderNumber: p.workOrderNumber || '—',
+    cvdvFullName: p.cvdvFullName || '—',
+    partSummary: p.summary || p.partSummary || '',
+    statusLabel: p.statusLabel || '',
+    etaDate: p.etaDate || null,
+    severity: p.severity || 'GREEN',
+  }));
+
+  let dailyRevenue = null;
+  if (effectiveRev) {
+    const cvdvMap = {};
+    for (const c of effectiveRev.cvdvRows || []) {
+      if (c.key) cvdvMap[c.key] = { day: c.day || 0, mtd: c.mtd || 0 };
+    }
+    dailyRevenue = {
+      reportDate: effectiveRev.reportDate || new Date().toISOString().slice(0, 10),
+      day: effectiveRev.day || {},
+      mtd: effectiveRev.mtd || {},
+      cvdv: cvdvMap,
+    };
+  }
+
+  const vehicleStock = effectiveVeh
+    ? {
+        summary: effectiveVeh.summary || null,
+        byModel: effectiveVeh.byModel || [],
+        inStockList: (effectiveVeh.inStockList || []).slice(0, 200),
+        onOrderList: (effectiveVeh.onOrderList || []).slice(0, 200),
+        reservedList: (effectiveVeh.reservedList || []).slice(0, 100),
+        receivableList: (effectiveVeh.receivableList || []).slice(0, 100),
+      }
+    : null;
+
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     dealerCode: 'S42001',
     syncedAt: new Date().toISOString(),
     scannedAt: scanResult?.scannedAt || new Date().toISOString(),
@@ -80,6 +152,11 @@ export function buildMobileSyncPayload(scanResult, options = {}) {
     zaloGroups,
     wcItems: wcResults.map(mapItem),
     wtItems: wtResults.map(mapItem),
+    woMissingWc,
+    returnedWatch,
+    partsItems,
+    dailyRevenue,
+    vehicleStock,
   };
 }
 
