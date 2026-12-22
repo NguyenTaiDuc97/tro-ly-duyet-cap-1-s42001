@@ -31,7 +31,7 @@ import {
 } from './scanner.js';
 import { buildMissingWcTsv, buildMissingWcZaloGroups, buildMorningBriefing } from './ops-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
-import { buildVehicleStockExcelSheets } from './vehicle-stock.js';
+import { buildVehicleStockExcelSheets, initPassiveSalesApiObserver } from './vehicle-stock.js';
 import { dumpSample } from './dump-sample.js';
 import {
   QUICK_PHOTO_DEFECTS,
@@ -122,6 +122,7 @@ function loadSheetJsOnDemand() {
 
 export function mountLevel1Assistant(CONFIG) {
   if (document.getElementById('s42001-l1-fab')) return;
+  initPassiveSalesApiObserver(CONFIG?.api?.baseUrl);
 
   const saved = safeLoadState();
   const state = {
@@ -534,7 +535,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.1</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.2</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -2328,14 +2329,17 @@ export function mountLevel1Assistant(CONFIG) {
       noticeHtml = `<div class="s42-card" style="background:#fef2f2;border-color:#dc2626;font-size:12.5px;">⚠️ Phiên đăng nhập DMS hết hạn (HTTP 401). Anh tải lại trang DMS rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nha.</div>`;
     } else if (vs?.rateLimited) {
       noticeHtml = `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">⚠️ DMS có tạm giới hạn tốc độ (HTTP 429) — bảng bên dưới vẫn giữ phần dữ liệu đã đọc được. Chờ 15–20 giây rồi quét lại nếu cần.</div>`;
-    } else if (vs && !analysis) {
+    } else if (vs && (!analysis || (!disc?.winningInventoryEndpoint && !disc?.winningOrderEndpoint))) {
+      const curPath = disc?.diagnosticJson?.currentPagePath || window.location.pathname || '';
+      const isAftersalesPage = /aftersales/i.test(curPath);
       noticeHtml = `
         <div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">
           <strong>🔎 Chưa bắt được API Kho xe mới / Xe đang đặt trên trang hiện tại</strong>
-          <div style="margin-top:4px;color:#475569;">
-            1. Anh mở menu <strong>Bán hàng → Kho xe mới / Đơn đặt xe / Đối chiếu công nợ</strong> (<code>dealer/sales/receivable-reconciliations</code>) trên DMS để trang tải dữ liệu trước.<br/>
-            2. Sau đó bấm lại <strong>🔄 Quét Kho xe mới</strong> — app sẽ tự nhìn thấy đúng API của DMS.<br/>
-            3. Hoặc bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi qua cho em map chuẩn 100% trong 1 phút nhé!
+          <div style="margin-top:4px;color:#475569;line-height:1.5;">
+            Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${isAftersalesPage ? ' <strong style="color:#b91c1c;">(đang ở mục Hậu mãi, chưa vào mục Kinh doanh!)</strong>' : ''}<br/>
+            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Tồn kho xe mới</strong> (và <strong>Đơn đặt xe mới</strong>) trên DMS, chờ bảng danh sách xe hiện ra.<br/>
+            2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe mới</strong>.<br/>
+            3. Nếu bảng vẫn chưa lên, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
           </div>
         </div>
       `;

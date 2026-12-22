@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import {
   analyzeVehicleStock,
   buildVehicleStockExcelSheets,
+  collectObservedSalesApiPaths,
   vehClassifyStatus,
   vehNormalizeModelName,
+  vehResetObservedApiCacheForTest,
 } from '../src/vehicle-stock.js';
 import { scanVehicleStock } from '../src/scanner.js';
 
@@ -235,4 +237,61 @@ test('scanVehicleStock runs strictly GET-only discovery and paginates sales inve
   assert.equal(res.analysis.summary.onOrderCount, 5);
   assert.equal(res.analysis.summary.totalAll, 6);
   assert.equal(res.analysis.summary.receivableCount, 1);
+  assert.ok(Array.isArray(res.discovery.diagnosticJson.observedOtherHosts));
+  assert.equal(typeof res.discovery.diagnosticJson.observedQueryKeys, 'object');
+});
+
+test('collectObservedSalesApiPaths captures non-prefixed Sales endpoints, alternate VinFast hosts, and query KEYS only (no PII values)', () => {
+  vehResetObservedApiCacheForTest();
+  const origPerf = globalThis.performance;
+  try {
+    Object.defineProperty(globalThis, 'performance', {
+      configurable: true,
+      writable: true,
+      value: {
+        getEntriesByType: (type) => {
+          if (type !== 'resource') return [];
+          return [
+            {
+              name: 'https://dealer-portal-api.vinfast.com/api/receivable-reconciliations?companyCode=VFVN&customerPhone=0909123456&page=1',
+            },
+            {
+              name: 'https://dealer-portal-api.vinfast.com/api/car-showroom-units/11111111-2222-3333-4444-555555555555?dealerCode=S42001&status=AVAILABLE',
+            },
+            {
+              name: 'https://dealer-portal-api.vinfast.com/api/dealer-allocations?page=1&limit=20',
+            },
+            {
+              name: 'https://dealer-portal-api.vinfast.com/api/work-orders?page=1',
+            },
+            {
+              name: 'https://sales-api.vinfast.com/v1/vehicles/stock?secret=DO_NOT_LEAK',
+            },
+            {
+              name: 'https://dealer-portal.vinfast.com/static/main.js',
+            },
+          ];
+        },
+      },
+    });
+
+    const obs = collectObservedSalesApiPaths('https://dealer-portal-api.vinfast.com/api/');
+    assert.ok(obs.receivableCandidates.includes('receivable-reconciliations'));
+    assert.ok(obs.vehicleInventoryCandidates.includes('car-showroom-units'));
+    assert.ok(obs.vehicleOrderCandidates.includes('dealer-allocations'));
+    assert.ok(obs.observedOtherHosts.includes('https://sales-api.vinfast.com/v1/vehicles/stock'));
+    assert.deepEqual(obs.observedQueryKeys['receivable-reconciliations'], ['companyCode', 'customerPhone', 'page']);
+    // Đảm bảo tuyệt đối KHÔNG lọt giá trị query (SĐT / secret) vào chẩn đoán
+    const serialized = JSON.stringify(obs);
+    assert.ok(!serialized.includes('0909123456'));
+    assert.ok(!serialized.includes('DO_NOT_LEAK'));
+    assert.ok(!serialized.includes('11111111-2222-3333-4444-555555555555'));
+  } finally {
+    vehResetObservedApiCacheForTest();
+    Object.defineProperty(globalThis, 'performance', {
+      configurable: true,
+      writable: true,
+      value: origPerf,
+    });
+  }
 });

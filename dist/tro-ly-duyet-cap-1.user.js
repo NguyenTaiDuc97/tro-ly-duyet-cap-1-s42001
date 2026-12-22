@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.7.1
+// @version      1.7.2
 // @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Tổng tồn kho xe mới & xe đang đặt, dò WO hạng mục W đã quyết toán chưa úp WC, Báo cáo Doanh thu hàng ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng VOR, săn WCS, kho WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -7474,20 +7474,61 @@ function vehDiffDays(fromDt, toDt) {
   return Math.floor((b.getTime() - a.getTime()) / VEH_MS_PER_DAY);
 }
 
-/**
- * Đọc thụ động (100% read-only) các đường dẫn API Bán hàng / Kho xe mới / Công nợ
- * mà DMS SPA vừa gọi, qua Performance Resource Timing API.
- */
-function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vinfast.com/api/') {
-  if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') {
-    return {
-      allPaths: [],
-      receivableCandidates: [],
-      vehicleInventoryCandidates: [],
-      vehicleOrderCandidates: [],
-      otherSalesCandidates: [],
-    };
+const VEH_OBS_PATHS = new Set();
+const VEH_OBS_QUERY_KEYS = new Map();
+const VEH_OBS_OTHER_HOSTS = new Set();
+let VEH_OBSERVER_STARTED = false;
+
+function vehRecordResourceUrl(rawName, baseOrigin, basePathPrefix) {
+  const name = String(rawName || '');
+  if (!name || !/^https?:\/\//i.test(name)) return;
+  try {
+    const u = new URL(name);
+    // Bỏ qua file tĩnh JS/CSS/ảnh/font
+    if (/\.(js|css|png|jpg|jpeg|svg|woff2?|ico|webp|map)(\?|$)/i.test(u.pathname)) return;
+    if (!/vinfast/i.test(u.hostname)) return;
+
+    if (u.origin === baseOrigin && u.pathname.startsWith(basePathPrefix)) {
+      const rel = u.pathname.slice(basePathPrefix.length).replace(/^\/+|\/+$/g, '');
+      if (!rel) return;
+      const cleanRel = rel.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(\/.*)?$/i, '');
+      if (cleanRel) {
+        VEH_OBS_PATHS.add(cleanRel);
+        const keys = [...u.searchParams.keys()].sort();
+        if (keys.length > 0) {
+          const prev = VEH_OBS_QUERY_KEYS.get(cleanRel) || new Set();
+          keys.forEach((k) => prev.add(k));
+          VEH_OBS_QUERY_KEYS.set(cleanRel, prev);
+        }
+      }
+    } else if (
+      u.origin !== (typeof window !== 'undefined' && window.location ? window.location.origin : '') ||
+      /\/api\//i.test(u.pathname)
+    ) {
+      // Ghi nhận thêm nếu mảng Bán hàng gọi sang 1 subdomain API VinFast khác (chỉ origin + pathname, ẩn query value)
+      const cleanPath = u.pathname.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(\/.*)?$/i, '');
+      if (/api|sales|vehicle|stock|inventory|order|dms/i.test(`${u.hostname}${cleanPath}`)) {
+        VEH_OBS_OTHER_HOSTS.add(`${u.origin}${cleanPath}`);
+      }
+    }
+  } catch (_) {
+    // bỏ qua URL lỗi
   }
+}
+function vehResetObservedApiCacheForTest() {
+  VEH_OBS_PATHS.clear();
+  VEH_OBS_QUERY_KEYS.clear();
+  VEH_OBS_OTHER_HOSTS.clear();
+  VEH_OBSERVER_STARTED = false;
+}
+
+/**
+ * Mở bộ quan sát thụ động PerformanceObserver (100% read-only, không can thiệp fetch/XHR)
+ * và nới bộ đệm lên 1500 mục để Safari không bị đầy 250 mục khi chuyển từ Hậu mãi sang Kinh doanh.
+ */
+function initPassiveSalesApiObserver(apiBaseUrl = 'https://dealer-portal-api.vinfast.com/api/') {
+  if (VEH_OBSERVER_STARTED) return;
+  VEH_OBSERVER_STARTED = true;
 
   let baseOrigin = 'https://dealer-portal-api.vinfast.com';
   let basePathPrefix = '/api/';
@@ -7499,48 +7540,95 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
     // giữ mặc định
   }
 
-  const seen = new Set();
-  const entries = performance.getEntriesByType('resource') || [];
-  for (const e of entries) {
-    const name = String(e?.name || '');
-    if (!name.startsWith(baseOrigin)) continue;
-    try {
-      const u = new URL(name);
-      if (!u.pathname.startsWith(basePathPrefix)) continue;
-      const rel = u.pathname.slice(basePathPrefix.length).replace(/^\/+|\/+$/g, '');
-      if (!rel) continue;
-      const cleanRel = rel.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(\/.*)?$/i, '');
-      if (cleanRel) seen.add(cleanRel);
-    } catch (_) {
-      // bỏ qua URL lỗi
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.setResourceTimingBufferSize === 'function') {
+      performance.setResourceTimingBufferSize(1500);
+    }
+  } catch (_) {
+    // bỏ qua nếu trình duyệt không hỗ trợ
+  }
+
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      for (const e of performance.getEntriesByType('resource') || []) {
+        vehRecordResourceUrl(e?.name, baseOrigin, basePathPrefix);
+      }
+    }
+  } catch (_) {
+    // bỏ qua
+  }
+
+  try {
+    if (typeof PerformanceObserver === 'function') {
+      const obs = new PerformanceObserver((list) => {
+        for (const e of list.getEntries() || []) {
+          vehRecordResourceUrl(e?.name, baseOrigin, basePathPrefix);
+        }
+      });
+      obs.observe({ entryTypes: ['resource'] });
+    }
+  } catch (_) {
+    // bỏ qua nếu trình duyệt hạn chế
+  }
+}
+
+/**
+ * Đọc thụ động (100% read-only) các đường dẫn API Bán hàng / Kho xe mới / Công nợ
+ * mà DMS SPA vừa gọi, qua Performance Resource Timing API + PerformanceObserver.
+ */
+function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vinfast.com/api/') {
+  let baseOrigin = 'https://dealer-portal-api.vinfast.com';
+  let basePathPrefix = '/api/';
+  try {
+    const u = new URL(apiBaseUrl);
+    baseOrigin = u.origin;
+    basePathPrefix = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
+  } catch (_) {
+    // giữ mặc định
+  }
+
+  if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+    const entries = performance.getEntriesByType('resource') || [];
+    for (const e of entries) {
+      vehRecordResourceUrl(e?.name, baseOrigin, basePathPrefix);
     }
   }
 
   const ignorePattern =
-    /(work-orders|warranty\/|detail-technician-reports|files\/|auth\/|user-preferences|notifications|announcements|feature-ui-config|feature-config|pending-count|vehicle-model-codes|address-units|survey\/|navigation\/|users\/profile|knowledge-base|support-tickets|workshop-holding|kpi\b|^purchase-orders$)/i;
+    /(work-orders|warranty\/|detail-technician-reports|files\/|auth\/|user-preferences|user-reports|notifications|announcements|feature-ui-config|feature-config|pending-count|vehicle-model-codes|address-units|survey\/|navigation\/|users\/profile|knowledge-base|support-tickets|workshop-holding|back-order-reports|kpi\b|^dealers(\/|$)|^assets$|^purchase-orders$)/i;
 
-  const allPaths = [...seen].sort();
+  const allPaths = [...VEH_OBS_PATHS].sort();
   const eligible = allPaths.filter((p) => !ignorePattern.test(p));
 
-  const receivableCandidates = eligible.filter((p) => /(receivable|reconcil|cong-?no)/i.test(p));
+  const receivableCandidates = eligible.filter((p) => /(receivable|reconcil|cong-?no)/i.test(p) && !/options$/i.test(p));
   const vehicleOrderCandidates = eligible.filter(
     (p) =>
-      /(sales\/.*order|vehicle.*order|dealer.*order|wholesale|allocation|booking|preorder|order-?vehicle)/i.test(p) &&
-      !receivableCandidates.includes(p)
+      /(order|wholesale|allocation|booking|preorder|quota|po\b)/i.test(p) &&
+      !receivableCandidates.includes(p) &&
+      !/options$/i.test(p)
   );
   const vehicleInventoryCandidates = eligible.filter(
     (p) =>
-      /(sales\/.*(vehicle|inv|stock|car)|vehicle.*(inv|stock)|dealer.*(vehicle|stock)|^vehicles\b|car-?stock|new-?vehicle|showroom)/i.test(p) &&
-      !receivableCandidates.includes(p) &&
-      !vehicleOrderCandidates.includes(p)
-  );
-  const otherSalesCandidates = eligible.filter(
-    (p) =>
-      /^sales\//i.test(p) &&
+      /(vehicle|inv|stock|car|showroom|warehouse|fleet|unit|vin)/i.test(p) &&
       !receivableCandidates.includes(p) &&
       !vehicleOrderCandidates.includes(p) &&
-      !vehicleInventoryCandidates.includes(p)
+      !/options$/i.test(p)
   );
+  // Bắt luôn mọi đường dẫn mới không thuộc danh sách hậu mãi (kể cả khi DMS KHÔNG dùng tiền tố sales/)
+  const otherSalesCandidates = eligible.filter(
+    (p) =>
+      !receivableCandidates.includes(p) &&
+      !vehicleOrderCandidates.includes(p) &&
+      !vehicleInventoryCandidates.includes(p) &&
+      !/options$|config$|summary$|count$/i.test(p)
+  );
+
+  const observedQueryKeys = {};
+  for (const [k, setVal] of VEH_OBS_QUERY_KEYS.entries()) {
+    if (!ignorePattern.test(k)) {
+      observedQueryKeys[k] = [...setVal].sort();
+    }
+  }
 
   return {
     allPaths,
@@ -7548,6 +7636,8 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
     vehicleInventoryCandidates,
     vehicleOrderCandidates,
     otherSalesCandidates,
+    observedOtherHosts: [...VEH_OBS_OTHER_HOSTS].sort(),
+    observedQueryKeys,
   };
 }
 
@@ -7895,6 +7985,8 @@ async function discoverVehicleStockApi({
     sessionExpired,
     rateLimited,
     observedDmsApiPaths: observed.allPaths,
+    observedOtherHosts: observed.observedOtherHosts,
+    observedQueryKeys: observed.observedQueryKeys,
     observedSalesCandidates: {
       receivable: observed.receivableCandidates,
       inventory: observed.vehicleInventoryCandidates,
@@ -9976,6 +10068,7 @@ function loadSheetJsOnDemand() {
 }
 function mountLevel1Assistant(CONFIG) {
   if (document.getElementById('s42001-l1-fab')) return;
+  initPassiveSalesApiObserver(CONFIG?.api?.baseUrl);
 
   const saved = safeLoadState();
   const state = {
@@ -10388,7 +10481,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.1</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.2</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -12182,14 +12275,17 @@ function mountLevel1Assistant(CONFIG) {
       noticeHtml = `<div class="s42-card" style="background:#fef2f2;border-color:#dc2626;font-size:12.5px;">⚠️ Phiên đăng nhập DMS hết hạn (HTTP 401). Anh tải lại trang DMS rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nha.</div>`;
     } else if (vs?.rateLimited) {
       noticeHtml = `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">⚠️ DMS có tạm giới hạn tốc độ (HTTP 429) — bảng bên dưới vẫn giữ phần dữ liệu đã đọc được. Chờ 15–20 giây rồi quét lại nếu cần.</div>`;
-    } else if (vs && !analysis) {
+    } else if (vs && (!analysis || (!disc?.winningInventoryEndpoint && !disc?.winningOrderEndpoint))) {
+      const curPath = disc?.diagnosticJson?.currentPagePath || window.location.pathname || '';
+      const isAftersalesPage = /aftersales/i.test(curPath);
       noticeHtml = `
         <div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">
           <strong>🔎 Chưa bắt được API Kho xe mới / Xe đang đặt trên trang hiện tại</strong>
-          <div style="margin-top:4px;color:#475569;">
-            1. Anh mở menu <strong>Bán hàng → Kho xe mới / Đơn đặt xe / Đối chiếu công nợ</strong> (<code>dealer/sales/receivable-reconciliations</code>) trên DMS để trang tải dữ liệu trước.<br/>
-            2. Sau đó bấm lại <strong>🔄 Quét Kho xe mới</strong> — app sẽ tự nhìn thấy đúng API của DMS.<br/>
-            3. Hoặc bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi qua cho em map chuẩn 100% trong 1 phút nhé!
+          <div style="margin-top:4px;color:#475569;line-height:1.5;">
+            Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${isAftersalesPage ? ' <strong style="color:#b91c1c;">(đang ở mục Hậu mãi, chưa vào mục Kinh doanh!)</strong>' : ''}<br/>
+            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Tồn kho xe mới</strong> (và <strong>Đơn đặt xe mới</strong>) trên DMS, chờ bảng danh sách xe hiện ra.<br/>
+            2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe mới</strong>.<br/>
+            3. Nếu bảng vẫn chưa lên, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
           </div>
         </div>
       `;
