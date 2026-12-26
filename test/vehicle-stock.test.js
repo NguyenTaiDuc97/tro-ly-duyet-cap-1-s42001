@@ -9,6 +9,8 @@ import {
   buildVehicleStockExcelSheets,
   collectObservedSalesApiPaths,
   vehClassifyStatus,
+  vehFmtVndShort,
+  vehIsNonVehiclePayload,
   vehNormalizeModelName,
   vehResetObservedApiCacheForTest,
 } from '../src/vehicle-stock.js';
@@ -286,6 +288,7 @@ test('collectObservedSalesApiPaths captures non-prefixed Sales endpoints, altern
     assert.ok(!serialized.includes('0909123456'));
     assert.ok(!serialized.includes('DO_NOT_LEAK'));
     assert.ok(!serialized.includes('11111111-2222-3333-4444-555555555555'));
+    assert.deepEqual(obs.observedSafeParams['receivable-reconciliations'], { companyCode: 'VFVN' });
   } finally {
     vehResetObservedApiCacheForTest();
     Object.defineProperty(globalThis, 'performance', {
@@ -294,4 +297,109 @@ test('collectObservedSalesApiPaths captures non-prefixed Sales endpoints, altern
       value: origPerf,
     });
   }
+});
+
+test('vehIsNonVehiclePayload rejects inventory/adjustments, exports, and spare-parts POs, while Car PO hydration splits models & sums VND', async () => {
+  assert.ok(
+    vehIsNonVehiclePayload([
+      { partSource: 'VF', adjustedBy: { name: 'Kho PT' }, batchStatus: 'NOT_SENT', totalRecords: 5, failedCount: 0 },
+    ])
+  );
+  assert.ok(
+    vehIsNonVehiclePayload([
+      { dataset: 'PURCHASE_ORDERS', progressPercent: 100, fileSizeBytes: 12345, status: 'READY' },
+    ])
+  );
+  assert.ok(
+    vehIsNonVehiclePayload([{ salesOrderType: 'ZVOR', purchaseNumber: 'S42001PO1' }], 'order', {})
+  );
+  assert.equal(
+    vehIsNonVehiclePayload([{ salesOrderType: 'ZCAR', purchaseNumber: 'S42001PO2' }], 'order', { division: '10' }),
+    null
+  );
+
+  // Kiểm thử hydrate chi tiết đơn đặt xe ô tô nhiều dòng + tính đúng số tiền theo từng dòng xe
+  const seenUrls = [];
+  const mockFetch = async (url) => {
+    const u = String(url);
+    seenUrls.push(u);
+    const okJson = (body) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+    if (u.includes('/purchase-orders/po-car-1')) {
+      return okJson({
+        data: {
+          id: 'po-car-1',
+          purchaseNumber: 'S42001PO-CAR-001',
+          status: 'ORDERED',
+          expectedDeliveryDate: '2026-12-30',
+          items: [
+            {
+              vehicleModelName: 'VF3',
+              exteriorColorName: 'Vàng',
+              orderQuantity: 2,
+              unitWholesalesPrice: 280000000,
+              unitRetailPrice: 299000000,
+            },
+            {
+              vehicleModelName: 'VF5',
+              variantName: 'Plus',
+              exteriorColorName: 'Trắng',
+              orderQuantity: 1,
+              totalAmount: 529000000,
+            },
+          ],
+        },
+      });
+    }
+    if (u.includes('/purchase-orders')) {
+      return okJson({
+        data: [
+          {
+            id: 'po-car-1',
+            purchaseNumber: 'S42001PO-CAR-001',
+            salesOrderType: 'ZCAR',
+            totalOrderQuantity: 3,
+            estimatedWholesalesAmount: 1089000000,
+            status: 'ORDERED',
+            items: [],
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 50,
+      });
+    }
+    return {
+      ok: false,
+      status: 404,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ statusCode: 404 }),
+      text: async () => '{"statusCode":404}',
+    };
+  };
+
+  const res = await scanVehicleStock({
+    config: CONFIG,
+    customOrderEndpoint: 'purchase-orders',
+    fetchFn: mockFetch,
+    now: new Date('2026-12-26T10:00:00'),
+  });
+
+  assert.equal(res.discovery.winningOrderEndpoint, 'purchase-orders');
+  assert.ok(seenUrls.some((u) => u.includes('/purchase-orders/po-car-1')), 'Phải gọi GET detail đơn đặt xe để lấy danh sách dòng xe');
+  assert.ok(res.discovery.diagnosticJson.orderDetailSampleSchema, 'Phải lưu schema chi tiết đơn (ẩn PII) vào diagnosticJson');
+  assert.equal(res.analysis.summary.totalAll, 3);
+  assert.equal(res.analysis.summary.modelCount, 2);
+  assert.equal(res.analysis.summary.totalValueVnd, 2 * 280000000 + 529000000);
+  const vf3 = res.analysis.byModel.find((m) => m.model === 'VF 3');
+  assert.equal(vf3.total, 2);
+  assert.equal(vf3.totalValueVnd, 560000000);
+  assert.equal(vf3.avgUnitPriceVnd, 280000000);
+  assert.equal(vehFmtVndShort(1560000000), '1,56 tỷ');
+  assert.match(res.analysis.zaloMessage, /Tổng giá trị:/);
 });

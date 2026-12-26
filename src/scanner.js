@@ -1017,13 +1017,13 @@ export async function scanVehicleStock(options = {}) {
   let sessionExpired = Boolean(discovery.sessionExpired);
   let rateLimited = Boolean(discovery.rateLimited);
 
-  const paginateEndpoint = async (endpoint, initialItems, label) => {
+  const paginateEndpoint = async (endpoint, initialItems, label, extraParams = {}) => {
     if (!endpoint || sessionExpired || rateLimited) return initialItems || [];
     try {
       onProgress(`Đang tải đầy đủ dữ liệu ${label} từ ${endpoint}...`);
       const pages = await client.getAllPages(
         endpoint,
-        {},
+        extraParams || {},
         {
           maxPages,
           limit: pageLimit,
@@ -1047,18 +1047,88 @@ export async function scanVehicleStock(options = {}) {
   const inventoryItems = await paginateEndpoint(
     discovery.winningInventoryEndpoint,
     discovery.inventoryItems,
-    'Tồn kho xe mới'
+    'Tồn kho xe mới',
+    discovery.winningInventoryParams
   );
-  const orderItems = await paginateEndpoint(
+  let orderItems = await paginateEndpoint(
     discovery.winningOrderEndpoint,
     discovery.orderItems,
-    'Xe đang đặt'
+    'Xe đang đặt',
+    discovery.winningOrderParams
   );
   const receivableItems = await paginateEndpoint(
     discovery.winningReceivableEndpoint,
     discovery.receivableItems,
-    'Đối chiếu công nợ'
+    'Đối chiếu công nợ',
+    discovery.winningReceivableParams
   );
+
+  // Nếu đơn đặt xe (VD: purchase-orders) trả về danh sách có items: [] rỗng chưa có dòng xe chi tiết -> đọc nhẹ detail từng đơn (CHỈ ĐỌC GET)
+  if (
+    discovery.winningOrderEndpoint &&
+    orderItems.length > 0 &&
+    !sessionExpired &&
+    !rateLimited
+  ) {
+    const needsDetailIdx = [];
+    for (let i = 0; i < orderItems.length; i += 1) {
+      const rec = orderItems[i];
+      const hasLineItems =
+        (Array.isArray(rec?.items) && rec.items.length > 0) ||
+        (Array.isArray(rec?.orderItems) && rec.orderItems.length > 0) ||
+        (Array.isArray(rec?.vehicles) && rec.vehicles.length > 0);
+      const hasModelOrVin = Boolean(
+        rec?.vin || rec?.vehicleModelName || rec?.modelName || rec?.carModelName || rec?.model?.name
+      );
+      const isCancelled = /(CANCEL|VOID|REJECT|DELETED)/i.test(String(rec?.status || ''));
+      if (rec?.id && !hasLineItems && !hasModelOrVin && !isCancelled) {
+        needsDetailIdx.push(i);
+      }
+    }
+
+    const maxHydrate = Math.min(needsDetailIdx.length, Number(options.maxOrderDetails || 25));
+    if (maxHydrate > 0) {
+      const hydratedCopy = [...orderItems];
+      const detailSamples = [];
+      const detailDelayMs = isMockFetch ? 0 : 280;
+
+      for (let k = 0; k < maxHydrate; k += 1) {
+        if (sessionExpired || rateLimited) break;
+        const idx = needsDetailIdx[k];
+        const rec = hydratedCopy[idx];
+        if (k > 0 && detailDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, detailDelayMs));
+        }
+        onProgress(`Đang đọc chi tiết dòng xe & số tiền đơn ${k + 1}/${maxHydrate}...`);
+        try {
+          const detailRaw = await client.get(
+            `${discovery.winningOrderEndpoint}/${encodeURIComponent(rec.id)}`,
+            {},
+            { retry429Max: 1 }
+          );
+          const unwrapped = unwrapDetail(detailRaw)?.record || detailRaw;
+          if (unwrapped && typeof unwrapped === 'object') {
+            hydratedCopy[idx] = { ...rec, ...unwrapped };
+            if (detailSamples.length < 2) detailSamples.push(unwrapped);
+          }
+        } catch (err) {
+          if (err?.status === 401) {
+            sessionExpired = true;
+            break;
+          }
+          if (err?.status === 429) {
+            rateLimited = true;
+            break;
+          }
+        }
+      }
+
+      orderItems = hydratedCopy;
+      if (detailSamples.length > 0 && discovery.diagnosticJson) {
+        discovery.diagnosticJson.orderDetailSampleSchema = buildSchemaTree(detailSamples);
+      }
+    }
+  }
 
   const hasAnyData = inventoryItems.length > 0 || orderItems.length > 0 || receivableItems.length > 0;
   const analysis = hasAnyData
