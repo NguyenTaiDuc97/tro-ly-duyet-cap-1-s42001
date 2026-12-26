@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.7.2
+// @version      1.7.3
 // @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Tổng tồn kho xe mới & xe đang đặt, dò WO hạng mục W đã quyết toán chưa úp WC, Báo cáo Doanh thu hàng ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng VOR, săn WCS, kho WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
@@ -7464,6 +7464,20 @@ function vehFmtVnd(n) {
   if (v === null || v === 0) return '--';
   return `${Math.round(v).toLocaleString('vi-VN')}đ`;
 }
+function vehFmtVndShort(n) {
+  const v = toNumberOrNull(n);
+  if (v === null || v === 0) return '--';
+  const abs = Math.abs(v);
+  if (abs >= 1e9) {
+    const ty = v / 1e9;
+    return `${ty.toLocaleString('vi-VN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} tỷ`;
+  }
+  if (abs >= 1e6) {
+    const tr = v / 1e6;
+    return `${tr.toLocaleString('vi-VN', { minimumFractionDigits: 0, maximumFractionDigits: 1 })} tr`;
+  }
+  return `${Math.round(v).toLocaleString('vi-VN')}đ`;
+}
 
 function vehDiffDays(fromDt, toDt) {
   if (!fromDt || !toDt) return null;
@@ -7476,8 +7490,40 @@ function vehDiffDays(fromDt, toDt) {
 
 const VEH_OBS_PATHS = new Set();
 const VEH_OBS_QUERY_KEYS = new Map();
+const VEH_OBS_SAFE_PARAMS = new Map();
 const VEH_OBS_OTHER_HOSTS = new Set();
 let VEH_OBSERVER_STARTED = false;
+
+// Chỉ cho phép ghi nhận GIÁ TRỊ của các tham số lọc kỹ thuật/enum (tuyệt đối KHÔNG chứa PII như SĐT/tên/VIN/search)
+const VEH_SAFE_PARAM_KEYS = new Set([
+  'division',
+  'divisions',
+  'assettype',
+  'vehicletype',
+  'ordertype',
+  'ordertypes',
+  'purchaseordertype',
+  'purchaseordercategory',
+  'salesordertype',
+  'producttype',
+  'type',
+  'category',
+  'status',
+  'statuses',
+  'stockstatus',
+  'inventorystatus',
+  'tab',
+  'scope',
+  'source',
+  'companycode',
+  'dataset',
+  'iscar',
+  'isnew',
+  'module',
+  'businessline',
+  'line',
+  'channel',
+]);
 
 function vehRecordResourceUrl(rawName, baseOrigin, basePathPrefix) {
   const name = String(rawName || '');
@@ -7499,6 +7545,19 @@ function vehRecordResourceUrl(rawName, baseOrigin, basePathPrefix) {
           const prev = VEH_OBS_QUERY_KEYS.get(cleanRel) || new Set();
           keys.forEach((k) => prev.add(k));
           VEH_OBS_QUERY_KEYS.set(cleanRel, prev);
+
+          // Lưu riêng các tham số lọc enum an toàn (để gọi lại đúng bộ lọc xe ô tô của DMS)
+          const safeObj = {};
+          for (const [k, v] of u.searchParams.entries()) {
+            const lk = String(k || '').toLowerCase();
+            const val = String(v || '').trim();
+            if (VEH_SAFE_PARAM_KEYS.has(lk) && val && val.length <= 40 && /^[A-Za-z0-9_.,-]+$/.test(val)) {
+              safeObj[k] = val;
+            }
+          }
+          if (Object.keys(safeObj).length > 0) {
+            VEH_OBS_SAFE_PARAMS.set(cleanRel, safeObj);
+          }
         }
       }
     } else if (
@@ -7518,6 +7577,7 @@ function vehRecordResourceUrl(rawName, baseOrigin, basePathPrefix) {
 function vehResetObservedApiCacheForTest() {
   VEH_OBS_PATHS.clear();
   VEH_OBS_QUERY_KEYS.clear();
+  VEH_OBS_SAFE_PARAMS.clear();
   VEH_OBS_OTHER_HOSTS.clear();
   VEH_OBSERVER_STARTED = false;
 }
@@ -7594,25 +7654,44 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
     }
   }
 
+  const curPagePath = typeof window !== 'undefined' && window.location ? String(window.location.pathname || '') : '';
+  const isOnSalesPage = /\/sales(\/|$)/i.test(curPagePath);
+  const isOnCarPoPage = /\/sales\/purchase-orders/i.test(curPagePath);
+  const isOnSalesStockPage = /\/sales\/(stock|inventory|vehicle|car-stock|warehouse|showroom)/i.test(curPagePath);
+
+  // Chặn tuyệt đối các API không phải xe mới (phiếu điều chỉnh kho phụ tùng, lịch sử xuất file exports, hậu mãi...)
   const ignorePattern =
-    /(work-orders|warranty\/|detail-technician-reports|files\/|auth\/|user-preferences|user-reports|notifications|announcements|feature-ui-config|feature-config|pending-count|vehicle-model-codes|address-units|survey\/|navigation\/|users\/profile|knowledge-base|support-tickets|workshop-holding|back-order-reports|kpi\b|^dealers(\/|$)|^assets$|^purchase-orders$)/i;
+    /(work-orders|warranty\/|detail-technician-reports|files\/|auth\/|user-preferences|user-reports|notifications|announcements|feature-ui-config|feature-config|pending-count|vehicle-model-codes|address-units|survey\/|navigation\/|users\/profile|knowledge-base|support-tickets|workshop-holding|back-order-reports|kpi\b|^dealers(\/|$)|^exports(\/|$)|^inventory\/adjustments(\/|$))/i;
 
   const allPaths = [...VEH_OBS_PATHS].sort();
-  const eligible = allPaths.filter((p) => !ignorePattern.test(p));
+  const eligible = allPaths.filter((p) => {
+    if (ignorePattern.test(p)) return false;
+    // Chỉ cho phép purchase-orders / assets làm ứng viên Kinh doanh khi đang đứng ở phân hệ Bán hàng hoặc có tham số lọc xe
+    if (p === 'purchase-orders') {
+      const sp = VEH_OBS_SAFE_PARAMS.get(p) || {};
+      const hasCarFilter = Object.values(sp).some((v) => /car|veh|auto|10|01/i.test(String(v)));
+      return isOnSalesPage || isOnCarPoPage || hasCarFilter;
+    }
+    if (p === 'assets') {
+      const sp = VEH_OBS_SAFE_PARAMS.get(p) || {};
+      return isOnSalesStockPage || (isOnSalesPage && Object.keys(sp).length > 0);
+    }
+    return true;
+  });
 
   const receivableCandidates = eligible.filter((p) => /(receivable|reconcil|cong-?no)/i.test(p) && !/options$/i.test(p));
   const vehicleOrderCandidates = eligible.filter(
     (p) =>
       /(order|wholesale|allocation|booking|preorder|quota|po\b)/i.test(p) &&
       !receivableCandidates.includes(p) &&
-      !/options$/i.test(p)
+      !/options$|metadata$/i.test(p)
   );
   const vehicleInventoryCandidates = eligible.filter(
     (p) =>
-      /(vehicle|inv|stock|car|showroom|warehouse|fleet|unit|vin)/i.test(p) &&
+      /(vehicle|inv|stock|car|showroom|warehouse|fleet|unit|vin|^assets$)/i.test(p) &&
       !receivableCandidates.includes(p) &&
       !vehicleOrderCandidates.includes(p) &&
-      !/options$/i.test(p)
+      !/options$|metadata$/i.test(p)
   );
   // Bắt luôn mọi đường dẫn mới không thuộc danh sách hậu mãi (kể cả khi DMS KHÔNG dùng tiền tố sales/)
   const otherSalesCandidates = eligible.filter(
@@ -7620,13 +7699,21 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
       !receivableCandidates.includes(p) &&
       !vehicleOrderCandidates.includes(p) &&
       !vehicleInventoryCandidates.includes(p) &&
-      !/options$|config$|summary$|count$/i.test(p)
+      !/options$|config$|summary$|count$|metadata$/i.test(p)
   );
 
+  // Ghi nhận query keys & safe params của cả purchase-orders, assets và toàn bộ API không bị ignore
   const observedQueryKeys = {};
   for (const [k, setVal] of VEH_OBS_QUERY_KEYS.entries()) {
-    if (!ignorePattern.test(k)) {
+    if (!ignorePattern.test(k) || k === 'purchase-orders' || k === 'assets') {
       observedQueryKeys[k] = [...setVal].sort();
+    }
+  }
+
+  const observedSafeParams = {};
+  for (const [k, obj] of VEH_OBS_SAFE_PARAMS.entries()) {
+    if (!ignorePattern.test(k) || k === 'purchase-orders' || k === 'assets') {
+      observedSafeParams[k] = { ...obj };
     }
   }
 
@@ -7638,6 +7725,7 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
     otherSalesCandidates,
     observedOtherHosts: [...VEH_OBS_OTHER_HOSTS].sort(),
     observedQueryKeys,
+    observedSafeParams,
   };
 }
 
@@ -7705,10 +7793,135 @@ function vehClassifyStatus(rawStatus, sourceType = 'inventory') {
   return { bucket: 'IN_STOCK', label: st || 'Tồn kho' };
 }
 
-function vehExtractRow(raw, sourceType, now) {
+/**
+ * Chặn nhận nhầm API không phải xe mới (phiếu điều chỉnh kho phụ tùng, lịch sử xuất file exports, đơn phụ tùng thuần...).
+ */
+function vehIsNonVehiclePayload(items, role = 'inventory', usedParams = {}) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const sample = items.slice(0, 5).filter((x) => x && typeof x === 'object');
+  if (sample.length === 0) return null;
+
+  // 1. Lịch sử xuất file (/api/exports)
+  const looksExportJob = sample.every(
+    (x) =>
+      ('progressPercent' in x || 'fileSizeBytes' in x || 'rowsProcessed' in x) &&
+      ('dataset' in x || 'format' in x || 'expiresAt' in x)
+  );
+  if (looksExportJob) return 'Bỏ qua: dữ liệu lịch sử xuất file (exports), không phải xe mới';
+
+  // 2. Phiếu điều chỉnh kho phụ tùng (/api/inventory/adjustments)
+  const looksPartAdj = sample.every(
+    (x) => ('partSource' in x || 'adjustedBy' in x || 'batchStatus' in x) && ('failedCount' in x || 'totalRecords' in x)
+  );
+  if (looksPartAdj) return 'Bỏ qua: phiếu điều chỉnh kho phụ tùng (inventory/adjustments), không phải xe mới';
+
+  // 3. Nếu gọi purchase-orders mà KHÔNG có tham số lọc xe ô tô và 100% là đơn phụ tùng (ZVOR/ZVOP)
+  const hasCarFilter = Object.values(usedParams || {}).some((v) => /car|veh|auto|10|01/i.test(String(v)));
+  if (role === 'order' && !hasCarFilter) {
+    const allPartsPo = sample.every(
+      (x) =>
+        typeof x.salesOrderType === 'string' &&
+        /^(ZVOR|ZVOP)$/i.test(x.salesOrderType) &&
+        !x.vin &&
+        !x.vehicleModelName &&
+        !x.modelName &&
+        !x.carModelName
+    );
+    if (allPartsPo) return 'Bỏ qua: đơn đặt hàng phụ tùng (ZVOR/ZVOP), không phải đơn đặt xe mới';
+  }
+
+  return null;
+}
+
+function vehPickPriceValue(raw, quantity) {
+  const totalFields = [
+    'totalAmountInclTax',
+    'totalAmount',
+    'totalPriceInclTax',
+    'totalPrice',
+    'receivableAmount',
+    'estimatedWholesalesAmount',
+    'totalWholesalesAmount',
+    'totalWholesalePrice',
+    'totalRetailBasePrice',
+    'totalRetailPrice',
+    'amountInclTax',
+    'amountAfterDiscount',
+    'lineTotal',
+    'subTotal',
+    'subtotal',
+    'grandTotal',
+    'netAmount',
+  ];
+  const unitFields = [
+    'unitPriceInclTax',
+    'unitPrice',
+    'unitWholesalesPrice',
+    'unitWholesalePrice',
+    'unitRetailPrice',
+    'wholesalePrice',
+    'dealerPrice',
+    'importPrice',
+    'retailBasePrice',
+    'retailPrice',
+    'listPrice',
+    'sellingPrice',
+    'price',
+    'amount',
+  ];
+
+  const totalRaw = toNumberOrNull(pickFirst(raw, totalFields));
+  const unitRaw = toNumberOrNull(pickFirst(raw, unitFields));
+
+  const wholesaleTotalRaw = toNumberOrNull(
+    pickFirst(raw, ['estimatedWholesalesAmount', 'totalWholesalesAmount', 'totalWholesalePrice', 'wholesaleAmount'])
+  );
+  const wholesaleUnitRaw = toNumberOrNull(
+    pickFirst(raw, ['unitWholesalesPrice', 'unitWholesalePrice', 'wholesalePrice', 'dealerPrice', 'importPrice'])
+  );
+  const wholesaleAmount =
+    wholesaleTotalRaw !== null && wholesaleTotalRaw > 0
+      ? wholesaleTotalRaw
+      : wholesaleUnitRaw !== null && wholesaleUnitRaw > 0
+        ? wholesaleUnitRaw * quantity
+        : 0;
+
+  const retailTotalRaw = toNumberOrNull(pickFirst(raw, ['totalRetailBasePrice', 'totalRetailPrice', 'retailAmount']));
+  const retailUnitRaw = toNumberOrNull(
+    pickFirst(raw, ['unitRetailPrice', 'retailBasePrice', 'retailPrice', 'listPrice', 'sellingPrice'])
+  );
+  const retailAmount =
+    retailTotalRaw !== null && retailTotalRaw > 0
+      ? retailTotalRaw
+      : retailUnitRaw !== null && retailUnitRaw > 0
+        ? retailUnitRaw * quantity
+        : 0;
+
+  let amount = 0;
+  let unitPrice = 0;
+  if (totalRaw !== null && totalRaw > 0) {
+    amount = totalRaw;
+    unitPrice = quantity > 0 ? Math.round(totalRaw / quantity) : totalRaw;
+  } else if (unitRaw !== null && unitRaw > 0) {
+    unitPrice = unitRaw;
+    amount = unitRaw * quantity;
+  } else if (wholesaleAmount > 0) {
+    amount = wholesaleAmount;
+    unitPrice = quantity > 0 ? Math.round(wholesaleAmount / quantity) : wholesaleAmount;
+  } else if (retailAmount > 0) {
+    amount = retailAmount;
+    unitPrice = quantity > 0 ? Math.round(retailAmount / quantity) : retailAmount;
+  }
+
+  return { amount, unitPrice, wholesaleAmount, retailAmount };
+}
+
+function vehExtractRow(raw, sourceType, now, parentMeta = null) {
   if (!raw || typeof raw !== 'object') return null;
 
-  const rawStatus = pickFirst(raw, [
+  const merged = parentMeta ? { ...parentMeta, ...raw } : raw;
+
+  const rawStatus = pickFirst(merged, [
     'stockStatus',
     'inventoryStatus',
     'vehicleStatus',
@@ -7727,9 +7940,14 @@ function vehExtractRow(raw, sourceType, now) {
     'vehicleModelName',
     'modelName',
     'carModelName',
+    'vehicleModel.name',
     'vehicle.modelName',
+    'vehicle.vehicleModelName',
     'model.name',
+    'carModel.name',
+    'product.name',
     'productName',
+    'materialName',
     'vehicleName',
     'carModel',
     'model',
@@ -7738,6 +7956,8 @@ function vehExtractRow(raw, sourceType, now) {
     'seriesName',
     'lineName',
     'skuName',
+    'skuDescription',
+    'itemName',
   ]);
   const rawVariant = pickFirst(raw, [
     'variantName',
@@ -7745,6 +7965,9 @@ function vehExtractRow(raw, sourceType, now) {
     'gradeName',
     'versionName',
     'vehicleVersion',
+    'variant.name',
+    'grade.name',
+    'trim.name',
     'variant',
     'grade',
     'trim',
@@ -7754,8 +7977,10 @@ function vehExtractRow(raw, sourceType, now) {
   const color = String(
     pickFirst(raw, [
       'exteriorColorName',
+      'exteriorColor.name',
       'exteriorColor',
       'colorName',
+      'color.name',
       'vehicleColor',
       'color',
       'paintColor',
@@ -7763,12 +7988,12 @@ function vehExtractRow(raw, sourceType, now) {
     ]) || ''
   ).trim();
   const interiorColor = String(
-    pickFirst(raw, ['interiorColorName', 'interiorColor', 'intColor']) || ''
+    pickFirst(raw, ['interiorColorName', 'interiorColor.name', 'interiorColor', 'intColor']) || ''
   ).trim();
 
-  const vin = String(pickFirst(raw, ['vin', 'chassisNumber', 'vehicleVin', 'vehicle.vin']) || '').trim().toUpperCase();
+  const vin = String(pickFirst(merged, ['vin', 'chassisNumber', 'vehicleVin', 'vehicle.vin']) || '').trim().toUpperCase();
   const orderNumber = String(
-    pickFirst(raw, [
+    pickFirst(merged, [
       'orderNumber',
       'salesOrderNumber',
       'dealerOrderNumber',
@@ -7783,16 +8008,18 @@ function vehExtractRow(raw, sourceType, now) {
   ).trim();
 
   const warehouse = String(
-    pickFirst(raw, [
+    pickFirst(merged, [
       'warehouseName',
       'storageLocation',
       'slocName',
       'sloc',
+      'vfSloc',
       'locationName',
       'location',
       'branchName',
       'dealerName',
       'plantName',
+      'vfPlant',
     ]) || ''
   ).trim();
 
@@ -7801,6 +8028,7 @@ function vehExtractRow(raw, sourceType, now) {
       'remainingQuantity',
       'pendingQuantity',
       'orderQuantity',
+      'requestedQuantity',
       'totalOrderQuantity',
       'totalQuantity',
       'quantity',
@@ -7812,9 +8040,10 @@ function vehExtractRow(raw, sourceType, now) {
   const quantity = !vin && rawQty !== null && rawQty > 0 ? Math.round(rawQty) : 1;
 
   const etaDt = toDateOrNull(
-    pickFirst(raw, [
+    pickFirst(merged, [
       'expectedDeliveryDate',
       'estimatedDeliveryDate',
+      'requestDeliveryDate',
       'etaDate',
       'eta',
       'plannedDeliveryDate',
@@ -7822,32 +8051,18 @@ function vehExtractRow(raw, sourceType, now) {
     ])
   );
   const orderDt = toDateOrNull(
-    pickFirst(raw, ['orderDate', 'orderedAt', 'receivedDate', 'arrivalDate', 'inStockDate', 'createdAt'])
+    pickFirst(merged, ['orderDate', 'orderedAt', 'receivedDate', 'arrivalDate', 'inStockDate', 'createdAt'])
   );
 
-  const amount =
-    toNumberOrNull(
-      pickFirst(raw, [
-        'totalAmountInclTax',
-        'totalAmount',
-        'receivableAmount',
-        'wholesalePrice',
-        'dealerPrice',
-        'retailPrice',
-        'unitPrice',
-        'price',
-        'amount',
-      ])
-    ) || 0;
-
+  const pricing = vehPickPriceValue(raw, quantity);
   const paidAmount =
-    toNumberOrNull(pickFirst(raw, ['paidAmount', 'settledAmount', 'receivedAmount', 'depositAmount'])) || 0;
+    toNumberOrNull(pickFirst(merged, ['paymentAmount', 'paidAmount', 'settledAmount', 'receivedAmount', 'depositAmount'])) || 0;
   const outstandingAmount =
-    toNumberOrNull(pickFirst(raw, ['remainingAmount', 'outstandingAmount', 'unpaidAmount', 'balanceAmount', 'debtAmount'])) ??
-    (amount > paidAmount ? amount - paidAmount : 0);
+    toNumberOrNull(pickFirst(merged, ['remainingAmount', 'outstandingAmount', 'unpaidAmount', 'balanceAmount', 'debtAmount'])) ??
+    (pricing.amount > paidAmount && paidAmount > 0 ? pricing.amount - paidAmount : 0);
 
   const daysInStock = cls.bucket === 'IN_STOCK' && orderDt ? vehDiffDays(orderDt, now) : null;
-  const note = String(pickFirst(raw, ['note', 'remark', 'remarks', 'description', 'reason']) || '').trim();
+  const note = String(pickFirst(merged, ['note', 'remark', 'remarks', 'description', 'reason']) || '').trim();
 
   // Nhận biết bản ghi có thông tin xe cụ thể hay chỉ là dòng đối chiếu tài chính thuần
   const hasVehicleIdentity = Boolean(vin || rawModel || color);
@@ -7870,12 +8085,71 @@ function vehExtractRow(raw, sourceType, now) {
     etaDate: etaDt ? etaDt.toISOString() : null,
     orderDate: orderDt ? orderDt.toISOString() : null,
     daysInStock,
-    amount,
+    amount: pricing.amount,
+    unitPrice: pricing.unitPrice,
+    wholesaleAmount: pricing.wholesaleAmount,
+    retailAmount: pricing.retailAmount,
     paidAmount,
     outstandingAmount,
     note,
     hasVehicleIdentity,
   };
+}
+
+/**
+ * Mở rộng 1 đơn đặt xe nhiều dòng (raw.items[]) thành từng dòng xe chi tiết kèm giá tiền tương ứng.
+ */
+function vehExpandRawRecord(raw, sourceType, now) {
+  if (!raw || typeof raw !== 'object') return [];
+  const lineArr = Array.isArray(raw.items) && raw.items.length > 0
+    ? raw.items
+    : Array.isArray(raw.orderItems) && raw.orderItems.length > 0
+      ? raw.orderItems
+      : Array.isArray(raw.vehicles) && raw.vehicles.length > 0
+        ? raw.vehicles
+        : null;
+
+  if (!lineArr) {
+    const single = vehExtractRow(raw, sourceType, now);
+    return single ? [single] : [];
+  }
+
+  const parentMeta = {
+    orderNumber: pickFirst(raw, ['orderNumber', 'salesOrderNumber', 'dealerOrderNumber', 'purchaseNumber', 'poNumber', 'code']),
+    status: pickFirst(raw, ['orderStatus', 'statusLabel', 'statusName', 'status']),
+    expectedDeliveryDate: pickFirst(raw, ['expectedDeliveryDate', 'estimatedDeliveryDate', 'requestDeliveryDate', 'etaDate']),
+    orderDate: pickFirst(raw, ['orderDate', 'orderedAt', 'createdAt']),
+    warehouseName: pickFirst(raw, ['warehouseName', 'slocName', 'vfSloc', 'dealerName', 'vfPlant']),
+    note: pickFirst(raw, ['note', 'description', 'remark']),
+  };
+
+  const rows = [];
+  for (const line of lineArr) {
+    const r = vehExtractRow(line, sourceType, now, parentMeta);
+    if (r) rows.push(r);
+  }
+  if (rows.length === 0) {
+    const single = vehExtractRow(raw, sourceType, now);
+    return single ? [single] : [];
+  }
+
+  // Nếu các dòng con không có tiền riêng nhưng đơn cha có tổng tiền -> phân bổ theo tỷ lệ số lượng
+  const sumChildAmt = rows.reduce((s, x) => s + (x.amount || 0), 0);
+  const parentPricing = vehPickPriceValue(raw, rows.reduce((s, x) => s + x.quantity, 0) || 1);
+  if (sumChildAmt === 0 && parentPricing.amount > 0) {
+    const totalQty = rows.reduce((s, x) => s + x.quantity, 0) || 1;
+    for (const r of rows) {
+      r.amount = Math.round((parentPricing.amount * r.quantity) / totalQty);
+      r.unitPrice = r.quantity > 0 ? Math.round(r.amount / r.quantity) : r.amount;
+      if (parentPricing.wholesaleAmount > 0) {
+        r.wholesaleAmount = Math.round((parentPricing.wholesaleAmount * r.quantity) / totalQty);
+      }
+      if (parentPricing.retailAmount > 0) {
+        r.retailAmount = Math.round((parentPricing.retailAmount * r.quantity) / totalQty);
+      }
+    }
+  }
+  return rows;
 }
 
 /**
@@ -7894,8 +8168,15 @@ async function discoverVehicleStockApi({
   const vehCfg = config?.vehicleStock || {};
   const observed = collectObservedSalesApiPaths(config?.api?.baseUrl);
 
+  const badCachedPattern = /^(exports|inventory\/adjustments)(\/|$)/i;
   const cleanList = (arr) =>
-    [...new Set(arr.map((p) => String(p || '').trim().replace(/^\/+|\/+$/g, '')).filter(Boolean))];
+    [
+      ...new Set(
+        arr
+          .map((p) => String(p || '').trim().replace(/^\/+|\/+$/g, ''))
+          .filter((p) => Boolean(p) && !badCachedPattern.test(p))
+      ),
+    ];
 
   const receivablePool = cleanList([
     customReceivableEndpoint,
@@ -7924,8 +8205,9 @@ async function discoverVehicleStockApi({
   let rateLimited = false;
   const alreadySucceeded = new Map();
 
-  async function probePool(pool, label, triedLog) {
+  async function probePool(pool, role, label, triedLog) {
     let winningEndpoint = null;
+    let winningParams = {};
     let items = [];
     let sample = null;
 
@@ -7937,13 +8219,33 @@ async function discoverVehicleStockApi({
         continue;
       }
       if (triedLog.length > 0 && probeDelayMs > 0) await vehSleep(probeDelayMs);
+      const safeParams = observed.observedSafeParams?.[ep] ? { ...observed.observedSafeParams[ep] } : {};
       onProgress(`Đang dò API ${label}: GET ${ep}...`);
       try {
-        const payload = await client.get(ep, { page: 1, limit: 30 }, { retry429Max: 1 });
+        const payload = await client.get(ep, { ...safeParams, page: 1, limit: 30 }, { retry429Max: 1 });
         const parsed = extractList(payload);
-        triedLog.push({ endpoint: ep, status: 200, itemCount: parsed.items.length, shape: parsed.shape });
+        const rejectedReason = vehIsNonVehiclePayload(parsed.items, role, safeParams);
+        if (rejectedReason) {
+          triedLog.push({
+            endpoint: ep,
+            status: 200,
+            itemCount: parsed.items.length,
+            shape: parsed.shape,
+            usedParams: Object.keys(safeParams).length > 0 ? safeParams : undefined,
+            rejected: rejectedReason,
+          });
+          continue;
+        }
+        triedLog.push({
+          endpoint: ep,
+          status: 200,
+          itemCount: parsed.items.length,
+          shape: parsed.shape,
+          usedParams: Object.keys(safeParams).length > 0 ? safeParams : undefined,
+        });
         if (parsed.items.length > 0 || parsed.shape !== 'unknown') {
           winningEndpoint = ep;
+          winningParams = safeParams;
           items = parsed.items;
           sample = parsed.items.slice(0, 3);
           alreadySucceeded.set(ep, { items, shape: parsed.shape });
@@ -7963,7 +8265,7 @@ async function discoverVehicleStockApi({
       }
     }
 
-    return { winningEndpoint, items, sample };
+    return { winningEndpoint, winningParams, items, sample };
   }
 
   const triedReceivables = [];
@@ -7971,9 +8273,9 @@ async function discoverVehicleStockApi({
   const triedOrders = [];
 
   // Ưu tiên dò đúng receivable-reconciliations trước nếu user đang ở trang đó
-  const recRes = await probePool(receivablePool, 'Đối chiếu công nợ', triedReceivables);
-  const invRes = await probePool(inventoryPool, 'Tồn kho xe mới', triedInventory);
-  const ordRes = await probePool(orderPool, 'Xe đang đặt', triedOrders);
+  const recRes = await probePool(receivablePool, 'receivable', 'Đối chiếu công nợ', triedReceivables);
+  const invRes = await probePool(inventoryPool, 'inventory', 'Tồn kho xe mới', triedInventory);
+  const ordRes = await probePool(orderPool, 'order', 'Xe đang đặt', triedOrders);
 
   const diagnosticJson = {
     dealerCode: config?.dealer?.code || 'S42001',
@@ -7987,6 +8289,7 @@ async function discoverVehicleStockApi({
     observedDmsApiPaths: observed.allPaths,
     observedOtherHosts: observed.observedOtherHosts,
     observedQueryKeys: observed.observedQueryKeys,
+    observedSafeParams: observed.observedSafeParams,
     observedSalesCandidates: {
       receivable: observed.receivableCandidates,
       inventory: observed.vehicleInventoryCandidates,
@@ -7998,6 +8301,7 @@ async function discoverVehicleStockApi({
     triedOrders,
     inventorySampleSchema: invRes.sample && invRes.sample.length > 0 ? buildSchemaTree(invRes.sample) : null,
     orderSampleSchema: ordRes.sample && ordRes.sample.length > 0 ? buildSchemaTree(ordRes.sample) : null,
+    orderDetailSampleSchema: null,
     receivableSampleSchema: recRes.sample && recRes.sample.length > 0 ? buildSchemaTree(recRes.sample) : null,
     distinctEnums: {
       inventory: invRes.items.length > 0 ? collectDistinctEnums(invRes.items) : null,
@@ -8008,8 +8312,11 @@ async function discoverVehicleStockApi({
 
   return {
     winningInventoryEndpoint: invRes.winningEndpoint,
+    winningInventoryParams: invRes.winningParams,
     winningOrderEndpoint: ordRes.winningEndpoint,
+    winningOrderParams: ordRes.winningParams,
     winningReceivableEndpoint: recRes.winningEndpoint,
+    winningReceivableParams: recRes.winningParams,
     inventoryItems: invRes.items,
     orderItems: ordRes.items,
     receivableItems: recRes.items,
@@ -8021,7 +8328,7 @@ async function discoverVehicleStockApi({
 }
 
 /**
- * Tổng hợp Tổng tồn kho xe mới, phân theo Dòng xe (số lượng + màu sắc),
+ * Tổng hợp Tổng tồn kho xe mới, phân theo Dòng xe (số lượng + số tiền + màu sắc),
  * Danh sách Xe đang đặt, và tóm tắt Đối chiếu công nợ (receivable-reconciliations).
  */
 function analyzeVehicleStock(
@@ -8053,13 +8360,15 @@ function analyzeVehicleStock(
   };
 
   for (const raw of inventoryItems || []) {
-    const row = vehExtractRow(raw, 'inventory', now);
-    if (row) pushNormalized(row);
+    for (const row of vehExpandRawRecord(raw, 'inventory', now)) {
+      pushNormalized(row);
+    }
   }
 
   for (const raw of orderItems || []) {
-    const row = vehExtractRow(raw, 'order', now);
-    if (row) pushNormalized(row);
+    for (const row of vehExpandRawRecord(raw, 'order', now)) {
+      pushNormalized(row);
+    }
   }
 
   // Xử lý dữ liệu Đối chiếu công nợ (receivable-reconciliations)
@@ -8069,20 +8378,20 @@ function analyzeVehicleStock(
   let totalOutstandingVnd = 0;
 
   for (const raw of receivableItems || []) {
-    const row = vehExtractRow(raw, 'receivable', now);
-    if (!row) continue;
-    receivableList.push(row);
-    totalReceivableVnd += row.amount || 0;
-    totalPaidVnd += row.paidAmount || 0;
-    totalOutstandingVnd += row.outstandingAmount || 0;
+    for (const row of vehExpandRawRecord(raw, 'receivable', now)) {
+      receivableList.push(row);
+      totalReceivableVnd += row.amount || 0;
+      totalPaidVnd += row.paidAmount || 0;
+      totalOutstandingVnd += row.outstandingAmount || 0;
 
-    // Nếu bản ghi đối chiếu có thông tin xe (VIN hoặc dòng xe) và chưa xuất hiện trong inventory/order -> đưa vào bảng tồn/đặt xe luôn!
-    if (row.hasVehicleIdentity && row.bucket !== 'EXCLUDED') {
-      pushNormalized(row);
+      // Nếu bản ghi đối chiếu có thông tin xe (VIN hoặc dòng xe) và chưa xuất hiện trong inventory/order -> đưa vào bảng tồn/đặt xe luôn!
+      if (row.hasVehicleIdentity && row.bucket !== 'EXCLUDED') {
+        pushNormalized(row);
+      }
     }
   }
 
-  // Tổng hợp theo từng dòng xe
+  // Tổng hợp theo từng dòng xe (kèm đầy đủ số tiền & đơn giá trung bình)
   const modelMap = new Map();
   const ensureModel = (modelName) => {
     const key = modelName || 'Chưa rõ dòng xe';
@@ -8093,6 +8402,15 @@ function analyzeVehicleStock(
         onOrder: 0,
         reserved: 0,
         total: 0,
+        inStockValueVnd: 0,
+        onOrderValueVnd: 0,
+        reservedValueVnd: 0,
+        totalValueVnd: 0,
+        wholesaleValueVnd: 0,
+        retailValueVnd: 0,
+        paidValueVnd: 0,
+        outstandingValueVnd: 0,
+        pricedCount: 0,
         colorCounts: new Map(),
         sampleVins: [],
       });
@@ -8100,10 +8418,21 @@ function analyzeVehicleStock(
     return modelMap.get(key);
   };
 
-  const addToModel = (item, field) => {
+  const addToModel = (item, field, valueField) => {
     const m = ensureModel(item.model);
     m[field] += item.quantity;
     m.total += item.quantity;
+    const amt = item.amount || 0;
+    if (amt > 0) {
+      m[valueField] += amt;
+      m.totalValueVnd += amt;
+      m.pricedCount += item.quantity;
+    }
+    if (item.wholesaleAmount > 0) m.wholesaleValueVnd += item.wholesaleAmount;
+    if (item.retailAmount > 0) m.retailValueVnd += item.retailAmount;
+    if (item.paidAmount > 0) m.paidValueVnd += item.paidAmount;
+    if (item.outstandingAmount > 0) m.outstandingValueVnd += item.outstandingAmount;
+
     if (item.color && item.color !== '--') {
       m.colorCounts.set(item.color, (m.colorCounts.get(item.color) || 0) + item.quantity);
     }
@@ -8112,38 +8441,60 @@ function analyzeVehicleStock(
     }
   };
 
-  for (const x of inStockList) addToModel(x, 'inStock');
-  for (const x of onOrderList) addToModel(x, 'onOrder');
-  for (const x of reservedList) addToModel(x, 'reserved');
+  for (const x of inStockList) addToModel(x, 'inStock', 'inStockValueVnd');
+  for (const x of onOrderList) addToModel(x, 'onOrder', 'onOrderValueVnd');
+  for (const x of reservedList) addToModel(x, 'reserved', 'reservedValueVnd');
 
   const byModel = [...modelMap.values()]
     .map((m) => {
       const colorsArr = [...m.colorCounts.entries()]
         .sort((a, b) => b[1] - a[1])
         .map(([c, cnt]) => `${c} (${cnt})`);
+      const avgUnitPriceVnd = m.pricedCount > 0 ? Math.round(m.totalValueVnd / m.pricedCount) : 0;
       return {
         model: m.model,
         inStock: m.inStock,
         onOrder: m.onOrder,
         reserved: m.reserved,
         total: m.total,
+        inStockValueVnd: m.inStockValueVnd,
+        onOrderValueVnd: m.onOrderValueVnd,
+        reservedValueVnd: m.reservedValueVnd,
+        totalValueVnd: m.totalValueVnd,
+        wholesaleValueVnd: m.wholesaleValueVnd,
+        retailValueVnd: m.retailValueVnd,
+        paidValueVnd: m.paidValueVnd,
+        outstandingValueVnd: m.outstandingValueVnd,
+        pricedCount: m.pricedCount,
+        avgUnitPriceVnd,
         colorsText: colorsArr.join(', ') || '--',
         sampleVins: m.sampleVins,
       };
     })
-    .sort((a, b) => b.total - a.total || a.model.localeCompare(b.model));
+    .sort((a, b) => b.total - a.total || b.totalValueVnd - a.totalValueVnd || a.model.localeCompare(b.model));
 
   const inStockCount = inStockList.reduce((s, x) => s + x.quantity, 0);
   const onOrderCount = onOrderList.reduce((s, x) => s + x.quantity, 0);
   const reservedCount = reservedList.reduce((s, x) => s + x.quantity, 0);
   const totalAll = inStockCount + onOrderCount + reservedCount;
 
+  const inStockValueVnd = inStockList.reduce((s, x) => s + (x.amount || 0), 0);
+  const onOrderValueVnd = onOrderList.reduce((s, x) => s + (x.amount || 0), 0);
+  const reservedValueVnd = reservedList.reduce((s, x) => s + (x.amount || 0), 0);
+  const totalValueVnd = inStockValueVnd + onOrderValueVnd + reservedValueVnd;
+  const totalWholesaleVnd = [...inStockList, ...onOrderList, ...reservedList].reduce((s, x) => s + (x.wholesaleAmount || 0), 0);
+  const totalRetailVnd = [...inStockList, ...onOrderList, ...reservedList].reduce((s, x) => s + (x.retailAmount || 0), 0);
+  const pricedVehicleCount = [...inStockList, ...onOrderList, ...reservedList].reduce(
+    (s, x) => s + ((x.amount || 0) > 0 ? x.quantity : 0),
+    0
+  );
+
   // Sắp xếp danh sách xe đang đặt theo ETA gần nhất trước
   onOrderList.sort((a, b) => {
     if (a.etaDate && b.etaDate) return a.etaDate.localeCompare(b.etaDate);
     if (a.etaDate) return -1;
     if (b.etaDate) return 1;
-    return a.model.localeCompare(b.model);
+    return (b.amount || 0) - (a.amount || 0) || a.model.localeCompare(b.model);
   });
 
   // Sắp xếp xe sẵn kho theo số ngày tồn kho giảm dần (xe tồn lâu nổi lên trên)
@@ -8151,11 +8502,12 @@ function analyzeVehicleStock(
 
   const dealerName = config?.dealer?.name || 'XDV VinFast S42001';
   const dateStr = vehFmtDateShort(now);
+  const totalMoneyTag = totalValueVnd > 0 ? ` | Tổng giá trị: ${vehFmtVndShort(totalValueVnd)} (${vehFmtVnd(totalValueVnd)})` : '';
   const zaloLines = [
     `BÁO CÁO TỒN KHO XE MỚI (${dealerName} - ${dateStr})`,
-    `Tổng xe đang quản lý: ${totalAll} xe (Sẵn kho: ${inStockCount} | Đang đặt/chờ về: ${onOrderCount} | Giữ chỗ: ${reservedCount})`,
+    `Tổng xe đang quản lý: ${totalAll} xe (Sẵn kho: ${inStockCount} | Đang đặt/chờ về: ${onOrderCount} | Giữ chỗ: ${reservedCount})${totalMoneyTag}`,
     '',
-    '1. Chi tiết theo dòng xe:',
+    '1. Chi tiết theo từng dòng xe & số tiền:',
   ];
   if (byModel.length === 0) {
     zaloLines.push('Chưa đọc được dữ liệu xe mới từ DMS.');
@@ -8165,18 +8517,21 @@ function analyzeVehicleStock(
       if (m.inStock > 0) parts.push(`sẵn kho ${m.inStock}`);
       if (m.onOrder > 0) parts.push(`đang đặt ${m.onOrder}`);
       if (m.reserved > 0) parts.push(`giữ chỗ ${m.reserved}`);
+      const moneyNote = m.totalValueVnd > 0 ? ` — ${vehFmtVndShort(m.totalValueVnd)}` : '';
       const colorNote = m.colorsText && m.colorsText !== '--' ? ` [${m.colorsText}]` : '';
-      zaloLines.push(`${idx + 1}. ${m.model}: ${m.total} xe (${parts.join(', ')})${colorNote}`);
+      zaloLines.push(`${idx + 1}. ${m.model}: ${m.total} xe (${parts.join(', ')})${moneyNote}${colorNote}`);
     });
   }
 
   if (onOrderList.length > 0) {
-    zaloLines.push('', `2. Xe đang đặt / chờ về (${onOrderCount} xe):`);
+    const ordMoney = onOrderValueVnd > 0 ? ` — Tổng tiền: ${vehFmtVndShort(onOrderValueVnd)}` : '';
+    zaloLines.push('', `2. Xe đang đặt / chờ về (${onOrderCount} xe${ordMoney}):`);
     onOrderList.slice(0, 12).forEach((o, idx) => {
       const code = o.orderNumber || o.vin || MISSING_DATA_LABEL;
       const eta = o.etaDate ? `, dự kiến về ${vehFmtDateShort(o.etaDate)}` : '';
       const qtyTxt = o.quantity > 1 ? ` x${o.quantity}` : '';
-      zaloLines.push(`${idx + 1}. ${o.model}${qtyTxt} (${o.color}) - ${code}: ${o.statusLabel}${eta}`);
+      const amtTxt = o.amount > 0 ? ` | ${vehFmtVndShort(o.amount)}` : '';
+      zaloLines.push(`${idx + 1}. ${o.model}${qtyTxt} (${o.color}) - ${code}: ${o.statusLabel}${eta}${amtTxt}`);
     });
     if (onOrderList.length > 12) {
       zaloLines.push(`... và ${onOrderList.length - 12} đơn/xe khác.`);
@@ -8191,9 +8546,20 @@ function analyzeVehicleStock(
   }
 
   const tsvRows = [
-    ['Dòng xe', 'Sẵn tại kho', 'Đang đặt / Chờ về', 'Đã giữ chỗ', 'Tổng cộng', 'Phân bổ màu sắc'].join('\t'),
-    ...byModel.map((m) => [m.model, m.inStock, m.onOrder, m.reserved, m.total, m.colorsText].join('\t')),
-    ['TỔNG CỘNG', inStockCount, onOrderCount, reservedCount, totalAll, ''].join('\t'),
+    ['Dòng xe', 'Sẵn tại kho', 'Đang đặt / Chờ về', 'Đã giữ chỗ', 'Tổng cộng', 'Tổng giá trị (VNĐ)', 'Đơn giá TB (VNĐ)', 'Phân bổ màu sắc'].join('\t'),
+    ...byModel.map((m) =>
+      [
+        m.model,
+        m.inStock,
+        m.onOrder,
+        m.reserved,
+        m.total,
+        m.totalValueVnd > 0 ? Math.round(m.totalValueVnd) : '',
+        m.avgUnitPriceVnd > 0 ? Math.round(m.avgUnitPriceVnd) : '',
+        m.colorsText,
+      ].join('\t')
+    ),
+    ['TỔNG CỘNG', inStockCount, onOrderCount, reservedCount, totalAll, totalValueVnd > 0 ? Math.round(totalValueVnd) : '', '', ''].join('\t'),
   ];
 
   return {
@@ -8205,6 +8571,13 @@ function analyzeVehicleStock(
       reservedCount,
       excludedCount: excludedCount.count,
       modelCount: byModel.length,
+      totalValueVnd,
+      inStockValueVnd,
+      onOrderValueVnd,
+      reservedValueVnd,
+      totalWholesaleVnd,
+      totalRetailVnd,
+      pricedVehicleCount,
       receivableCount: receivableList.length,
       totalReceivableVnd,
       totalPaidVnd,
@@ -8226,19 +8599,37 @@ function analyzeVehicleStock(
 function buildVehicleStockExcelSheets(analysis) {
   if (!analysis) return [];
   const sheets = [];
+  const s = analysis.summary || {};
 
-  sheets.push({
-    name: 'TongHop_DongXe',
-    rows: (analysis.byModel || []).map((m, idx) => ({
-      STT: idx + 1,
-      'Dòng xe': m.model,
-      'Sẵn tại kho': m.inStock,
-      'Đang đặt / Chờ về': m.onOrder,
-      'Đã giữ chỗ': m.reserved,
-      'Tổng cộng': m.total,
-      'Màu sắc': m.colorsText,
-    })),
-  });
+  const modelRows = (analysis.byModel || []).map((m, idx) => ({
+    STT: idx + 1,
+    'Dòng xe': m.model,
+    'Sẵn tại kho': m.inStock,
+    'Đang đặt / Chờ về': m.onOrder,
+    'Đã giữ chỗ': m.reserved,
+    'Tổng cộng': m.total,
+    'Tổng giá trị (VNĐ)': m.totalValueVnd ? Math.round(m.totalValueVnd) : '',
+    'Đơn giá TB (VNĐ)': m.avgUnitPriceVnd ? Math.round(m.avgUnitPriceVnd) : '',
+    'Giá nhập (VNĐ)': m.wholesaleValueVnd ? Math.round(m.wholesaleValueVnd) : '',
+    'Giá niêm yết (VNĐ)': m.retailValueVnd ? Math.round(m.retailValueVnd) : '',
+    'Màu sắc': m.colorsText,
+  }));
+  if (modelRows.length > 0) {
+    modelRows.push({
+      STT: '',
+      'Dòng xe': 'TỔNG CỘNG',
+      'Sẵn tại kho': s.inStockCount || 0,
+      'Đang đặt / Chờ về': s.onOrderCount || 0,
+      'Đã giữ chỗ': s.reservedCount || 0,
+      'Tổng cộng': s.totalAll || 0,
+      'Tổng giá trị (VNĐ)': s.totalValueVnd ? Math.round(s.totalValueVnd) : '',
+      'Đơn giá TB (VNĐ)': '',
+      'Giá nhập (VNĐ)': s.totalWholesaleVnd ? Math.round(s.totalWholesaleVnd) : '',
+      'Giá niêm yết (VNĐ)': s.totalRetailVnd ? Math.round(s.totalRetailVnd) : '',
+      'Màu sắc': '',
+    });
+  }
+  sheets.push({ name: 'TongHop_DongXe', rows: modelRows });
 
   if ((analysis.onOrderList || []).length > 0) {
     sheets.push({
@@ -8254,7 +8645,10 @@ function buildVehicleStockExcelSheets(analysis) {
         'Ngày đặt': vehFmtDateShort(o.orderDate) || '--',
         'Dự kiến về (ETA)': vehFmtDateShort(o.etaDate) || '--',
         'Kho / Chi nhánh': o.warehouse || '--',
-        'Giá trị (VNĐ)': o.amount ? Math.round(o.amount) : '',
+        'Đơn giá (VNĐ)': o.unitPrice ? Math.round(o.unitPrice) : '',
+        'Tổng tiền (VNĐ)': o.amount ? Math.round(o.amount) : '',
+        'Giá nhập (VNĐ)': o.wholesaleAmount ? Math.round(o.wholesaleAmount) : '',
+        'Giá niêm yết (VNĐ)': o.retailAmount ? Math.round(o.retailAmount) : '',
       })),
     });
   }
@@ -8272,7 +8666,9 @@ function buildVehicleStockExcelSheets(analysis) {
         'Trạng thái': v.statusLabel,
         'Kho / Showroom': v.warehouse || '--',
         'Tồn kho (ngày)': v.daysInStock ?? '',
-        'Giá trị (VNĐ)': v.amount ? Math.round(v.amount) : '',
+        'Tổng tiền (VNĐ)': v.amount ? Math.round(v.amount) : '',
+        'Giá nhập (VNĐ)': v.wholesaleAmount ? Math.round(v.wholesaleAmount) : '',
+        'Giá niêm yết (VNĐ)': v.retailAmount ? Math.round(v.retailAmount) : '',
       })),
     });
   }
@@ -9905,13 +10301,13 @@ async function scanVehicleStock(options = {}) {
   let sessionExpired = Boolean(discovery.sessionExpired);
   let rateLimited = Boolean(discovery.rateLimited);
 
-  const paginateEndpoint = async (endpoint, initialItems, label) => {
+  const paginateEndpoint = async (endpoint, initialItems, label, extraParams = {}) => {
     if (!endpoint || sessionExpired || rateLimited) return initialItems || [];
     try {
       onProgress(`Đang tải đầy đủ dữ liệu ${label} từ ${endpoint}...`);
       const pages = await client.getAllPages(
         endpoint,
-        {},
+        extraParams || {},
         {
           maxPages,
           limit: pageLimit,
@@ -9935,18 +10331,88 @@ async function scanVehicleStock(options = {}) {
   const inventoryItems = await paginateEndpoint(
     discovery.winningInventoryEndpoint,
     discovery.inventoryItems,
-    'Tồn kho xe mới'
+    'Tồn kho xe mới',
+    discovery.winningInventoryParams
   );
-  const orderItems = await paginateEndpoint(
+  let orderItems = await paginateEndpoint(
     discovery.winningOrderEndpoint,
     discovery.orderItems,
-    'Xe đang đặt'
+    'Xe đang đặt',
+    discovery.winningOrderParams
   );
   const receivableItems = await paginateEndpoint(
     discovery.winningReceivableEndpoint,
     discovery.receivableItems,
-    'Đối chiếu công nợ'
+    'Đối chiếu công nợ',
+    discovery.winningReceivableParams
   );
+
+  // Nếu đơn đặt xe (VD: purchase-orders) trả về danh sách có items: [] rỗng chưa có dòng xe chi tiết -> đọc nhẹ detail từng đơn (CHỈ ĐỌC GET)
+  if (
+    discovery.winningOrderEndpoint &&
+    orderItems.length > 0 &&
+    !sessionExpired &&
+    !rateLimited
+  ) {
+    const needsDetailIdx = [];
+    for (let i = 0; i < orderItems.length; i += 1) {
+      const rec = orderItems[i];
+      const hasLineItems =
+        (Array.isArray(rec?.items) && rec.items.length > 0) ||
+        (Array.isArray(rec?.orderItems) && rec.orderItems.length > 0) ||
+        (Array.isArray(rec?.vehicles) && rec.vehicles.length > 0);
+      const hasModelOrVin = Boolean(
+        rec?.vin || rec?.vehicleModelName || rec?.modelName || rec?.carModelName || rec?.model?.name
+      );
+      const isCancelled = /(CANCEL|VOID|REJECT|DELETED)/i.test(String(rec?.status || ''));
+      if (rec?.id && !hasLineItems && !hasModelOrVin && !isCancelled) {
+        needsDetailIdx.push(i);
+      }
+    }
+
+    const maxHydrate = Math.min(needsDetailIdx.length, Number(options.maxOrderDetails || 25));
+    if (maxHydrate > 0) {
+      const hydratedCopy = [...orderItems];
+      const detailSamples = [];
+      const detailDelayMs = isMockFetch ? 0 : 280;
+
+      for (let k = 0; k < maxHydrate; k += 1) {
+        if (sessionExpired || rateLimited) break;
+        const idx = needsDetailIdx[k];
+        const rec = hydratedCopy[idx];
+        if (k > 0 && detailDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, detailDelayMs));
+        }
+        onProgress(`Đang đọc chi tiết dòng xe & số tiền đơn ${k + 1}/${maxHydrate}...`);
+        try {
+          const detailRaw = await client.get(
+            `${discovery.winningOrderEndpoint}/${encodeURIComponent(rec.id)}`,
+            {},
+            { retry429Max: 1 }
+          );
+          const unwrapped = unwrapDetail(detailRaw)?.record || detailRaw;
+          if (unwrapped && typeof unwrapped === 'object') {
+            hydratedCopy[idx] = { ...rec, ...unwrapped };
+            if (detailSamples.length < 2) detailSamples.push(unwrapped);
+          }
+        } catch (err) {
+          if (err?.status === 401) {
+            sessionExpired = true;
+            break;
+          }
+          if (err?.status === 429) {
+            rateLimited = true;
+            break;
+          }
+        }
+      }
+
+      orderItems = hydratedCopy;
+      if (detailSamples.length > 0 && discovery.diagnosticJson) {
+        discovery.diagnosticJson.orderDetailSampleSchema = buildSchemaTree(detailSamples);
+      }
+    }
+  }
 
   const hasAnyData = inventoryItems.length > 0 || orderItems.length > 0 || receivableItems.length > 0;
   const analysis = hasAnyData
@@ -10132,8 +10598,12 @@ function mountLevel1Assistant(CONFIG) {
     partsScan: null,
     partsFilterType: 'ALL',
     lastPartsDiagJson: '',
-    vehInventoryEndpoint: String(saved.vehInventoryEndpoint || CONFIG?.vehicleStock?.customInventoryEndpoint || ''),
-    vehOrderEndpoint: String(saved.vehOrderEndpoint || CONFIG?.vehicleStock?.customOrderEndpoint || ''),
+    vehInventoryEndpoint: /^(exports|inventory\/adjustments)(\/|$)/i.test(String(saved.vehInventoryEndpoint || '').trim())
+      ? ''
+      : String(saved.vehInventoryEndpoint || CONFIG?.vehicleStock?.customInventoryEndpoint || ''),
+    vehOrderEndpoint: /^(exports|inventory\/adjustments)(\/|$)/i.test(String(saved.vehOrderEndpoint || '').trim())
+      ? ''
+      : String(saved.vehOrderEndpoint || CONFIG?.vehicleStock?.customOrderEndpoint || ''),
     vehReceivableEndpoint: String(saved.vehReceivableEndpoint || CONFIG?.vehicleStock?.customReceivableEndpoint || ''),
     vehScan: null,
     vehSubTab: 'models',
@@ -10481,7 +10951,7 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.2</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.3</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -12283,10 +12753,16 @@ function mountLevel1Assistant(CONFIG) {
           <strong>🔎 Chưa bắt được API Kho xe mới / Xe đang đặt trên trang hiện tại</strong>
           <div style="margin-top:4px;color:#475569;line-height:1.5;">
             Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${isAftersalesPage ? ' <strong style="color:#b91c1c;">(đang ở mục Hậu mãi, chưa vào mục Kinh doanh!)</strong>' : ''}<br/>
-            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Tồn kho xe mới</strong> (và <strong>Đơn đặt xe mới</strong>) trên DMS, chờ bảng danh sách xe hiện ra.<br/>
+            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Đơn đặt hàng ô tô</strong> (<code>/dealer/sales/purchase-orders/car</code>) hoặc <strong>Tồn kho xe mới</strong> trên DMS, chờ bảng danh sách xe hiện ra.<br/>
             2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe mới</strong>.<br/>
-            3. Nếu bảng vẫn chưa lên, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
+            3. Nếu bảng vẫn chưa đủ, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
           </div>
+        </div>
+      `;
+    } else if (vs && analysis && !disc?.winningInventoryEndpoint && disc?.winningOrderEndpoint) {
+      noticeHtml = `
+        <div class="s42-card" style="background:#eff6ff;border-color:#93c5fd;font-size:12px;color:#1e3a8a;">
+          ℹ️ Đã đọc dữ liệu <strong>Xe đang đặt</strong> từ <code>${esc(disc.winningOrderEndpoint)}</code>. Để hiện thêm <strong>Xe sẵn tại kho</strong>, anh mở thêm màn hình <strong>Kho xe mới / Tồn kho</strong> bên Kinh doanh rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nhé!
         </div>
       `;
     }
@@ -12297,24 +12773,36 @@ function mountLevel1Assistant(CONFIG) {
           <div class="s42-kpi" style="border-left:4px solid #1464f4;">
             <div class="s42-kpi-label">🚗 Tổng xe mới &amp; đang đặt</div>
             <div class="s42-kpi-val" style="color:#1464f4;">${summary.totalAll} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">Số dòng xe: <strong>${summary.modelCount}</strong></div>
+            <div style="font-size:12px;font-weight:700;color:#0f172a;">💰 ${summary.totalValueVnd > 0 ? esc(vehFmtVndShort(summary.totalValueVnd)) : 'Chưa có giá từ API'}</div>
+            <div style="font-size:11px;color:#475569;">Số dòng xe: <strong>${summary.modelCount}</strong>${summary.totalValueVnd > 0 ? ` • ${fmtVnd(summary.totalValueVnd)}` : ''}</div>
           </div>
           <div class="s42-kpi" style="border-left:4px solid #0d8a55;">
             <div class="s42-kpi-label">🏢 Sẵn tại kho / Showroom</div>
             <div class="s42-kpi-val" style="color:#0d8a55;">${summary.inStockCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">Sẵn sàng giao ngay</div>
+            <div style="font-size:12px;font-weight:700;color:#0d8a55;">${summary.inStockValueVnd > 0 ? `💰 ${esc(vehFmtVndShort(summary.inStockValueVnd))}` : 'Sẵn sàng giao ngay'}</div>
+            <div style="font-size:11px;color:#475569;">${summary.inStockValueVnd > 0 ? fmtVnd(summary.inStockValueVnd) : 'Tồn kho thực tế'}</div>
           </div>
           <div class="s42-kpi" style="border-left:4px solid #d97706;">
             <div class="s42-kpi-label">🚚 Xe đang đặt / Chờ về</div>
             <div class="s42-kpi-val" style="color:#b45309;">${summary.onOrderCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">${analysis.onOrderList.length} dòng/đơn đặt</div>
+            <div style="font-size:12px;font-weight:700;color:#b45309;">${summary.onOrderValueVnd > 0 ? `💰 ${esc(vehFmtVndShort(summary.onOrderValueVnd))}` : `${analysis.onOrderList.length} dòng/đơn đặt`}</div>
+            <div style="font-size:11px;color:#475569;">${analysis.onOrderList.length} dòng/đơn${summary.onOrderValueVnd > 0 ? ` • ${fmtVnd(summary.onOrderValueVnd)}` : ''}</div>
           </div>
           <div class="s42-kpi" style="border-left:4px solid #7c3aed;">
             <div class="s42-kpi-label">🔵 Giữ chỗ &amp; Công nợ</div>
             <div class="s42-kpi-val" style="color:#6d28d9;">${summary.reservedCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">Đối chiếu công nợ: <strong>${summary.receivableCount}</strong> dòng</div>
+            <div style="font-size:12px;font-weight:700;color:#c62828;">${summary.totalOutstandingVnd > 0 ? `Còn nợ: ${esc(vehFmtVndShort(summary.totalOutstandingVnd))}` : summary.reservedValueVnd > 0 ? `💰 ${esc(vehFmtVndShort(summary.reservedValueVnd))}` : `Công nợ: ${summary.receivableCount} dòng`}</div>
+            <div style="font-size:11px;color:#475569;">Đối chiếu công nợ: <strong>${summary.receivableCount}</strong> dòng</div>
           </div>
         </div>
+        ${
+          summary.totalWholesaleVnd > 0 || summary.totalRetailVnd > 0
+            ? `<div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:7px 10px;margin-bottom:10px;color:#334155;">
+                ${summary.totalWholesaleVnd > 0 ? `<span>🏷️ Tổng giá nhập đại lý: <strong style="color:#1464f4;">${fmtVnd(summary.totalWholesaleVnd)}</strong> (${esc(vehFmtVndShort(summary.totalWholesaleVnd))})</span>` : ''}
+                ${summary.totalRetailVnd > 0 ? `<span>💎 Tổng giá niêm yết: <strong style="color:#0d8a55;">${fmtVnd(summary.totalRetailVnd)}</strong> (${esc(vehFmtVndShort(summary.totalRetailVnd))})</span>` : ''}
+              </div>`
+            : ''
+        }
       `
       : '';
 
@@ -12350,7 +12838,12 @@ function mountLevel1Assistant(CONFIG) {
                   )
                   .join('')}
               </select>
-              <input id="s42-veh-search" class="s42-input" type="text" value="${esc(state.vehSearchQuery)}" placeholder="Tìm VIN, mã đơn, màu xe..." style="padding:5px 8px;font-size:12px;min-width:180px;flex:1;" />
+              <input id="s42-veh-search" class="s42-input" type="text" value="${esc(state.vehSearchQuery)}" placeholder="Tìm VIN, mã đơn, màu xe..." style="padding:5px 8px;font-size:12px;min-width:160px;flex:1;" />
+              ${
+                state.vehModelFilter !== 'ALL' || q
+                  ? `<button id="s42-veh-clear-filter" class="s42-btn" type="button" style="padding:4px 8px;font-size:11.5px;">✕ Bỏ lọc</button>`
+                  : ''
+              }
             </div>
           `
           : '';
@@ -12359,7 +12852,8 @@ function mountLevel1Assistant(CONFIG) {
       if (state.vehSubTab === 'models') {
         subHtml = `
           <div class="s42-card">
-            <strong style="font-size:13px;display:block;margin-bottom:6px;">📊 Tổng hợp số lượng theo từng Dòng xe</strong>
+            <strong style="font-size:13px;display:block;margin-bottom:4px;">📊 Tổng hợp Số lượng &amp; Số tiền theo từng Dòng xe</strong>
+            <div style="font-size:11.5px;color:#64748b;margin-bottom:6px;">💡 Bấm trực tiếp vào tên dòng xe để xem chi tiết từng chiếc &amp; đơn giá bên trong.</div>
             <div class="s42-table-wrap">
               <table class="s42-table">
                 <thead>
@@ -12368,7 +12862,9 @@ function mountLevel1Assistant(CONFIG) {
                     <th style="text-align:right;">Sẵn kho</th>
                     <th style="text-align:right;">Đang đặt</th>
                     <th style="text-align:right;">Giữ chỗ</th>
-                    <th style="text-align:right;">Tổng</th>
+                    <th style="text-align:right;">Tổng SL</th>
+                    <th style="text-align:right;">Tổng số tiền</th>
+                    <th style="text-align:right;">Đơn giá TB</th>
                     <th>Phân bổ màu sắc</th>
                   </tr>
                 </thead>
@@ -12377,15 +12873,25 @@ function mountLevel1Assistant(CONFIG) {
                     analysis.byModel
                       .map(
                         (m) => `<tr>
-                          <td><strong>${esc(m.model)}</strong></td>
+                          <td>
+                            <button class="s42-veh-pick-model" data-model="${esc(m.model)}" data-target="${m.inStock + m.reserved > 0 ? 'in_stock' : 'on_order'}" type="button" style="background:none;border:none;padding:0;color:#1464f4;font-weight:700;cursor:pointer;text-align:left;text-decoration:underline;">
+                              ${esc(m.model)}
+                            </button>
+                          </td>
                           <td style="text-align:right;color:#0d8a55;font-weight:700;">${m.inStock}</td>
                           <td style="text-align:right;color:#b45309;font-weight:700;">${m.onOrder}</td>
                           <td style="text-align:right;color:#6d28d9;">${m.reserved}</td>
                           <td style="text-align:right;"><span class="s42-pill blue">${m.total}</span></td>
+                          <td style="text-align:right;font-weight:700;color:#0f172a;white-space:nowrap;">
+                            ${m.totalValueVnd > 0 ? `${fmtVnd(m.totalValueVnd)}<div style="font-size:10.5px;color:#1464f4;font-weight:600;">${esc(vehFmtVndShort(m.totalValueVnd))}</div>` : '<span style="color:#94a3b8;">--</span>'}
+                          </td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${m.avgUnitPriceVnd > 0 ? fmtVnd(m.avgUnitPriceVnd) : '<span style="color:#94a3b8;">--</span>'}
+                          </td>
                           <td style="font-size:11.5px;">${esc(m.colorsText)}</td>
                         </tr>`
                       )
-                      .join('') || '<tr><td colspan="6">Chưa có dữ liệu dòng xe.</td></tr>'
+                      .join('') || '<tr><td colspan="8">Chưa có dữ liệu dòng xe.</td></tr>'
                   }
                   <tr style="background:#f1f5f9;font-weight:700;">
                     <td>TỔNG CỘNG</td>
@@ -12393,6 +12899,8 @@ function mountLevel1Assistant(CONFIG) {
                     <td style="text-align:right;color:#b45309;">${summary.onOrderCount}</td>
                     <td style="text-align:right;color:#6d28d9;">${summary.reservedCount}</td>
                     <td style="text-align:right;">${summary.totalAll}</td>
+                    <td style="text-align:right;color:#1464f4;white-space:nowrap;">${summary.totalValueVnd > 0 ? `${fmtVnd(summary.totalValueVnd)}<div style="font-size:10.5px;">${esc(vehFmtVndShort(summary.totalValueVnd))}</div>` : '--'}</td>
+                    <td></td>
                     <td></td>
                   </tr>
                 </tbody>
@@ -12402,9 +12910,13 @@ function mountLevel1Assistant(CONFIG) {
         `;
       } else if (state.vehSubTab === 'on_order') {
         const list = analysis.onOrderList.filter(filterRow);
+        const filteredQty = list.reduce((s, x) => s + x.quantity, 0);
+        const filteredMoney = list.reduce((s, x) => s + (x.amount || 0), 0);
         subHtml = `
           <div class="s42-card">
-            <strong style="font-size:13px;display:block;margin-bottom:6px;">🚚 Danh sách xe đang đặt / chờ phân bổ / đang về (${list.reduce((s, x) => s + x.quantity, 0)} xe)</strong>
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">
+              🚚 Danh sách xe đang đặt / chờ phân bổ / đang về (${filteredQty} xe${filteredMoney > 0 ? ` • 💰 ${esc(vehFmtVndShort(filteredMoney))} / ${fmtVnd(filteredMoney)}` : ''})
+            </strong>
             ${filterBarHtml}
             <div class="s42-table-wrap">
               <table class="s42-table">
@@ -12415,7 +12927,7 @@ function mountLevel1Assistant(CONFIG) {
                     <th style="text-align:right;">SL</th>
                     <th>Trạng thái</th>
                     <th>Ngày đặt / ETA</th>
-                    <th>Kho / Giá trị</th>
+                    <th style="text-align:right;">Số tiền (VNĐ)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -12423,12 +12935,16 @@ function mountLevel1Assistant(CONFIG) {
                     list
                       .map(
                         (o) => `<tr>
-                          <td><code>${esc(o.orderNumber || o.vin || '--')}</code>${o.orderNumber && o.vin ? `<div style="font-size:10.5px;color:#64748b;">${esc(o.vin)}</div>` : ''}</td>
+                          <td><code>${esc(o.orderNumber || o.vin || '--')}</code>${o.orderNumber && o.vin ? `<div style="font-size:10.5px;color:#64748b;">${esc(o.vin)}</div>` : ''}${o.warehouse ? `<div style="font-size:10.5px;color:#64748b;">${esc(o.warehouse)}</div>` : ''}</td>
                           <td><strong>${esc(o.model)}</strong><div style="font-size:11px;color:#475569;">Màu: ${esc(o.color)}${o.interiorColor ? ` / NT: ${esc(o.interiorColor)}` : ''}</div></td>
                           <td style="text-align:right;"><strong>${o.quantity}</strong></td>
                           <td><span class="s42-pill yellow">${esc(o.statusLabel)}</span></td>
                           <td style="font-size:11.5px;">Đặt: ${fmtDate(o.orderDate)}<div style="color:#0f766e;">ETA: <strong>${fmtDate(o.etaDate)}</strong></div></td>
-                          <td style="font-size:11.5px;">${esc(o.warehouse || '--')}${o.amount > 0 ? `<div style="color:#1464f4;font-weight:600;">${fmtVnd(o.amount)}</div>` : ''}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${o.amount > 0 ? `<strong style="color:#1464f4;">${fmtVnd(o.amount)}</strong>` : '<span style="color:#94a3b8;">--</span>'}
+                            ${o.quantity > 1 && o.unitPrice > 0 ? `<div style="font-size:10.5px;color:#64748b;">ĐG: ${fmtVnd(o.unitPrice)}</div>` : ''}
+                            ${o.wholesaleAmount > 0 && o.retailAmount > 0 && o.wholesaleAmount !== o.retailAmount ? `<div style="font-size:10.5px;color:#0d8a55;">NY: ${esc(vehFmtVndShort(o.retailAmount))}</div>` : ''}
+                          </td>
                         </tr>`
                       )
                       .join('') || '<tr><td colspan="6">Không có xe đang đặt khớp bộ lọc.</td></tr>'
@@ -12440,9 +12956,13 @@ function mountLevel1Assistant(CONFIG) {
         `;
       } else if (state.vehSubTab === 'in_stock') {
         const list = [...analysis.inStockList, ...analysis.reservedList].filter(filterRow);
+        const filteredQty = list.reduce((s, x) => s + x.quantity, 0);
+        const filteredMoney = list.reduce((s, x) => s + (x.amount || 0), 0);
         subHtml = `
           <div class="s42-card">
-            <strong style="font-size:13px;display:block;margin-bottom:6px;">🏢 Danh sách xe sẵn tại kho &amp; giữ chỗ (${list.reduce((s, x) => s + x.quantity, 0)} xe)</strong>
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">
+              🏢 Danh sách xe sẵn tại kho &amp; giữ chỗ (${filteredQty} xe${filteredMoney > 0 ? ` • 💰 ${esc(vehFmtVndShort(filteredMoney))} / ${fmtVnd(filteredMoney)}` : ''})
+            </strong>
             ${filterBarHtml}
             <div class="s42-table-wrap">
               <table class="s42-table">
@@ -12453,7 +12973,7 @@ function mountLevel1Assistant(CONFIG) {
                     <th>Trạng thái</th>
                     <th>Kho / Vị trí</th>
                     <th>Tồn kho</th>
-                    <th>Giá trị</th>
+                    <th style="text-align:right;">Số tiền (VNĐ)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -12466,7 +12986,10 @@ function mountLevel1Assistant(CONFIG) {
                           <td><span class="s42-pill ${v.bucket === 'RESERVED' ? 'blue' : 'green'}">${esc(v.statusLabel)}</span></td>
                           <td style="font-size:11.5px;">${esc(v.warehouse || '--')}</td>
                           <td style="font-size:11.5px;">${v.daysInStock !== null ? `${v.daysInStock} ngày` : '--'}</td>
-                          <td style="font-size:11.5px;">${v.amount > 0 ? fmtVnd(v.amount) : '--'}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${v.amount > 0 ? `<strong style="color:#0d8a55;">${fmtVnd(v.amount)}</strong>` : '<span style="color:#94a3b8;">--</span>'}
+                            ${v.wholesaleAmount > 0 && v.retailAmount > 0 && v.wholesaleAmount !== v.retailAmount ? `<div style="font-size:10.5px;color:#64748b;">Nhập: ${esc(vehFmtVndShort(v.wholesaleAmount))}</div>` : ''}
+                          </td>
                         </tr>`
                       )
                       .join('') || '<tr><td colspan="6">Không có xe sẵn kho khớp bộ lọc.</td></tr>'
@@ -13590,6 +14113,23 @@ function mountLevel1Assistant(CONFIG) {
       });
     });
 
+    bodyEl.querySelectorAll('.s42-veh-pick-model').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.vehModelFilter = btn.getAttribute('data-model') || 'ALL';
+        state.vehSubTab = btn.getAttribute('data-target') || 'in_stock';
+        renderActiveTab();
+      });
+    });
+
+    const vehClearFilterBtn = bodyEl.querySelector('#s42-veh-clear-filter');
+    if (vehClearFilterBtn) {
+      vehClearFilterBtn.addEventListener('click', () => {
+        state.vehModelFilter = 'ALL';
+        state.vehSearchQuery = '';
+        renderActiveTab();
+      });
+    }
+
     const vehModelFilterSel = bodyEl.querySelector('#s42-veh-model-filter');
     if (vehModelFilterSel) {
       vehModelFilterSel.addEventListener('change', () => {
@@ -13623,11 +14163,12 @@ function mountLevel1Assistant(CONFIG) {
     if (scanVehBtn) {
       scanVehBtn.addEventListener('click', async () => {
         if (state.isScanningVehicles) return;
-        const invEp = bodyEl.querySelector('#s42-veh-ep-inv')?.value.trim() ?? state.vehInventoryEndpoint;
-        const ordEp = bodyEl.querySelector('#s42-veh-ep-ord')?.value.trim() ?? state.vehOrderEndpoint;
+        const badEp = /^(exports|inventory\/adjustments)(\/|$)/i;
+        const rawInvEp = bodyEl.querySelector('#s42-veh-ep-inv')?.value.trim() ?? state.vehInventoryEndpoint;
+        const rawOrdEp = bodyEl.querySelector('#s42-veh-ep-ord')?.value.trim() ?? state.vehOrderEndpoint;
         const recEp = bodyEl.querySelector('#s42-veh-ep-rec')?.value.trim() ?? state.vehReceivableEndpoint;
-        state.vehInventoryEndpoint = invEp;
-        state.vehOrderEndpoint = ordEp;
+        state.vehInventoryEndpoint = badEp.test(rawInvEp) ? '' : rawInvEp;
+        state.vehOrderEndpoint = badEp.test(rawOrdEp) ? '' : rawOrdEp;
         state.vehReceivableEndpoint = recEp;
         state.isScanningVehicles = true;
         scanVehBtn.disabled = true;
@@ -13659,8 +14200,9 @@ function mountLevel1Assistant(CONFIG) {
             toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
           } else if (vRes.analysis) {
             const s = vRes.analysis.summary;
-            statusEl.textContent = `Kho xe mới: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount} • Giữ chỗ ${s.reservedCount} • ${s.modelCount} dòng xe).`;
-            toast(`Quét xong: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount})!`);
+            const moneyTxt = s.totalValueVnd > 0 ? ` • Tổng tiền ${vehFmtVndShort(s.totalValueVnd)}` : '';
+            statusEl.textContent = `Kho xe mới: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount} • Giữ chỗ ${s.reservedCount} • ${s.modelCount} dòng xe${moneyTxt}).`;
+            toast(`Quét xong: Tổng ${s.totalAll} xe${moneyTxt}!`);
           } else {
             statusEl.textContent = 'Chưa thấy API Kho xe mới — hãy mở trang Kho xe / Đặt xe / Đối chiếu công nợ trên DMS rồi bấm Quét lại.';
             toast('Hãy mở trang Kho xe / Đặt xe trên DMS rồi bấm Quét lại, hoặc Copy chẩn đoán API gửi em nha!');

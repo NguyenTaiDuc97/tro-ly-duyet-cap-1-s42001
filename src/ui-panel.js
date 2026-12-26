@@ -31,7 +31,7 @@ import {
 } from './scanner.js';
 import { buildMissingWcTsv, buildMissingWcZaloGroups, buildMorningBriefing } from './ops-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
-import { buildVehicleStockExcelSheets, initPassiveSalesApiObserver } from './vehicle-stock.js';
+import { buildVehicleStockExcelSheets, initPassiveSalesApiObserver, vehFmtVndShort } from './vehicle-stock.js';
 import { dumpSample } from './dump-sample.js';
 import {
   QUICK_PHOTO_DEFECTS,
@@ -186,8 +186,12 @@ export function mountLevel1Assistant(CONFIG) {
     partsScan: null,
     partsFilterType: 'ALL',
     lastPartsDiagJson: '',
-    vehInventoryEndpoint: String(saved.vehInventoryEndpoint || CONFIG?.vehicleStock?.customInventoryEndpoint || ''),
-    vehOrderEndpoint: String(saved.vehOrderEndpoint || CONFIG?.vehicleStock?.customOrderEndpoint || ''),
+    vehInventoryEndpoint: /^(exports|inventory\/adjustments)(\/|$)/i.test(String(saved.vehInventoryEndpoint || '').trim())
+      ? ''
+      : String(saved.vehInventoryEndpoint || CONFIG?.vehicleStock?.customInventoryEndpoint || ''),
+    vehOrderEndpoint: /^(exports|inventory\/adjustments)(\/|$)/i.test(String(saved.vehOrderEndpoint || '').trim())
+      ? ''
+      : String(saved.vehOrderEndpoint || CONFIG?.vehicleStock?.customOrderEndpoint || ''),
     vehReceivableEndpoint: String(saved.vehReceivableEndpoint || CONFIG?.vehicleStock?.customReceivableEndpoint || ''),
     vehScan: null,
     vehSubTab: 'models',
@@ -535,7 +539,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.2</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.3</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -2337,10 +2341,16 @@ export function mountLevel1Assistant(CONFIG) {
           <strong>🔎 Chưa bắt được API Kho xe mới / Xe đang đặt trên trang hiện tại</strong>
           <div style="margin-top:4px;color:#475569;line-height:1.5;">
             Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${isAftersalesPage ? ' <strong style="color:#b91c1c;">(đang ở mục Hậu mãi, chưa vào mục Kinh doanh!)</strong>' : ''}<br/>
-            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Tồn kho xe mới</strong> (và <strong>Đơn đặt xe mới</strong>) trên DMS, chờ bảng danh sách xe hiện ra.<br/>
+            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Đơn đặt hàng ô tô</strong> (<code>/dealer/sales/purchase-orders/car</code>) hoặc <strong>Tồn kho xe mới</strong> trên DMS, chờ bảng danh sách xe hiện ra.<br/>
             2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe mới</strong>.<br/>
-            3. Nếu bảng vẫn chưa lên, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
+            3. Nếu bảng vẫn chưa đủ, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
           </div>
+        </div>
+      `;
+    } else if (vs && analysis && !disc?.winningInventoryEndpoint && disc?.winningOrderEndpoint) {
+      noticeHtml = `
+        <div class="s42-card" style="background:#eff6ff;border-color:#93c5fd;font-size:12px;color:#1e3a8a;">
+          ℹ️ Đã đọc dữ liệu <strong>Xe đang đặt</strong> từ <code>${esc(disc.winningOrderEndpoint)}</code>. Để hiện thêm <strong>Xe sẵn tại kho</strong>, anh mở thêm màn hình <strong>Kho xe mới / Tồn kho</strong> bên Kinh doanh rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nhé!
         </div>
       `;
     }
@@ -2351,24 +2361,36 @@ export function mountLevel1Assistant(CONFIG) {
           <div class="s42-kpi" style="border-left:4px solid #1464f4;">
             <div class="s42-kpi-label">🚗 Tổng xe mới &amp; đang đặt</div>
             <div class="s42-kpi-val" style="color:#1464f4;">${summary.totalAll} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">Số dòng xe: <strong>${summary.modelCount}</strong></div>
+            <div style="font-size:12px;font-weight:700;color:#0f172a;">💰 ${summary.totalValueVnd > 0 ? esc(vehFmtVndShort(summary.totalValueVnd)) : 'Chưa có giá từ API'}</div>
+            <div style="font-size:11px;color:#475569;">Số dòng xe: <strong>${summary.modelCount}</strong>${summary.totalValueVnd > 0 ? ` • ${fmtVnd(summary.totalValueVnd)}` : ''}</div>
           </div>
           <div class="s42-kpi" style="border-left:4px solid #0d8a55;">
             <div class="s42-kpi-label">🏢 Sẵn tại kho / Showroom</div>
             <div class="s42-kpi-val" style="color:#0d8a55;">${summary.inStockCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">Sẵn sàng giao ngay</div>
+            <div style="font-size:12px;font-weight:700;color:#0d8a55;">${summary.inStockValueVnd > 0 ? `💰 ${esc(vehFmtVndShort(summary.inStockValueVnd))}` : 'Sẵn sàng giao ngay'}</div>
+            <div style="font-size:11px;color:#475569;">${summary.inStockValueVnd > 0 ? fmtVnd(summary.inStockValueVnd) : 'Tồn kho thực tế'}</div>
           </div>
           <div class="s42-kpi" style="border-left:4px solid #d97706;">
             <div class="s42-kpi-label">🚚 Xe đang đặt / Chờ về</div>
             <div class="s42-kpi-val" style="color:#b45309;">${summary.onOrderCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">${analysis.onOrderList.length} dòng/đơn đặt</div>
+            <div style="font-size:12px;font-weight:700;color:#b45309;">${summary.onOrderValueVnd > 0 ? `💰 ${esc(vehFmtVndShort(summary.onOrderValueVnd))}` : `${analysis.onOrderList.length} dòng/đơn đặt`}</div>
+            <div style="font-size:11px;color:#475569;">${analysis.onOrderList.length} dòng/đơn${summary.onOrderValueVnd > 0 ? ` • ${fmtVnd(summary.onOrderValueVnd)}` : ''}</div>
           </div>
           <div class="s42-kpi" style="border-left:4px solid #7c3aed;">
             <div class="s42-kpi-label">🔵 Giữ chỗ &amp; Công nợ</div>
             <div class="s42-kpi-val" style="color:#6d28d9;">${summary.reservedCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
-            <div style="font-size:11.5px;">Đối chiếu công nợ: <strong>${summary.receivableCount}</strong> dòng</div>
+            <div style="font-size:12px;font-weight:700;color:#c62828;">${summary.totalOutstandingVnd > 0 ? `Còn nợ: ${esc(vehFmtVndShort(summary.totalOutstandingVnd))}` : summary.reservedValueVnd > 0 ? `💰 ${esc(vehFmtVndShort(summary.reservedValueVnd))}` : `Công nợ: ${summary.receivableCount} dòng`}</div>
+            <div style="font-size:11px;color:#475569;">Đối chiếu công nợ: <strong>${summary.receivableCount}</strong> dòng</div>
           </div>
         </div>
+        ${
+          summary.totalWholesaleVnd > 0 || summary.totalRetailVnd > 0
+            ? `<div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:7px 10px;margin-bottom:10px;color:#334155;">
+                ${summary.totalWholesaleVnd > 0 ? `<span>🏷️ Tổng giá nhập đại lý: <strong style="color:#1464f4;">${fmtVnd(summary.totalWholesaleVnd)}</strong> (${esc(vehFmtVndShort(summary.totalWholesaleVnd))})</span>` : ''}
+                ${summary.totalRetailVnd > 0 ? `<span>💎 Tổng giá niêm yết: <strong style="color:#0d8a55;">${fmtVnd(summary.totalRetailVnd)}</strong> (${esc(vehFmtVndShort(summary.totalRetailVnd))})</span>` : ''}
+              </div>`
+            : ''
+        }
       `
       : '';
 
@@ -2404,7 +2426,12 @@ export function mountLevel1Assistant(CONFIG) {
                   )
                   .join('')}
               </select>
-              <input id="s42-veh-search" class="s42-input" type="text" value="${esc(state.vehSearchQuery)}" placeholder="Tìm VIN, mã đơn, màu xe..." style="padding:5px 8px;font-size:12px;min-width:180px;flex:1;" />
+              <input id="s42-veh-search" class="s42-input" type="text" value="${esc(state.vehSearchQuery)}" placeholder="Tìm VIN, mã đơn, màu xe..." style="padding:5px 8px;font-size:12px;min-width:160px;flex:1;" />
+              ${
+                state.vehModelFilter !== 'ALL' || q
+                  ? `<button id="s42-veh-clear-filter" class="s42-btn" type="button" style="padding:4px 8px;font-size:11.5px;">✕ Bỏ lọc</button>`
+                  : ''
+              }
             </div>
           `
           : '';
@@ -2413,7 +2440,8 @@ export function mountLevel1Assistant(CONFIG) {
       if (state.vehSubTab === 'models') {
         subHtml = `
           <div class="s42-card">
-            <strong style="font-size:13px;display:block;margin-bottom:6px;">📊 Tổng hợp số lượng theo từng Dòng xe</strong>
+            <strong style="font-size:13px;display:block;margin-bottom:4px;">📊 Tổng hợp Số lượng &amp; Số tiền theo từng Dòng xe</strong>
+            <div style="font-size:11.5px;color:#64748b;margin-bottom:6px;">💡 Bấm trực tiếp vào tên dòng xe để xem chi tiết từng chiếc &amp; đơn giá bên trong.</div>
             <div class="s42-table-wrap">
               <table class="s42-table">
                 <thead>
@@ -2422,7 +2450,9 @@ export function mountLevel1Assistant(CONFIG) {
                     <th style="text-align:right;">Sẵn kho</th>
                     <th style="text-align:right;">Đang đặt</th>
                     <th style="text-align:right;">Giữ chỗ</th>
-                    <th style="text-align:right;">Tổng</th>
+                    <th style="text-align:right;">Tổng SL</th>
+                    <th style="text-align:right;">Tổng số tiền</th>
+                    <th style="text-align:right;">Đơn giá TB</th>
                     <th>Phân bổ màu sắc</th>
                   </tr>
                 </thead>
@@ -2431,15 +2461,25 @@ export function mountLevel1Assistant(CONFIG) {
                     analysis.byModel
                       .map(
                         (m) => `<tr>
-                          <td><strong>${esc(m.model)}</strong></td>
+                          <td>
+                            <button class="s42-veh-pick-model" data-model="${esc(m.model)}" data-target="${m.inStock + m.reserved > 0 ? 'in_stock' : 'on_order'}" type="button" style="background:none;border:none;padding:0;color:#1464f4;font-weight:700;cursor:pointer;text-align:left;text-decoration:underline;">
+                              ${esc(m.model)}
+                            </button>
+                          </td>
                           <td style="text-align:right;color:#0d8a55;font-weight:700;">${m.inStock}</td>
                           <td style="text-align:right;color:#b45309;font-weight:700;">${m.onOrder}</td>
                           <td style="text-align:right;color:#6d28d9;">${m.reserved}</td>
                           <td style="text-align:right;"><span class="s42-pill blue">${m.total}</span></td>
+                          <td style="text-align:right;font-weight:700;color:#0f172a;white-space:nowrap;">
+                            ${m.totalValueVnd > 0 ? `${fmtVnd(m.totalValueVnd)}<div style="font-size:10.5px;color:#1464f4;font-weight:600;">${esc(vehFmtVndShort(m.totalValueVnd))}</div>` : '<span style="color:#94a3b8;">--</span>'}
+                          </td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${m.avgUnitPriceVnd > 0 ? fmtVnd(m.avgUnitPriceVnd) : '<span style="color:#94a3b8;">--</span>'}
+                          </td>
                           <td style="font-size:11.5px;">${esc(m.colorsText)}</td>
                         </tr>`
                       )
-                      .join('') || '<tr><td colspan="6">Chưa có dữ liệu dòng xe.</td></tr>'
+                      .join('') || '<tr><td colspan="8">Chưa có dữ liệu dòng xe.</td></tr>'
                   }
                   <tr style="background:#f1f5f9;font-weight:700;">
                     <td>TỔNG CỘNG</td>
@@ -2447,6 +2487,8 @@ export function mountLevel1Assistant(CONFIG) {
                     <td style="text-align:right;color:#b45309;">${summary.onOrderCount}</td>
                     <td style="text-align:right;color:#6d28d9;">${summary.reservedCount}</td>
                     <td style="text-align:right;">${summary.totalAll}</td>
+                    <td style="text-align:right;color:#1464f4;white-space:nowrap;">${summary.totalValueVnd > 0 ? `${fmtVnd(summary.totalValueVnd)}<div style="font-size:10.5px;">${esc(vehFmtVndShort(summary.totalValueVnd))}</div>` : '--'}</td>
+                    <td></td>
                     <td></td>
                   </tr>
                 </tbody>
@@ -2456,9 +2498,13 @@ export function mountLevel1Assistant(CONFIG) {
         `;
       } else if (state.vehSubTab === 'on_order') {
         const list = analysis.onOrderList.filter(filterRow);
+        const filteredQty = list.reduce((s, x) => s + x.quantity, 0);
+        const filteredMoney = list.reduce((s, x) => s + (x.amount || 0), 0);
         subHtml = `
           <div class="s42-card">
-            <strong style="font-size:13px;display:block;margin-bottom:6px;">🚚 Danh sách xe đang đặt / chờ phân bổ / đang về (${list.reduce((s, x) => s + x.quantity, 0)} xe)</strong>
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">
+              🚚 Danh sách xe đang đặt / chờ phân bổ / đang về (${filteredQty} xe${filteredMoney > 0 ? ` • 💰 ${esc(vehFmtVndShort(filteredMoney))} / ${fmtVnd(filteredMoney)}` : ''})
+            </strong>
             ${filterBarHtml}
             <div class="s42-table-wrap">
               <table class="s42-table">
@@ -2469,7 +2515,7 @@ export function mountLevel1Assistant(CONFIG) {
                     <th style="text-align:right;">SL</th>
                     <th>Trạng thái</th>
                     <th>Ngày đặt / ETA</th>
-                    <th>Kho / Giá trị</th>
+                    <th style="text-align:right;">Số tiền (VNĐ)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2477,12 +2523,16 @@ export function mountLevel1Assistant(CONFIG) {
                     list
                       .map(
                         (o) => `<tr>
-                          <td><code>${esc(o.orderNumber || o.vin || '--')}</code>${o.orderNumber && o.vin ? `<div style="font-size:10.5px;color:#64748b;">${esc(o.vin)}</div>` : ''}</td>
+                          <td><code>${esc(o.orderNumber || o.vin || '--')}</code>${o.orderNumber && o.vin ? `<div style="font-size:10.5px;color:#64748b;">${esc(o.vin)}</div>` : ''}${o.warehouse ? `<div style="font-size:10.5px;color:#64748b;">${esc(o.warehouse)}</div>` : ''}</td>
                           <td><strong>${esc(o.model)}</strong><div style="font-size:11px;color:#475569;">Màu: ${esc(o.color)}${o.interiorColor ? ` / NT: ${esc(o.interiorColor)}` : ''}</div></td>
                           <td style="text-align:right;"><strong>${o.quantity}</strong></td>
                           <td><span class="s42-pill yellow">${esc(o.statusLabel)}</span></td>
                           <td style="font-size:11.5px;">Đặt: ${fmtDate(o.orderDate)}<div style="color:#0f766e;">ETA: <strong>${fmtDate(o.etaDate)}</strong></div></td>
-                          <td style="font-size:11.5px;">${esc(o.warehouse || '--')}${o.amount > 0 ? `<div style="color:#1464f4;font-weight:600;">${fmtVnd(o.amount)}</div>` : ''}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${o.amount > 0 ? `<strong style="color:#1464f4;">${fmtVnd(o.amount)}</strong>` : '<span style="color:#94a3b8;">--</span>'}
+                            ${o.quantity > 1 && o.unitPrice > 0 ? `<div style="font-size:10.5px;color:#64748b;">ĐG: ${fmtVnd(o.unitPrice)}</div>` : ''}
+                            ${o.wholesaleAmount > 0 && o.retailAmount > 0 && o.wholesaleAmount !== o.retailAmount ? `<div style="font-size:10.5px;color:#0d8a55;">NY: ${esc(vehFmtVndShort(o.retailAmount))}</div>` : ''}
+                          </td>
                         </tr>`
                       )
                       .join('') || '<tr><td colspan="6">Không có xe đang đặt khớp bộ lọc.</td></tr>'
@@ -2494,9 +2544,13 @@ export function mountLevel1Assistant(CONFIG) {
         `;
       } else if (state.vehSubTab === 'in_stock') {
         const list = [...analysis.inStockList, ...analysis.reservedList].filter(filterRow);
+        const filteredQty = list.reduce((s, x) => s + x.quantity, 0);
+        const filteredMoney = list.reduce((s, x) => s + (x.amount || 0), 0);
         subHtml = `
           <div class="s42-card">
-            <strong style="font-size:13px;display:block;margin-bottom:6px;">🏢 Danh sách xe sẵn tại kho &amp; giữ chỗ (${list.reduce((s, x) => s + x.quantity, 0)} xe)</strong>
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">
+              🏢 Danh sách xe sẵn tại kho &amp; giữ chỗ (${filteredQty} xe${filteredMoney > 0 ? ` • 💰 ${esc(vehFmtVndShort(filteredMoney))} / ${fmtVnd(filteredMoney)}` : ''})
+            </strong>
             ${filterBarHtml}
             <div class="s42-table-wrap">
               <table class="s42-table">
@@ -2507,7 +2561,7 @@ export function mountLevel1Assistant(CONFIG) {
                     <th>Trạng thái</th>
                     <th>Kho / Vị trí</th>
                     <th>Tồn kho</th>
-                    <th>Giá trị</th>
+                    <th style="text-align:right;">Số tiền (VNĐ)</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2520,7 +2574,10 @@ export function mountLevel1Assistant(CONFIG) {
                           <td><span class="s42-pill ${v.bucket === 'RESERVED' ? 'blue' : 'green'}">${esc(v.statusLabel)}</span></td>
                           <td style="font-size:11.5px;">${esc(v.warehouse || '--')}</td>
                           <td style="font-size:11.5px;">${v.daysInStock !== null ? `${v.daysInStock} ngày` : '--'}</td>
-                          <td style="font-size:11.5px;">${v.amount > 0 ? fmtVnd(v.amount) : '--'}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${v.amount > 0 ? `<strong style="color:#0d8a55;">${fmtVnd(v.amount)}</strong>` : '<span style="color:#94a3b8;">--</span>'}
+                            ${v.wholesaleAmount > 0 && v.retailAmount > 0 && v.wholesaleAmount !== v.retailAmount ? `<div style="font-size:10.5px;color:#64748b;">Nhập: ${esc(vehFmtVndShort(v.wholesaleAmount))}</div>` : ''}
+                          </td>
                         </tr>`
                       )
                       .join('') || '<tr><td colspan="6">Không có xe sẵn kho khớp bộ lọc.</td></tr>'
@@ -3644,6 +3701,23 @@ export function mountLevel1Assistant(CONFIG) {
       });
     });
 
+    bodyEl.querySelectorAll('.s42-veh-pick-model').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.vehModelFilter = btn.getAttribute('data-model') || 'ALL';
+        state.vehSubTab = btn.getAttribute('data-target') || 'in_stock';
+        renderActiveTab();
+      });
+    });
+
+    const vehClearFilterBtn = bodyEl.querySelector('#s42-veh-clear-filter');
+    if (vehClearFilterBtn) {
+      vehClearFilterBtn.addEventListener('click', () => {
+        state.vehModelFilter = 'ALL';
+        state.vehSearchQuery = '';
+        renderActiveTab();
+      });
+    }
+
     const vehModelFilterSel = bodyEl.querySelector('#s42-veh-model-filter');
     if (vehModelFilterSel) {
       vehModelFilterSel.addEventListener('change', () => {
@@ -3677,11 +3751,12 @@ export function mountLevel1Assistant(CONFIG) {
     if (scanVehBtn) {
       scanVehBtn.addEventListener('click', async () => {
         if (state.isScanningVehicles) return;
-        const invEp = bodyEl.querySelector('#s42-veh-ep-inv')?.value.trim() ?? state.vehInventoryEndpoint;
-        const ordEp = bodyEl.querySelector('#s42-veh-ep-ord')?.value.trim() ?? state.vehOrderEndpoint;
+        const badEp = /^(exports|inventory\/adjustments)(\/|$)/i;
+        const rawInvEp = bodyEl.querySelector('#s42-veh-ep-inv')?.value.trim() ?? state.vehInventoryEndpoint;
+        const rawOrdEp = bodyEl.querySelector('#s42-veh-ep-ord')?.value.trim() ?? state.vehOrderEndpoint;
         const recEp = bodyEl.querySelector('#s42-veh-ep-rec')?.value.trim() ?? state.vehReceivableEndpoint;
-        state.vehInventoryEndpoint = invEp;
-        state.vehOrderEndpoint = ordEp;
+        state.vehInventoryEndpoint = badEp.test(rawInvEp) ? '' : rawInvEp;
+        state.vehOrderEndpoint = badEp.test(rawOrdEp) ? '' : rawOrdEp;
         state.vehReceivableEndpoint = recEp;
         state.isScanningVehicles = true;
         scanVehBtn.disabled = true;
@@ -3713,8 +3788,9 @@ export function mountLevel1Assistant(CONFIG) {
             toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
           } else if (vRes.analysis) {
             const s = vRes.analysis.summary;
-            statusEl.textContent = `Kho xe mới: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount} • Giữ chỗ ${s.reservedCount} • ${s.modelCount} dòng xe).`;
-            toast(`Quét xong: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount})!`);
+            const moneyTxt = s.totalValueVnd > 0 ? ` • Tổng tiền ${vehFmtVndShort(s.totalValueVnd)}` : '';
+            statusEl.textContent = `Kho xe mới: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount} • Giữ chỗ ${s.reservedCount} • ${s.modelCount} dòng xe${moneyTxt}).`;
+            toast(`Quét xong: Tổng ${s.totalAll} xe${moneyTxt}!`);
           } else {
             statusEl.textContent = 'Chưa thấy API Kho xe mới — hãy mở trang Kho xe / Đặt xe / Đối chiếu công nợ trên DMS rồi bấm Quét lại.';
             toast('Hãy mở trang Kho xe / Đặt xe trên DMS rồi bấm Quét lại, hoặc Copy chẩn đoán API gửi em nha!');
