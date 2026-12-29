@@ -89,6 +89,13 @@ function fmtVnd(n) {
   return `${Math.round(Number(n)).toLocaleString('vi-VN')}đ`;
 }
 
+function fmtDate(iso) {
+  if (!iso) return '--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--';
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+}
+
 async function copyClipboard(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -580,7 +587,7 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.1</span></div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.2</span></div>
           <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • RSA chưa úp WT • Bán xe &amp; Xuất HĐ tháng • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -2356,13 +2363,6 @@ export function mountLevel1Assistant(CONFIG) {
       totalReceivableVnd: 0,
       totalPaidVnd: 0,
       totalOutstandingVnd: 0,
-    };
-
-    const fmtDate = (iso) => {
-      if (!iso) return '--';
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return '--';
-      return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
     };
 
     const activeEps = [
