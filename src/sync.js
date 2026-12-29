@@ -69,6 +69,7 @@ export function buildMobileSyncPayload(scanResult, options = {}) {
   const effectiveParts = options.partsAudit || null;
   const effectiveRev = options.dailyRevenue || null;
   const effectiveVeh = options.vehicleStock || null;
+  const effectiveRsa = options.rsaMissingWt || null;
 
   const woMissingWc = (effectiveWoOps?.missingWcAlerts || []).map((m) => ({
     workOrderNumber: m.workOrderNumber,
@@ -136,6 +137,22 @@ export function buildMobileSyncPayload(scanResult, options = {}) {
       }
     : null;
 
+  const rsaMissingWt = (effectiveRsa?.alerts || []).slice(0, 150).map((a) => ({
+    alertType: a.alertType,
+    severity: a.severity,
+    rsaCode: a.rsaCode,
+    wtCode: a.wtCode || null,
+    licensePlate: a.licensePlate,
+    vin: a.vin,
+    cvdvFullName: a.cvdvFullName,
+    rsaStatusLabel: a.rsaStatusLabel,
+    wtStatusLabel: a.wtStatusLabel,
+    rsaDate: a.rsaDate || null,
+    daysSinceRsa: a.daysSinceRsa ?? null,
+    proposedAmount: a.proposedAmount || 0,
+    actionText: a.actionText || '',
+  }));
+
   return {
     schemaVersion: 2,
     dealerCode: 'S42001',
@@ -153,6 +170,7 @@ export function buildMobileSyncPayload(scanResult, options = {}) {
     wcItems: wcResults.map(mapItem),
     wtItems: wtResults.map(mapItem),
     woMissingWc,
+    rsaMissingWt,
     returnedWatch,
     partsItems,
     dailyRevenue,
