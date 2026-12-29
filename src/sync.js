@@ -129,6 +129,20 @@ export function buildMobileSyncPayload(scanResult, options = {}) {
   const vehicleStock = effectiveVeh
     ? {
         summary: effectiveVeh.summary || null,
+        monthlySales: effectiveVeh.monthlySales
+          ? {
+              monthKey: effectiveVeh.monthlySales.monthKey,
+              monthLabel: effectiveVeh.monthlySales.monthLabel,
+              soldTotalCount: effectiveVeh.monthlySales.soldTotalCount,
+              invoicedCount: effectiveVeh.monthlySales.invoicedCount,
+              deliveredCount: effectiveVeh.monthlySales.deliveredCount,
+              soldTodayCount: effectiveVeh.monthlySales.soldTodayCount,
+              totalRevenueVnd: effectiveVeh.monthlySales.totalRevenueVnd,
+              byModel: effectiveVeh.monthlySales.byModel || [],
+              bySalesStaff: effectiveVeh.monthlySales.bySalesStaff || [],
+              list: (effectiveVeh.monthlySales.list || []).slice(0, 150),
+            }
+          : null,
         byModel: effectiveVeh.byModel || [],
         inStockList: (effectiveVeh.inStockList || []).slice(0, 200),
         onOrderList: (effectiveVeh.onOrderList || []).slice(0, 200),

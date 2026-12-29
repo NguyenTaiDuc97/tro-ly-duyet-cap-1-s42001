@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.8.0
-// @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Rà soát RSA cứu hộ chưa úp WT (mở/nháp/trả về), Tổng tồn kho xe mới & xe đang đặt, dò WO hạng mục W đã quyết toán chưa úp WC, Báo cáo Doanh thu hàng ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng VOR, săn WCS, kho WC-13 & KPI CVDV.
+// @version      1.8.1
+// @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Rà soát RSA cứu hộ chưa úp WT, Kho xe mới & Xuất hóa đơn/Xuất bán tháng, dò WO hạng mục W chưa úp WC, Báo cáo Doanh thu ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, đặt hàng Phụ tùng VOR, săn WCS & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
 // @grant        GM_xmlhttpRequest
@@ -330,6 +330,7 @@ const CONFIG = {
     "customInventoryEndpoint": "",
     "customOrderEndpoint": "",
     "customReceivableEndpoint": "",
+    "customSalesInvoiceEndpoint": "",
     "maxPages": 10,
     "candidateInventoryEndpoints": [
       "sales/vehicle-inventory",
@@ -361,6 +362,24 @@ const CONFIG = {
       "sales/reconciliations",
       "dealer/sales/receivable-reconciliations",
       "finance/receivable-reconciliations"
+    ],
+    "candidateSalesInvoiceEndpoints": [
+      "sales/invoices",
+      "sales-invoices",
+      "vehicle-invoices",
+      "car-invoices",
+      "sales/deliveries",
+      "vehicle-deliveries",
+      "car-deliveries",
+      "vehicle-handovers",
+      "sales/handovers",
+      "sales/retail-orders",
+      "retail-orders",
+      "customer-orders",
+      "sales-orders",
+      "sales/contracts",
+      "vehicle-contracts",
+      "invoices"
     ]
   },
   "rsaControl": {
@@ -7703,16 +7722,24 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
   });
 
   const receivableCandidates = eligible.filter((p) => /(receivable|reconcil|cong-?no)/i.test(p) && !/options$/i.test(p));
+  const vehicleSoldCandidates = eligible.filter(
+    (p) =>
+      /(invoice|deliver|handover|retail|contract|sold|billing|xuat-?ban|hoa-?don)/i.test(p) &&
+      !receivableCandidates.includes(p) &&
+      !/options$|metadata$/i.test(p)
+  );
   const vehicleOrderCandidates = eligible.filter(
     (p) =>
       /(order|wholesale|allocation|booking|preorder|quota|po\b)/i.test(p) &&
       !receivableCandidates.includes(p) &&
+      !vehicleSoldCandidates.includes(p) &&
       !/options$|metadata$/i.test(p)
   );
   const vehicleInventoryCandidates = eligible.filter(
     (p) =>
       /(vehicle|inv|stock|car|showroom|warehouse|fleet|unit|vin|^assets$)/i.test(p) &&
       !receivableCandidates.includes(p) &&
+      !vehicleSoldCandidates.includes(p) &&
       !vehicleOrderCandidates.includes(p) &&
       !/options$|metadata$/i.test(p)
   );
@@ -7720,6 +7747,7 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
   const otherSalesCandidates = eligible.filter(
     (p) =>
       !receivableCandidates.includes(p) &&
+      !vehicleSoldCandidates.includes(p) &&
       !vehicleOrderCandidates.includes(p) &&
       !vehicleInventoryCandidates.includes(p) &&
       !/options$|config$|summary$|count$|metadata$/i.test(p)
@@ -7743,6 +7771,7 @@ function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal-api.vi
   return {
     allPaths,
     receivableCandidates,
+    vehicleSoldCandidates,
     vehicleInventoryCandidates,
     vehicleOrderCandidates,
     otherSalesCandidates,
@@ -7781,43 +7810,49 @@ function vehNormalizeModelName(rawModel, rawVariant = '') {
  * - IN_STOCK: Sẵn tại kho / Showroom sẵn giao
  * - ON_ORDER: Đang đặt nhà máy / Chờ phân bổ / Đang vận chuyển
  * - RESERVED: Đã giữ chỗ / Đặt cọc / Đã ghép hợp đồng chờ giao
- * - EXCLUDED: Đã giao khách / Đã bán / Đã hủy
+ * - EXCLUDED: Đã giao khách / Đã xuất hóa đơn / Đã bán (subBucket: SOLD_DELIVERED | INVOICED) hoặc Đã hủy (CANCELLED)
  */
 function vehClassifyStatus(rawStatus, sourceType = 'inventory') {
   const st = String(rawStatus || '').trim();
   const upper = st.toUpperCase();
 
-  if (/(CANCEL|VOID|DELETED|REJECT|HỦY|TU CHOI|TỪ CHỐI)/i.test(upper)) {
-    return { bucket: 'EXCLUDED', label: st || 'Đã hủy' };
+  if (/(CANCEL|VOID|DELETED|REJECT|HỦY|HUỶ|TU CHOI|TỪ CHỐI)/i.test(upper)) {
+    return { bucket: 'EXCLUDED', subBucket: 'CANCELLED', label: st || 'Đã hủy' };
   }
-  if (/(DELIVERED|HANDED_OVER|HANDOVER_DONE|SOLD|COMPLETED|FINISHED|CLOSED|ĐÃ GIAO|ĐÃ BÁN|HOÀN TẤT)/i.test(upper)) {
-    return { bucket: 'EXCLUDED', label: st || 'Đã giao' };
+  if (/(DELIVERED|HANDED_OVER|HANDOVER_DONE|SOLD|COMPLETED|FINISHED|CLOSED|ĐÃ GIAO|ĐÃ BÁN|XUẤT BÁN|HOÀN TẤT)/i.test(upper)) {
+    return { bucket: 'EXCLUDED', subBucket: 'SOLD_DELIVERED', label: st || 'Đã giao / Xuất bán' };
+  }
+  if (/(INVOICED|VAT_INVOICED|BILLED|ISSUED|XUẤT HÓA ĐƠN|XUẤT HOÁ ĐƠN|ĐÃ XUẤT HĐ|HÓA ĐƠN)/i.test(upper)) {
+    return { bucket: 'EXCLUDED', subBucket: 'INVOICED', label: st || 'Đã xuất hóa đơn' };
   }
   if (/(RESERVED|BOOKED|DEPOSIT|HOLD|MATCHED|CONTRACT|WAIT_HANDOVER|ALLOCATED_TO_CUSTOMER|GIỮ CHỖ|ĐẶT CỌC|CHỜ GIAO|GHÉP XE)/i.test(upper)) {
-    return { bucket: 'RESERVED', label: st || 'Đã giữ chỗ / Chờ giao' };
+    return { bucket: 'RESERVED', subBucket: 'RESERVED', label: st || 'Đã giữ chỗ / Chờ giao' };
   }
   if (
     /(ON_ORDER|ORDERED|IN_TRANSIT|TRANSIT|SHIPPING|DISPATCHED|ALLOCATED|PENDING|CONFIRMED|SUBMITTED|APPROVED|PROCESSING|PRODUCING|MANUFACTURING|DRAFT|WAIT_DELIVERY|WAIT_ALLOCATION|WAIT_APPROVAL|PURCHASED|ĐANG ĐẶT|CHỜ VỀ|ĐANG VẬN CHUYỂN|ĐÃ ĐẶT|CHỜ PHÂN BỔ|CHỜ DUYỆT|NHÁP)/i.test(
       upper
     )
   ) {
-    return { bucket: 'ON_ORDER', label: st || 'Đang đặt / Chờ về' };
+    return { bucket: 'ON_ORDER', subBucket: 'ON_ORDER', label: st || 'Đang đặt / Chờ về' };
   }
   if (/(IN_STOCK|AVAILABLE|READY|ON_HAND|AT_DEALER|SHOWROOM|RECEIVED|ARRIVED|STORED|STOCK|WAREHOUSE|TỒN KHO|SẴN|TẠI KHO)/i.test(upper)) {
-    return { bucket: 'IN_STOCK', label: st || 'Sẵn tại kho' };
+    return { bucket: 'IN_STOCK', subBucket: 'IN_STOCK', label: st || 'Sẵn tại kho' };
   }
 
+  if (sourceType === 'sales_invoice') {
+    return { bucket: 'EXCLUDED', subBucket: 'INVOICED', label: st || 'Đã xuất HĐ / Xuất bán' };
+  }
   if (sourceType === 'order') {
-    return { bucket: 'ON_ORDER', label: st || 'Đang đặt' };
+    return { bucket: 'ON_ORDER', subBucket: 'ON_ORDER', label: st || 'Đang đặt' };
   }
   if (sourceType === 'receivable') {
-    return { bucket: 'ON_ORDER', label: st || 'Đối chiếu / Chờ xử lý' };
+    return { bucket: 'ON_ORDER', subBucket: 'ON_ORDER', label: st || 'Đối chiếu / Chờ xử lý' };
   }
-  return { bucket: 'IN_STOCK', label: st || 'Tồn kho' };
+  return { bucket: 'IN_STOCK', subBucket: 'IN_STOCK', label: st || 'Tồn kho' };
 }
 
 /**
- * Chặn nhận nhầm API không phải xe mới (phiếu điều chỉnh kho phụ tùng, lịch sử xuất file exports, đơn phụ tùng thuần...).
+ * Chặn nhận nhầm API không phải xe mới (phiếu điều chỉnh kho phụ tùng, lịch sử xuất file exports, đơn phụ tùng thuần, hóa đơn sửa chữa hậu mãi...).
  */
 function vehIsNonVehiclePayload(items, role = 'inventory', usedParams = {}) {
   if (!Array.isArray(items) || items.length === 0) return null;
@@ -7838,7 +7873,18 @@ function vehIsNonVehiclePayload(items, role = 'inventory', usedParams = {}) {
   );
   if (looksPartAdj) return 'Bỏ qua: phiếu điều chỉnh kho phụ tùng (inventory/adjustments), không phải xe mới';
 
-  // 3. Nếu gọi purchase-orders mà KHÔNG có tham số lọc xe ô tô và 100% là đơn phụ tùng (ZVOR/ZVOP)
+  // 3. Chặn hóa đơn sửa chữa dịch vụ hậu mãi (có workOrderNumber / workOrderId / laborAmount) khi dò Xuất bán xe mới
+  if (role === 'sales_invoice') {
+    const looksServiceInvoice = sample.every(
+      (x) =>
+        ('workOrderNumber' in x || 'workOrderId' in x || 'repairOrderNumber' in x) &&
+        !x.salesContractNumber &&
+        !x.retailOrderNumber
+    );
+    if (looksServiceInvoice) return 'Bỏ qua: hóa đơn dịch vụ sửa chữa (WO hậu mãi), không phải xuất bán xe mới';
+  }
+
+  // 4. Nếu gọi purchase-orders mà KHÔNG có tham số lọc xe ô tô và 100% là đơn phụ tùng (ZVOR/ZVOP)
   const hasCarFilter = Object.values(usedParams || {}).some((v) => /car|veh|auto|10|01/i.test(String(v)));
   if (role === 'order' && !hasCarFilter) {
     const allPartsPo = sample.every(
@@ -8087,14 +8133,86 @@ function vehExtractRow(raw, sourceType, now, parentMeta = null) {
   const daysInStock = cls.bucket === 'IN_STOCK' && orderDt ? vehDiffDays(orderDt, now) : null;
   const note = String(pickFirst(merged, ['note', 'remark', 'remarks', 'description', 'reason']) || '').trim();
 
+  const invoiceNumber = String(
+    pickFirst(merged, [
+      'invoiceNumber',
+      'vatInvoiceNumber',
+      'eInvoiceNumber',
+      'invoiceCode',
+      'invoiceNo',
+      'taxInvoiceNumber',
+      'billNumber',
+      'receiptNumber',
+    ]) || ''
+  ).trim();
+  const contractNumber = String(
+    pickFirst(merged, ['contractNumber', 'salesContractNumber', 'retailOrderNumber', 'bookingNumber']) || ''
+  ).trim();
+  const invoiceDt = toDateOrNull(
+    pickFirst(merged, [
+      'invoiceDate',
+      'invoicedDate',
+      'invoicedAt',
+      'vatInvoiceDate',
+      'eInvoiceDate',
+      'billingDate',
+      'issueDate',
+      'issuedAt',
+    ])
+  );
+  const deliveryDt = toDateOrNull(
+    pickFirst(merged, [
+      'actualDeliveryDate',
+      'deliveredAt',
+      'deliveredDate',
+      'handoverDate',
+      'handedOverAt',
+      'handoverAt',
+      'soldDate',
+      'soldAt',
+      'completedAt',
+    ])
+  );
+  const salesStaffFullName = String(
+    pickFirst(merged, [
+      'salesConsultantName',
+      'salesmanName',
+      'sellerName',
+      'salesAdvisorName',
+      'consultantName',
+      'assignedSalesName',
+      'salesPersonName',
+      'staffName',
+      'salesConsultant.fullName',
+      'salesConsultant.name',
+      'createdByName',
+    ]) || ''
+  ).trim();
+
+  const isCancelled = cls.subBucket === 'CANCELLED';
+  const rawStatusStr = String(rawStatus || '');
+  const isInvoiced =
+    !isCancelled &&
+    (Boolean(invoiceNumber || invoiceDt) ||
+      cls.subBucket === 'INVOICED' ||
+      /(INVOIC|BILL|ISSUED|HÓA ĐƠN|HOÁ ĐƠN|HOA DON|XUẤT HĐ)/i.test(rawStatusStr) ||
+      sourceType === 'sales_invoice');
+  const isDelivered =
+    !isCancelled &&
+    (Boolean(deliveryDt) ||
+      cls.subBucket === 'SOLD_DELIVERED' ||
+      /(DELIVER|HANDOVER|HANDED_OVER|SOLD|ĐÃ GIAO|ĐÃ BÁN|XUẤT BÁN|COMPLETED)/i.test(rawStatusStr));
+  const saleEventDt = invoiceDt || deliveryDt || (isInvoiced || isDelivered ? orderDt : null);
+
   // Nhận biết bản ghi có thông tin xe cụ thể hay chỉ là dòng đối chiếu tài chính thuần
   const hasVehicleIdentity = Boolean(vin || rawModel || color);
 
   return {
-    id: String(raw.id || raw._id || vin || orderNumber || ''),
+    id: String(raw.id || raw._id || vin || invoiceNumber || orderNumber || ''),
     sourceType,
     bucket: cls.bucket,
-    statusRaw: String(rawStatus || ''),
+    subBucket: cls.subBucket || cls.bucket,
+    statusRaw: rawStatusStr,
     statusLabel: cls.label,
     model,
     rawModel: String(rawModel || ''),
@@ -8103,10 +8221,19 @@ function vehExtractRow(raw, sourceType, now, parentMeta = null) {
     interiorColor,
     vin,
     orderNumber,
+    invoiceNumber,
+    contractNumber,
     warehouse,
     quantity,
     etaDate: etaDt ? etaDt.toISOString() : null,
     orderDate: orderDt ? orderDt.toISOString() : null,
+    invoiceDate: invoiceDt ? invoiceDt.toISOString() : null,
+    deliveryDate: deliveryDt ? deliveryDt.toISOString() : null,
+    saleEventDate: saleEventDt ? saleEventDt.toISOString() : null,
+    salesStaffFullName,
+    isCancelled,
+    isInvoiced,
+    isDelivered,
     daysInStock,
     amount: pricing.amount,
     unitPrice: pricing.unitPrice,
@@ -8139,6 +8266,11 @@ function vehExpandRawRecord(raw, sourceType, now) {
 
   const parentMeta = {
     orderNumber: pickFirst(raw, ['orderNumber', 'salesOrderNumber', 'dealerOrderNumber', 'purchaseNumber', 'poNumber', 'code']),
+    invoiceNumber: pickFirst(raw, ['invoiceNumber', 'vatInvoiceNumber', 'eInvoiceNumber', 'invoiceCode', 'invoiceNo']),
+    contractNumber: pickFirst(raw, ['contractNumber', 'salesContractNumber', 'retailOrderNumber']),
+    invoiceDate: pickFirst(raw, ['invoiceDate', 'invoicedDate', 'invoicedAt', 'vatInvoiceDate', 'issueDate']),
+    actualDeliveryDate: pickFirst(raw, ['actualDeliveryDate', 'deliveredAt', 'handoverDate', 'soldDate', 'completedAt']),
+    salesConsultantName: pickFirst(raw, ['salesConsultantName', 'salesmanName', 'sellerName', 'salesAdvisorName', 'createdByName']),
     status: pickFirst(raw, ['orderStatus', 'statusLabel', 'statusName', 'status']),
     expectedDeliveryDate: pickFirst(raw, ['expectedDeliveryDate', 'estimatedDeliveryDate', 'requestDeliveryDate', 'etaDate']),
     orderDate: pickFirst(raw, ['orderDate', 'orderedAt', 'createdAt']),
@@ -8184,6 +8316,7 @@ async function discoverVehicleStockApi({
   customInventoryEndpoint = '',
   customOrderEndpoint = '',
   customReceivableEndpoint = '',
+  customSalesInvoiceEndpoint = '',
   onProgress = () => {},
 } = {}) {
   const isRealBrowser = typeof window !== 'undefined' && typeof performance !== 'undefined';
@@ -8222,6 +8355,14 @@ async function discoverVehicleStockApi({
     ...observed.vehicleOrderCandidates,
     ...observed.otherSalesCandidates,
     ...(vehCfg.candidateOrderEndpoints || []),
+  ]);
+
+  const salesInvoicePool = cleanList([
+    customSalesInvoiceEndpoint,
+    vehCfg.customSalesInvoiceEndpoint,
+    ...observed.vehicleSoldCandidates,
+    ...observed.otherSalesCandidates,
+    ...(vehCfg.candidateSalesInvoiceEndpoints || []),
   ]);
 
   let sessionExpired = false;
@@ -8294,11 +8435,13 @@ async function discoverVehicleStockApi({
   const triedReceivables = [];
   const triedInventory = [];
   const triedOrders = [];
+  const triedSalesInvoices = [];
 
   // Ưu tiên dò đúng receivable-reconciliations trước nếu user đang ở trang đó
   const recRes = await probePool(receivablePool, 'receivable', 'Đối chiếu công nợ', triedReceivables);
   const invRes = await probePool(inventoryPool, 'inventory', 'Tồn kho xe mới', triedInventory);
   const ordRes = await probePool(orderPool, 'order', 'Xe đang đặt', triedOrders);
+  const soldRes = await probePool(salesInvoicePool, 'sales_invoice', 'Xuất HĐ & Xuất bán xe', triedSalesInvoices);
 
   const diagnosticJson = {
     dealerCode: config?.dealer?.code || 'S42001',
@@ -8307,6 +8450,7 @@ async function discoverVehicleStockApi({
     winningInventoryEndpoint: invRes.winningEndpoint,
     winningOrderEndpoint: ordRes.winningEndpoint,
     winningReceivableEndpoint: recRes.winningEndpoint,
+    winningSalesInvoiceEndpoint: soldRes.winningEndpoint,
     sessionExpired,
     rateLimited,
     observedDmsApiPaths: observed.allPaths,
@@ -8315,6 +8459,7 @@ async function discoverVehicleStockApi({
     observedSafeParams: observed.observedSafeParams,
     observedSalesCandidates: {
       receivable: observed.receivableCandidates,
+      soldInvoice: observed.vehicleSoldCandidates,
       inventory: observed.vehicleInventoryCandidates,
       order: observed.vehicleOrderCandidates,
       otherSales: observed.otherSalesCandidates,
@@ -8322,13 +8467,16 @@ async function discoverVehicleStockApi({
     triedReceivables,
     triedInventory,
     triedOrders,
+    triedSalesInvoices,
     inventorySampleSchema: invRes.sample && invRes.sample.length > 0 ? buildSchemaTree(invRes.sample) : null,
     orderSampleSchema: ordRes.sample && ordRes.sample.length > 0 ? buildSchemaTree(ordRes.sample) : null,
     orderDetailSampleSchema: null,
+    salesInvoiceSampleSchema: soldRes.sample && soldRes.sample.length > 0 ? buildSchemaTree(soldRes.sample) : null,
     receivableSampleSchema: recRes.sample && recRes.sample.length > 0 ? buildSchemaTree(recRes.sample) : null,
     distinctEnums: {
       inventory: invRes.items.length > 0 ? collectDistinctEnums(invRes.items) : null,
       order: ordRes.items.length > 0 ? collectDistinctEnums(ordRes.items) : null,
+      salesInvoice: soldRes.items.length > 0 ? collectDistinctEnums(soldRes.items) : null,
       receivable: recRes.items.length > 0 ? collectDistinctEnums(recRes.items) : null,
     },
   };
@@ -8340,9 +8488,12 @@ async function discoverVehicleStockApi({
     winningOrderParams: ordRes.winningParams,
     winningReceivableEndpoint: recRes.winningEndpoint,
     winningReceivableParams: recRes.winningParams,
+    winningSalesInvoiceEndpoint: soldRes.winningEndpoint,
+    winningSalesInvoiceParams: soldRes.winningParams,
     inventoryItems: invRes.items,
     orderItems: ordRes.items,
     receivableItems: recRes.items,
+    salesInvoiceItems: soldRes.items,
     observedPaths: observed.allPaths,
     sessionExpired,
     rateLimited,
@@ -8350,25 +8501,105 @@ async function discoverVehicleStockApi({
   };
 }
 
+function vehMonthKeyFromDate(dt) {
+  if (!dt) return '';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function vehDateKeyFromDate(dt) {
+  if (!dt) return '';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function vehFormatMonthLabel(monthKey) {
+  const m = String(monthKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return monthKey || 'Tháng hiện tại';
+  return `Tháng ${Number(m[2])}/${m[1]}`;
+}
+
 /**
  * Tổng hợp Tổng tồn kho xe mới, phân theo Dòng xe (số lượng + số tiền + màu sắc),
- * Danh sách Xe đang đặt, và tóm tắt Đối chiếu công nợ (receivable-reconciliations).
+ * Danh sách Xe đang đặt, Đối chiếu công nợ (receivable-reconciliations),
+ * VÀ Báo cáo Xuất hóa đơn / Xuất bán xe trong tháng (monthlySales).
  */
 function analyzeVehicleStock(
-  { inventoryItems = [], orderItems = [], receivableItems = [] } = {},
+  { inventoryItems = [], orderItems = [], receivableItems = [], salesInvoiceItems = [] } = {},
   config = {},
-  nowInput = new Date()
+  nowInput = new Date(),
+  options = {}
 ) {
   const now = toDateOrNull(nowInput) || new Date();
-  const seenVins = new Set();
+  const targetMonthKey =
+    typeof options.salesMonth === 'string' && /^\d{4}-\d{2}$/.test(options.salesMonth.trim())
+      ? options.salesMonth.trim()
+      : vehMonthKeyFromDate(now);
+  const todayKey = vehDateKeyFromDate(now);
 
+  const seenVins = new Set();
   const inStockList = [];
   const onOrderList = [];
   const reservedList = [];
   const excludedCount = { count: 0 };
 
+  // Kho gom toàn bộ xe đã xuất hóa đơn / xuất bán (không trùng VIN) từ tất cả các nguồn
+  const soldByKey = new Map();
+  let soldAnonSeq = 0;
+
+  const registerSoldOrInvoiced = (item) => {
+    if (!item || item.isCancelled) return;
+    if (!item.isInvoiced && !item.isDelivered) return;
+    const dedupKey = item.vin
+      ? `VIN:${item.vin}`
+      : item.invoiceNumber
+        ? `INV:${item.invoiceNumber.toUpperCase()}`
+        : item.contractNumber
+          ? `CTR:${item.contractNumber.toUpperCase()}`
+          : item.id
+            ? `ID:${item.id}`
+            : `ANON:${(soldAnonSeq += 1)}`;
+
+    const existing = soldByKey.get(dedupKey);
+    if (!existing) {
+      soldByKey.set(dedupKey, { ...item });
+      return;
+    }
+    // Gộp bổ sung thông tin (ví dụ: kho có VIN + màu, còn hóa đơn có số HĐ + ngày xuất HĐ + số tiền)
+    existing.isInvoiced = existing.isInvoiced || item.isInvoiced;
+    existing.isDelivered = existing.isDelivered || item.isDelivered;
+    if (!existing.invoiceNumber && item.invoiceNumber) existing.invoiceNumber = item.invoiceNumber;
+    if (!existing.contractNumber && item.contractNumber) existing.contractNumber = item.contractNumber;
+    if (!existing.invoiceDate && item.invoiceDate) existing.invoiceDate = item.invoiceDate;
+    if (!existing.deliveryDate && item.deliveryDate) existing.deliveryDate = item.deliveryDate;
+    if (!existing.saleEventDate && item.saleEventDate) existing.saleEventDate = item.saleEventDate;
+    if ((!existing.model || existing.model === 'Chưa rõ dòng xe') && item.model && item.model !== 'Chưa rõ dòng xe') {
+      existing.model = item.model;
+    }
+    if ((!existing.color || existing.color === '--') && item.color && item.color !== '--') existing.color = item.color;
+    if (!existing.salesStaffFullName && item.salesStaffFullName) existing.salesStaffFullName = item.salesStaffFullName;
+    if ((!existing.amount || existing.amount === 0) && item.amount > 0) {
+      existing.amount = item.amount;
+      existing.unitPrice = item.unitPrice;
+    }
+    if ((!existing.wholesaleAmount || existing.wholesaleAmount === 0) && item.wholesaleAmount > 0) {
+      existing.wholesaleAmount = item.wholesaleAmount;
+    }
+    if ((!existing.retailAmount || existing.retailAmount === 0) && item.retailAmount > 0) {
+      existing.retailAmount = item.retailAmount;
+    }
+    if (existing.isInvoiced && existing.isDelivered) {
+      existing.statusLabel = 'Đã xuất HĐ & Giao xe';
+    }
+  };
+
   const pushNormalized = (item) => {
     if (!item) return;
+    if (!item.isCancelled && (item.isInvoiced || item.isDelivered)) {
+      registerSoldOrInvoiced(item);
+    }
     if (item.bucket === 'EXCLUDED') {
       excludedCount.count += item.quantity;
       return;
@@ -8394,6 +8625,15 @@ function analyzeVehicleStock(
     }
   }
 
+  // Nguồn chuyên biệt Xuất hóa đơn / Giao xe / Hợp đồng bán lẻ
+  for (const raw of salesInvoiceItems || []) {
+    for (const row of vehExpandRawRecord(raw, 'sales_invoice', now)) {
+      if (!row.isCancelled) {
+        registerSoldOrInvoiced(row);
+      }
+    }
+  }
+
   // Xử lý dữ liệu Đối chiếu công nợ (receivable-reconciliations)
   const receivableList = [];
   let totalReceivableVnd = 0;
@@ -8407,6 +8647,9 @@ function analyzeVehicleStock(
       totalPaidVnd += row.paidAmount || 0;
       totalOutstandingVnd += row.outstandingAmount || 0;
 
+      if (!row.isCancelled && (row.isInvoiced || row.isDelivered)) {
+        registerSoldOrInvoiced(row);
+      }
       // Nếu bản ghi đối chiếu có thông tin xe (VIN hoặc dòng xe) và chưa xuất hiện trong inventory/order -> đưa vào bảng tồn/đặt xe luôn!
       if (row.hasVehicleIdentity && row.bucket !== 'EXCLUDED') {
         pushNormalized(row);
@@ -8414,7 +8657,187 @@ function analyzeVehicleStock(
     }
   }
 
-  // Tổng hợp theo từng dòng xe (kèm đầy đủ số tiền & đơn giá trung bình)
+  // === Tổng hợp Xuất hóa đơn & Xuất bán trong tháng đang chọn (targetMonthKey) ===
+  const allSoldList = [...soldByKey.values()];
+  const monthSoldList = allSoldList.filter((item) => {
+    const invM = vehMonthKeyFromDate(item.invoiceDate);
+    const delM = vehMonthKeyFromDate(item.deliveryDate);
+    const evM = vehMonthKeyFromDate(item.saleEventDate);
+    return invM === targetMonthKey || delM === targetMonthKey || evM === targetMonthKey;
+  });
+
+  monthSoldList.sort((a, b) => {
+    const da = a.invoiceDate || a.deliveryDate || a.saleEventDate || '';
+    const db = b.invoiceDate || b.deliveryDate || b.saleEventDate || '';
+    return db.localeCompare(da) || (b.amount || 0) - (a.amount || 0);
+  });
+
+  const soldModelMap = new Map();
+  const soldStaffMap = new Map();
+  let soldTotalCount = 0;
+  let invoicedCount = 0;
+  let deliveredCount = 0;
+  let soldTodayCount = 0;
+  let monthRevenueVnd = 0;
+  let invoicedRevenueVnd = 0;
+  let deliveredRevenueVnd = 0;
+  let monthPricedCount = 0;
+
+  for (const item of monthSoldList) {
+    const qty = item.quantity || 1;
+    const amt = item.amount || 0;
+    const invInMonth = item.isInvoiced && (!item.invoiceDate || vehMonthKeyFromDate(item.invoiceDate) === targetMonthKey);
+    const delInMonth = item.isDelivered && (!item.deliveryDate || vehMonthKeyFromDate(item.deliveryDate) === targetMonthKey);
+    const isToday =
+      vehDateKeyFromDate(item.invoiceDate) === todayKey ||
+      vehDateKeyFromDate(item.deliveryDate) === todayKey ||
+      vehDateKeyFromDate(item.saleEventDate) === todayKey;
+
+    soldTotalCount += qty;
+    if (invInMonth) {
+      invoicedCount += qty;
+      invoicedRevenueVnd += amt;
+    }
+    if (delInMonth) {
+      deliveredCount += qty;
+      deliveredRevenueVnd += amt;
+    }
+    if (isToday) soldTodayCount += qty;
+    if (amt > 0) {
+      monthRevenueVnd += amt;
+      monthPricedCount += qty;
+    }
+
+    const mKey = item.model || 'Chưa rõ dòng xe';
+    if (!soldModelMap.has(mKey)) {
+      soldModelMap.set(mKey, {
+        model: mKey,
+        soldCount: 0,
+        invoicedCount: 0,
+        deliveredCount: 0,
+        revenueVnd: 0,
+        pricedCount: 0,
+        colorCounts: new Map(),
+      });
+    }
+    const sm = soldModelMap.get(mKey);
+    sm.soldCount += qty;
+    if (invInMonth) sm.invoicedCount += qty;
+    if (delInMonth) sm.deliveredCount += qty;
+    if (amt > 0) {
+      sm.revenueVnd += amt;
+      sm.pricedCount += qty;
+    }
+    if (item.color && item.color !== '--') {
+      sm.colorCounts.set(item.color, (sm.colorCounts.get(item.color) || 0) + qty);
+    }
+
+    if (item.salesStaffFullName) {
+      const sKey = item.salesStaffFullName;
+      if (!soldStaffMap.has(sKey)) {
+        soldStaffMap.set(sKey, {
+          staffFullName: sKey,
+          soldCount: 0,
+          invoicedCount: 0,
+          deliveredCount: 0,
+          revenueVnd: 0,
+        });
+      }
+      const st = soldStaffMap.get(sKey);
+      st.soldCount += qty;
+      if (invInMonth) st.invoicedCount += qty;
+      if (delInMonth) st.deliveredCount += qty;
+      st.revenueVnd += amt;
+    }
+  }
+
+  const soldByModel = [...soldModelMap.values()]
+    .map((m) => ({
+      model: m.model,
+      soldCount: m.soldCount,
+      invoicedCount: m.invoicedCount,
+      deliveredCount: m.deliveredCount,
+      revenueVnd: m.revenueVnd,
+      avgPriceVnd: m.pricedCount > 0 ? Math.round(m.revenueVnd / m.pricedCount) : 0,
+      colorsText:
+        [...m.colorCounts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .map(([c, cnt]) => `${c} (${cnt})`)
+          .join(', ') || '--',
+    }))
+    .sort((a, b) => b.soldCount - a.soldCount || b.revenueVnd - a.revenueVnd || a.model.localeCompare(b.model));
+
+  const soldByStaff = [...soldStaffMap.values()].sort(
+    (a, b) => b.soldCount - a.soldCount || b.revenueVnd - a.revenueVnd || a.staffFullName.localeCompare(b.staffFullName)
+  );
+
+  const monthLabel = vehFormatMonthLabel(targetMonthKey);
+  const dealerName = config?.dealer?.name || 'XDV VinFast S42001';
+  const dateStr = vehFmtDateShort(now);
+
+  const soldZaloLines = [
+    `BÁO CÁO XUẤT HÓA ĐƠN & XUẤT BÁN XE MỚI — ${monthLabel.toUpperCase()} (${dealerName} - ${dateStr})`,
+    `• Tổng xe xuất HĐ / xuất bán tháng: ${soldTotalCount} xe (Xuất HĐ: ${invoicedCount} xe | Đã giao/xuất bán: ${deliveredCount} xe | Hôm nay: ${soldTodayCount} xe)`,
+  ];
+  if (monthRevenueVnd > 0) {
+    soldZaloLines.push(`• Tổng doanh thu tháng: ${vehFmtVndShort(monthRevenueVnd)} (${vehFmtVnd(monthRevenueVnd)})`);
+  }
+  if (soldByModel.length > 0) {
+    soldZaloLines.push('', '1. Theo từng dòng xe:');
+    soldByModel.forEach((m, idx) => {
+      const moneyTxt = m.revenueVnd > 0 ? ` — ${vehFmtVndShort(m.revenueVnd)}` : '';
+      const colorTxt = m.colorsText && m.colorsText !== '--' ? ` [${m.colorsText}]` : '';
+      soldZaloLines.push(
+        `${idx + 1}. ${m.model}: ${m.soldCount} xe (HĐ: ${m.invoicedCount}, Giao: ${m.deliveredCount})${moneyTxt}${colorTxt}`
+      );
+    });
+  } else {
+    soldZaloLines.push('', `Chưa có dữ liệu xe xuất hóa đơn / xuất bán trong ${monthLabel}.`);
+  }
+  if (soldByStaff.length > 0) {
+    soldZaloLines.push('', '2. Theo TVBH / Nhân sự:');
+    soldByStaff.forEach((st, idx) => {
+      const moneyTxt = st.revenueVnd > 0 ? ` — ${vehFmtVndShort(st.revenueVnd)}` : '';
+      soldZaloLines.push(`${idx + 1}. ${st.staffFullName}: ${st.soldCount} xe (HĐ: ${st.invoicedCount}, Giao: ${st.deliveredCount})${moneyTxt}`);
+    });
+  }
+
+  const soldTsvRows = [
+    ['Dòng xe', 'Xuất hóa đơn', 'Đã giao / Xuất bán', 'Tổng xe tháng', 'Tổng doanh thu (VNĐ)', 'Đơn giá TB (VNĐ)', 'Màu sắc'].join('\t'),
+    ...soldByModel.map((m) =>
+      [
+        m.model,
+        m.invoicedCount,
+        m.deliveredCount,
+        m.soldCount,
+        m.revenueVnd > 0 ? Math.round(m.revenueVnd) : '',
+        m.avgPriceVnd > 0 ? Math.round(m.avgPriceVnd) : '',
+        m.colorsText,
+      ].join('\t')
+    ),
+    ['TỔNG CỘNG', invoicedCount, deliveredCount, soldTotalCount, monthRevenueVnd > 0 ? Math.round(monthRevenueVnd) : '', '', ''].join('\t'),
+  ];
+
+  const monthlySales = {
+    monthKey: targetMonthKey,
+    monthLabel,
+    soldTotalCount,
+    invoicedCount,
+    deliveredCount,
+    soldTodayCount,
+    allMonthsSoldCount: allSoldList.reduce((s, x) => s + (x.quantity || 1), 0),
+    totalRevenueVnd: monthRevenueVnd,
+    invoicedRevenueVnd,
+    deliveredRevenueVnd,
+    avgPriceVnd: monthPricedCount > 0 ? Math.round(monthRevenueVnd / monthPricedCount) : 0,
+    byModel: soldByModel,
+    bySalesStaff: soldByStaff,
+    list: monthSoldList,
+    zaloMessage: soldZaloLines.join('\n'),
+    tsvText: soldTsvRows.join('\n'),
+  };
+
+  // Tổng hợp theo từng dòng xe tồn kho / đang đặt (kèm đầy đủ số tiền & đơn giá trung bình)
   const modelMap = new Map();
   const ensureModel = (modelName) => {
     const key = modelName || 'Chưa rõ dòng xe';
@@ -8523,15 +8946,18 @@ function analyzeVehicleStock(
   // Sắp xếp xe sẵn kho theo số ngày tồn kho giảm dần (xe tồn lâu nổi lên trên)
   inStockList.sort((a, b) => (b.daysInStock ?? -1) - (a.daysInStock ?? -1) || a.model.localeCompare(b.model));
 
-  const dealerName = config?.dealer?.name || 'XDV VinFast S42001';
-  const dateStr = vehFmtDateShort(now);
   const totalMoneyTag = totalValueVnd > 0 ? ` | Tổng giá trị: ${vehFmtVndShort(totalValueVnd)} (${vehFmtVnd(totalValueVnd)})` : '';
   const zaloLines = [
     `BÁO CÁO TỒN KHO XE MỚI (${dealerName} - ${dateStr})`,
     `Tổng xe đang quản lý: ${totalAll} xe (Sẵn kho: ${inStockCount} | Đang đặt/chờ về: ${onOrderCount} | Giữ chỗ: ${reservedCount})${totalMoneyTag}`,
-    '',
-    '1. Chi tiết theo từng dòng xe & số tiền:',
   ];
+  if (soldTotalCount > 0) {
+    const revTag = monthRevenueVnd > 0 ? ` — Doanh thu: ${vehFmtVndShort(monthRevenueVnd)}` : '';
+    zaloLines.push(
+      `Xuất bán ${monthLabel}: ${soldTotalCount} xe (Xuất HĐ: ${invoicedCount} | Đã giao: ${deliveredCount} | Hôm nay: ${soldTodayCount})${revTag}`
+    );
+  }
+  zaloLines.push('', '1. Chi tiết theo từng dòng xe & số tiền:');
   if (byModel.length === 0) {
     zaloLines.push('Chưa đọc được dữ liệu xe mới từ DMS.');
   } else {
@@ -8605,7 +9031,13 @@ function analyzeVehicleStock(
       totalReceivableVnd,
       totalPaidVnd,
       totalOutstandingVnd,
+      monthSoldCount: soldTotalCount,
+      monthInvoicedCount: invoicedCount,
+      monthDeliveredCount: deliveredCount,
+      monthSoldTodayCount: soldTodayCount,
+      monthSalesRevenueVnd: monthRevenueVnd,
     },
+    monthlySales,
     byModel,
     inStockList,
     onOrderList,
@@ -8617,7 +9049,7 @@ function analyzeVehicleStock(
 }
 
 /**
- * Chuẩn bị dữ liệu 4 sheet để xuất Excel (SheetJS) khi người dùng bấm Xuất Excel.
+ * Chuẩn bị dữ liệu sheet Excel (SheetJS) gồm Tồn kho + Đặt xe + Công nợ + Xuất hóa đơn / Xuất bán trong tháng.
  */
 function buildVehicleStockExcelSheets(analysis) {
   if (!analysis) return [];
@@ -8709,6 +9141,49 @@ function buildVehicleStockExcelSheets(analysis) {
         'Đã thanh toán': r.paidAmount ? Math.round(r.paidAmount) : 0,
         'Còn phải thu/trả': r.outstandingAmount ? Math.round(r.outstandingAmount) : 0,
         'Ghi chú': r.note || '',
+      })),
+    });
+  }
+
+  const ms = analysis.monthlySales;
+  if (ms && (ms.list || []).length > 0) {
+    const msModelRows = (ms.byModel || []).map((m, idx) => ({
+      STT: idx + 1,
+      'Dòng xe': m.model,
+      'Xuất hóa đơn': m.invoicedCount,
+      'Đã giao / Xuất bán': m.deliveredCount,
+      'Tổng xe tháng': m.soldCount,
+      'Tổng doanh thu (VNĐ)': m.revenueVnd ? Math.round(m.revenueVnd) : '',
+      'Đơn giá TB (VNĐ)': m.avgPriceVnd ? Math.round(m.avgPriceVnd) : '',
+      'Màu sắc': m.colorsText,
+    }));
+    msModelRows.push({
+      STT: '',
+      'Dòng xe': `TỔNG CỘNG (${ms.monthLabel})`,
+      'Xuất hóa đơn': ms.invoicedCount,
+      'Đã giao / Xuất bán': ms.deliveredCount,
+      'Tổng xe tháng': ms.soldTotalCount,
+      'Tổng doanh thu (VNĐ)': ms.totalRevenueVnd ? Math.round(ms.totalRevenueVnd) : '',
+      'Đơn giá TB (VNĐ)': '',
+      'Màu sắc': '',
+    });
+    sheets.push({ name: 'XuatBan_Thang_DongXe', rows: msModelRows });
+
+    sheets.push({
+      name: 'ChiTiet_XuatBan_Thang',
+      rows: ms.list.map((x, idx) => ({
+        STT: idx + 1,
+        'Ngày xuất HĐ': vehFmtDateShort(x.invoiceDate) || '--',
+        'Ngày giao / bán': vehFmtDateShort(x.deliveryDate) || '--',
+        'Số hóa đơn': x.invoiceNumber || '--',
+        'Số HĐ / Đơn hàng': x.contractNumber || x.orderNumber || '--',
+        VIN: x.vin || '--',
+        'Dòng xe': x.model,
+        'Màu ngoại thất': x.color,
+        'Số lượng': x.quantity,
+        'Trạng thái': x.statusLabel,
+        'TVBH / Nhân sự': x.salesStaffFullName || '--',
+        'Doanh thu (VNĐ)': x.amount ? Math.round(x.amount) : '',
       })),
     });
   }
@@ -10266,6 +10741,20 @@ function buildMobileSyncPayload(scanResult, options = {}) {
   const vehicleStock = effectiveVeh
     ? {
         summary: effectiveVeh.summary || null,
+        monthlySales: effectiveVeh.monthlySales
+          ? {
+              monthKey: effectiveVeh.monthlySales.monthKey,
+              monthLabel: effectiveVeh.monthlySales.monthLabel,
+              soldTotalCount: effectiveVeh.monthlySales.soldTotalCount,
+              invoicedCount: effectiveVeh.monthlySales.invoicedCount,
+              deliveredCount: effectiveVeh.monthlySales.deliveredCount,
+              soldTodayCount: effectiveVeh.monthlySales.soldTodayCount,
+              totalRevenueVnd: effectiveVeh.monthlySales.totalRevenueVnd,
+              byModel: effectiveVeh.monthlySales.byModel || [],
+              bySalesStaff: effectiveVeh.monthlySales.bySalesStaff || [],
+              list: (effectiveVeh.monthlySales.list || []).slice(0, 150),
+            }
+          : null,
         byModel: effectiveVeh.byModel || [],
         inStockList: (effectiveVeh.inStockList || []).slice(0, 200),
         onOrderList: (effectiveVeh.onOrderList || []).slice(0, 200),
@@ -11402,6 +11891,7 @@ async function scanVehicleStock(options = {}) {
     customInventoryEndpoint: options.customInventoryEndpoint,
     customOrderEndpoint: options.customOrderEndpoint,
     customReceivableEndpoint: options.customReceivableEndpoint,
+    customSalesInvoiceEndpoint: options.customSalesInvoiceEndpoint,
     onProgress,
   });
 
@@ -11452,6 +11942,12 @@ async function scanVehicleStock(options = {}) {
     discovery.receivableItems,
     'Đối chiếu công nợ',
     discovery.winningReceivableParams
+  );
+  const salesInvoiceItems = await paginateEndpoint(
+    discovery.winningSalesInvoiceEndpoint,
+    discovery.salesInvoiceItems,
+    'Xuất hóa đơn & Xuất bán xe',
+    discovery.winningSalesInvoiceParams
   );
 
   // Nếu đơn đặt xe (VD: purchase-orders) trả về danh sách có items: [] rỗng chưa có dòng xe chi tiết -> đọc nhẹ detail từng đơn (CHỈ ĐỌC GET)
@@ -11521,24 +12017,32 @@ async function scanVehicleStock(options = {}) {
     }
   }
 
-  const hasAnyData = inventoryItems.length > 0 || orderItems.length > 0 || receivableItems.length > 0;
+  const hasAnyData =
+    inventoryItems.length > 0 || orderItems.length > 0 || receivableItems.length > 0 || salesInvoiceItems.length > 0;
   const analysis = hasAnyData
-    ? analyzeVehicleStock({ inventoryItems, orderItems, receivableItems }, config, options.now)
+    ? analyzeVehicleStock(
+        { inventoryItems, orderItems, receivableItems, salesInvoiceItems },
+        config,
+        options.now,
+        { salesMonth: options.salesMonth }
+      )
     : null;
 
   onProgress(
     analysis
-      ? `Kho xe mới: tổng ${analysis.summary.totalAll} xe (Sẵn kho ${analysis.summary.inStockCount} • Đang đặt ${analysis.summary.onOrderCount} • Giữ chỗ ${analysis.summary.reservedCount}).`
-      : 'Chưa thấy API Kho xe mới / Xe đang đặt — mở trang Kho xe / Đặt xe / Công nợ trên DMS rồi bấm Quét lại.'
+      ? `Kho xe mới: tổng ${analysis.summary.totalAll} xe (Sẵn kho ${analysis.summary.inStockCount} • Đang đặt ${analysis.summary.onOrderCount}) • Xuất bán ${analysis.monthlySales.monthLabel}: ${analysis.monthlySales.soldTotalCount} xe (HĐ ${analysis.monthlySales.invoicedCount}).`
+      : 'Chưa thấy API Kho xe mới / Xuất bán xe — mở trang Kho xe / Xuất hóa đơn / Đơn đặt xe trên DMS rồi bấm Quét lại.'
   );
 
   return {
     scannedAt: new Date().toISOString(),
     discovery,
     analysis,
+    rawData: { inventoryItems, orderItems, receivableItems, salesInvoiceItems },
     rawInventoryCount: inventoryItems.length,
     rawOrderCount: orderItems.length,
     rawReceivableCount: receivableItems.length,
+    rawSalesInvoiceCount: salesInvoiceItems.length,
     sessionExpired,
     rateLimited,
   };
@@ -11839,6 +12343,16 @@ function mountLevel1Assistant(CONFIG) {
       ? ''
       : String(saved.vehOrderEndpoint || CONFIG?.vehicleStock?.customOrderEndpoint || ''),
     vehReceivableEndpoint: String(saved.vehReceivableEndpoint || CONFIG?.vehicleStock?.customReceivableEndpoint || ''),
+    vehSalesInvoiceEndpoint: /^(exports|inventory\/adjustments)(\/|$)/i.test(
+      String(saved.vehSalesInvoiceEndpoint || '').trim()
+    )
+      ? ''
+      : String(saved.vehSalesInvoiceEndpoint || CONFIG?.vehicleStock?.customSalesInvoiceEndpoint || ''),
+    vehSalesMonth: (() => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    })(),
+    vehSoldFilter: 'ALL',
     vehScan: null,
     vehSubTab: 'models',
     vehModelFilter: 'ALL',
@@ -11905,6 +12419,7 @@ function mountLevel1Assistant(CONFIG) {
       if (state.vehInventoryEndpoint) cloned.vehicleStock.customInventoryEndpoint = state.vehInventoryEndpoint;
       if (state.vehOrderEndpoint) cloned.vehicleStock.customOrderEndpoint = state.vehOrderEndpoint;
       if (state.vehReceivableEndpoint) cloned.vehicleStock.customReceivableEndpoint = state.vehReceivableEndpoint;
+      if (state.vehSalesInvoiceEndpoint) cloned.vehicleStock.customSalesInvoiceEndpoint = state.vehSalesInvoiceEndpoint;
     }
     if (cloned.rsaControl) {
       if (state.rsaEndpoint) cloned.rsaControl.customRsaEndpoint = state.rsaEndpoint;
@@ -11948,6 +12463,7 @@ function mountLevel1Assistant(CONFIG) {
       vehInventoryEndpoint: state.vehInventoryEndpoint,
       vehOrderEndpoint: state.vehOrderEndpoint,
       vehReceivableEndpoint: state.vehReceivableEndpoint,
+      vehSalesInvoiceEndpoint: state.vehSalesInvoiceEndpoint,
       rsaEndpoint: state.rsaEndpoint,
       rsaOnlyCompleted: state.rsaOnlyCompleted,
       rsaLookbackDays: state.rsaLookbackDays,
@@ -12206,8 +12722,8 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.0</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • RSA chưa úp WT • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.1</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • RSA chưa úp WT • Bán xe &amp; Xuất HĐ tháng • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
@@ -12223,7 +12739,7 @@ function mountLevel1Assistant(CONFIG) {
           <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
           <button class="s42-tab" data-tab="rsa" type="button">🚨 RSA→WT (<span id="s42-cnt-rsa-tab">0</span>)</button>
           <button class="s42-tab" data-tab="revenue" type="button">💰 Doanh thu</button>
-          <button class="s42-tab" data-tab="vehicles" type="button">🚗 Kho xe mới (<span id="s42-cnt-vehicles">0</span>)</button>
+          <button class="s42-tab" data-tab="vehicles" type="button">🚗 Bán xe &amp; Kho (<span id="s42-cnt-vehicles">0</span>)</button>
           <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
           <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
           <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
@@ -13994,32 +14510,52 @@ function mountLevel1Assistant(CONFIG) {
     const activeEps = [
       disc?.winningInventoryEndpoint ? `Tồn kho: <code>${esc(disc.winningInventoryEndpoint)}</code>` : '',
       disc?.winningOrderEndpoint ? `Đặt xe: <code>${esc(disc.winningOrderEndpoint)}</code>` : '',
+      disc?.winningSalesInvoiceEndpoint ? `Xuất HĐ/Bán: <code>${esc(disc.winningSalesInvoiceEndpoint)}</code>` : '',
       disc?.winningReceivableEndpoint ? `Công nợ: <code>${esc(disc.winningReceivableEndpoint)}</code>` : '',
     ].filter(Boolean);
+
+    const ms = analysis?.monthlySales || {
+      monthKey: state.vehSalesMonth,
+      monthLabel: state.vehSalesMonth,
+      soldTotalCount: 0,
+      invoicedCount: 0,
+      deliveredCount: 0,
+      soldTodayCount: 0,
+      allMonthsSoldCount: 0,
+      totalRevenueVnd: 0,
+      byModel: [],
+      bySalesStaff: [],
+      list: [],
+      zaloMessage: '',
+      tsvText: '',
+    };
 
     let noticeHtml = '';
     if (vs?.sessionExpired) {
       noticeHtml = `<div class="s42-card" style="background:#fef2f2;border-color:#dc2626;font-size:12.5px;">⚠️ Phiên đăng nhập DMS hết hạn (HTTP 401). Anh tải lại trang DMS rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nha.</div>`;
     } else if (vs?.rateLimited) {
       noticeHtml = `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">⚠️ DMS có tạm giới hạn tốc độ (HTTP 429) — bảng bên dưới vẫn giữ phần dữ liệu đã đọc được. Chờ 15–20 giây rồi quét lại nếu cần.</div>`;
-    } else if (vs && (!analysis || (!disc?.winningInventoryEndpoint && !disc?.winningOrderEndpoint))) {
+    } else if (
+      vs &&
+      (!analysis || (!disc?.winningInventoryEndpoint && !disc?.winningOrderEndpoint && !disc?.winningSalesInvoiceEndpoint))
+    ) {
       const curPath = disc?.diagnosticJson?.currentPagePath || window.location.pathname || '';
       const isAftersalesPage = /aftersales/i.test(curPath);
       noticeHtml = `
         <div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">
-          <strong>🔎 Chưa bắt được API Kho xe mới / Xe đang đặt trên trang hiện tại</strong>
+          <strong>🔎 Chưa bắt được API Kho xe mới / Xuất hóa đơn / Xe đang đặt trên trang hiện tại</strong>
           <div style="margin-top:4px;color:#475569;line-height:1.5;">
             Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${isAftersalesPage ? ' <strong style="color:#b91c1c;">(đang ở mục Hậu mãi, chưa vào mục Kinh doanh!)</strong>' : ''}<br/>
-            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Đơn đặt hàng ô tô</strong> (<code>/dealer/sales/purchase-orders/car</code>) hoặc <strong>Tồn kho xe mới</strong> trên DMS, chờ bảng danh sách xe hiện ra.<br/>
-            2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe mới</strong>.<br/>
+            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Hóa đơn / Hợp đồng / Giao xe</strong> hoặc <strong>Đơn đặt hàng ô tô / Tồn kho xe mới</strong> trên DMS, chờ bảng danh sách hiện ra.<br/>
+            2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe &amp; Xuất bán</strong>.<br/>
             3. Nếu bảng vẫn chưa đủ, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
           </div>
         </div>
       `;
-    } else if (vs && analysis && !disc?.winningInventoryEndpoint && disc?.winningOrderEndpoint) {
+    } else if (vs && analysis && !disc?.winningSalesInvoiceEndpoint && ms.allMonthsSoldCount === 0) {
       noticeHtml = `
         <div class="s42-card" style="background:#eff6ff;border-color:#93c5fd;font-size:12px;color:#1e3a8a;">
-          ℹ️ Đã đọc dữ liệu <strong>Xe đang đặt</strong> từ <code>${esc(disc.winningOrderEndpoint)}</code>. Để hiện thêm <strong>Xe sẵn tại kho</strong>, anh mở thêm màn hình <strong>Kho xe mới / Tồn kho</strong> bên Kinh doanh rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nhé!
+          ℹ️ Để hiện số liệu <strong>Xuất hóa đơn / Xuất bán xe trong tháng</strong>, anh mở thêm màn hình <strong>Hóa đơn bán xe / Hợp đồng / Giao xe</strong> bên Kinh doanh chờ bảng tải ra, rồi bấm <strong>🔄 Quét lại</strong> (hoặc bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> gửi em map thẳng đường dẫn API nhé!).
         </div>
       `;
     }
@@ -14027,6 +14563,12 @@ function mountLevel1Assistant(CONFIG) {
     const kpiHtml = analysis
       ? `
         <div class="s42-kpi-grid">
+          <div class="s42-kpi" style="border-left:4px solid #059669;background:#f0fdf4;">
+            <div class="s42-kpi-label">🧾 Xuất bán ${esc(ms.monthLabel)}</div>
+            <div class="s42-kpi-val" style="color:#047857;">${ms.soldTotalCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
+            <div style="font-size:12px;font-weight:700;color:#065f46;">${ms.totalRevenueVnd > 0 ? `💰 ${esc(vehFmtVndShort(ms.totalRevenueVnd))}` : `HĐ: ${ms.invoicedCount} • Giao: ${ms.deliveredCount}`}</div>
+            <div style="font-size:11px;color:#334155;">HĐ: <strong>${ms.invoicedCount}</strong> • Giao: <strong>${ms.deliveredCount}</strong> • Hôm nay: <strong>${ms.soldTodayCount}</strong></div>
+          </div>
           <div class="s42-kpi" style="border-left:4px solid #1464f4;">
             <div class="s42-kpi-label">🚗 Tổng xe mới &amp; đang đặt</div>
             <div class="s42-kpi-val" style="color:#1464f4;">${summary.totalAll} <span style="font-size:13px;color:#64748b;">xe</span></div>
@@ -14066,6 +14608,7 @@ function mountLevel1Assistant(CONFIG) {
     let bodyContent = '';
     if (analysis) {
       const subTabs = [
+        { id: 'sold_month', label: `🧾 Xuất bán ${ms.monthLabel} (${ms.soldTotalCount})` },
         { id: 'models', label: `📊 Theo dòng xe (${analysis.byModel.length})` },
         { id: 'on_order', label: `🚚 Xe đang đặt (${summary.onOrderCount})` },
         { id: 'in_stock', label: `🏢 Sẵn tại kho (${summary.inStockCount})` },
@@ -14106,7 +14649,201 @@ function mountLevel1Assistant(CONFIG) {
           : '';
 
       let subHtml = '';
-      if (state.vehSubTab === 'models') {
+      if (state.vehSubTab === 'sold_month') {
+        const monthChoices = [];
+        const baseNow = new Date();
+        for (let i = 0; i < 6; i += 1) {
+          const dt = new Date(baseNow.getFullYear(), baseNow.getMonth() - i, 1);
+          const mk = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+          monthChoices.push({ key: mk, label: `Tháng ${dt.getMonth() + 1}/${dt.getFullYear()}` });
+        }
+        if (!monthChoices.some((m) => m.key === state.vehSalesMonth)) {
+          monthChoices.unshift({ key: state.vehSalesMonth, label: ms.monthLabel });
+        }
+
+        const soldFiltered = (ms.list || []).filter((x) => {
+          if (state.vehSoldFilter === 'INVOICED' && !x.isInvoiced) return false;
+          if (state.vehSoldFilter === 'DELIVERED' && !x.isDelivered) return false;
+          if (q) {
+            const hay = `${x.model} ${x.color} ${x.vin} ${x.invoiceNumber} ${x.contractNumber} ${x.orderNumber} ${x.salesStaffFullName} ${x.statusLabel}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+        const soldFilteredQty = soldFiltered.reduce((sum, x) => sum + (x.quantity || 1), 0);
+        const soldFilteredRev = soldFiltered.reduce((sum, x) => sum + (x.amount || 0), 0);
+
+        subHtml = `
+          <div class="s42-card" style="border-color:#6ee7b7;background:#f0fdf4;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <strong style="font-size:13px;color:#065f46;">🧾 Kiểm tra Xuất hóa đơn &amp; Xuất bán xe — ${esc(ms.monthLabel)}</strong>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <select id="s42-veh-sales-month" class="s42-input" style="padding:4px 8px;font-size:12px;">
+                  ${monthChoices
+                    .map((mc) => `<option value="${esc(mc.key)}" ${state.vehSalesMonth === mc.key ? 'selected' : ''}>${esc(mc.label)}</option>`)
+                    .join('')}
+                </select>
+                <button class="s42-btn" id="s42-btn-copy-veh-sold-tsv" type="button" style="padding:4px 8px;font-size:12px;">📋 Copy TSV xuất bán</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px;color:#0f172a;">
+              <span>Tổng tháng: <strong style="color:#047857;">${ms.soldTotalCount} xe</strong></span>
+              <span>Xuất hóa đơn: <strong style="color:#1464f4;">${ms.invoicedCount} xe</strong></span>
+              <span>Đã giao / Xuất bán: <strong style="color:#0d8a55;">${ms.deliveredCount} xe</strong></span>
+              <span>Hôm nay: <strong style="color:#d97706;">${ms.soldTodayCount} xe</strong></span>
+              ${ms.totalRevenueVnd > 0 ? `<span>Doanh thu tháng: <strong style="color:#047857;">${fmtVnd(ms.totalRevenueVnd)}</strong> (${esc(vehFmtVndShort(ms.totalRevenueVnd))})</span>` : ''}
+            </div>
+          </div>
+
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">📊 Xuất hóa đơn / Xuất bán ${esc(ms.monthLabel)} theo từng Dòng xe</strong>
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>Dòng xe</th>
+                    <th style="text-align:right;">Xuất HĐ</th>
+                    <th style="text-align:right;">Đã giao / Bán</th>
+                    <th style="text-align:right;">Tổng xe</th>
+                    <th style="text-align:right;">Tổng doanh thu</th>
+                    <th style="text-align:right;">Đơn giá TB</th>
+                    <th>Màu sắc</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    (ms.byModel || [])
+                      .map(
+                        (m) => `<tr>
+                          <td><strong>${esc(m.model)}</strong></td>
+                          <td style="text-align:right;color:#1464f4;font-weight:700;">${m.invoicedCount}</td>
+                          <td style="text-align:right;color:#0d8a55;font-weight:700;">${m.deliveredCount}</td>
+                          <td style="text-align:right;"><span class="s42-pill green">${m.soldCount}</span></td>
+                          <td style="text-align:right;font-weight:700;white-space:nowrap;">${m.revenueVnd > 0 ? `${fmtVnd(m.revenueVnd)}<div style="font-size:10.5px;color:#047857;">${esc(vehFmtVndShort(m.revenueVnd))}</div>` : '<span style="color:#94a3b8;">--</span>'}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">${m.avgPriceVnd > 0 ? fmtVnd(m.avgPriceVnd) : '<span style="color:#94a3b8;">--</span>'}</td>
+                          <td style="font-size:11.5px;">${esc(m.colorsText)}</td>
+                        </tr>`
+                      )
+                      .join('') || `<tr><td colspan="7">Chưa có dữ liệu xe xuất hóa đơn / xuất bán trong ${esc(ms.monthLabel)}.</td></tr>`
+                  }
+                  ${
+                    (ms.byModel || []).length > 0
+                      ? `<tr style="background:#f1f5f9;font-weight:700;">
+                          <td>TỔNG CỘNG</td>
+                          <td style="text-align:right;color:#1464f4;">${ms.invoicedCount}</td>
+                          <td style="text-align:right;color:#0d8a55;">${ms.deliveredCount}</td>
+                          <td style="text-align:right;">${ms.soldTotalCount}</td>
+                          <td style="text-align:right;color:#047857;white-space:nowrap;">${ms.totalRevenueVnd > 0 ? `${fmtVnd(ms.totalRevenueVnd)}<div style="font-size:10.5px;">${esc(vehFmtVndShort(ms.totalRevenueVnd))}</div>` : '--'}</td>
+                          <td></td>
+                          <td></td>
+                        </tr>`
+                      : ''
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          ${
+            (ms.bySalesStaff || []).length > 0
+              ? `<div class="s42-card">
+                  <strong style="font-size:13px;display:block;margin-bottom:6px;">👤 Theo TVBH / Nhân sự bán hàng (${esc(ms.monthLabel)})</strong>
+                  <div class="s42-table-wrap">
+                    <table class="s42-table">
+                      <thead>
+                        <tr>
+                          <th>Họ tên đầy đủ</th>
+                          <th style="text-align:right;">Xuất HĐ</th>
+                          <th style="text-align:right;">Đã giao / Bán</th>
+                          <th style="text-align:right;">Tổng xe</th>
+                          <th style="text-align:right;">Doanh thu</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${ms.bySalesStaff
+                          .map(
+                            (st) => `<tr>
+                              <td><strong>${esc(st.staffFullName)}</strong></td>
+                              <td style="text-align:right;color:#1464f4;">${st.invoicedCount}</td>
+                              <td style="text-align:right;color:#0d8a55;">${st.deliveredCount}</td>
+                              <td style="text-align:right;"><span class="s42-pill green">${st.soldCount}</span></td>
+                              <td style="text-align:right;font-weight:700;white-space:nowrap;">${st.revenueVnd > 0 ? fmtVnd(st.revenueVnd) : '--'}</td>
+                            </tr>`
+                          )
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>`
+              : ''
+          }
+
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">
+              📋 Chi tiết xe xuất hóa đơn / xuất bán ${esc(ms.monthLabel)} (${soldFilteredQty} xe${soldFilteredRev > 0 ? ` • 💰 ${esc(vehFmtVndShort(soldFilteredRev))}` : ''})
+            </strong>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+              <button class="s42-btn s42-veh-sold-filter ${state.vehSoldFilter === 'ALL' ? 'primary' : ''}" data-sfilter="ALL" type="button" style="font-size:12px;padding:4px 9px;">Tất cả (${ms.soldTotalCount})</button>
+              <button class="s42-btn s42-veh-sold-filter ${state.vehSoldFilter === 'INVOICED' ? 'primary' : ''}" data-sfilter="INVOICED" type="button" style="font-size:12px;padding:4px 9px;">🧾 Đã xuất HĐ (${ms.invoicedCount})</button>
+              <button class="s42-btn s42-veh-sold-filter ${state.vehSoldFilter === 'DELIVERED' ? 'primary' : ''}" data-sfilter="DELIVERED" type="button" style="font-size:12px;padding:4px 9px;">🤝 Đã giao / Xuất bán (${ms.deliveredCount})</button>
+              <input id="s42-veh-search" class="s42-input" type="text" value="${esc(state.vehSearchQuery)}" placeholder="Tìm VIN, số HĐ, dòng xe, TVBH..." style="padding:4px 8px;font-size:12px;min-width:160px;flex:1;" />
+            </div>
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>Ngày HĐ / Giao</th>
+                    <th>Số HĐ / Hợp đồng</th>
+                    <th>VIN &amp; Dòng xe</th>
+                    <th>Trạng thái</th>
+                    <th>TVBH</th>
+                    <th style="text-align:right;">Số tiền (VNĐ)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    soldFiltered
+                      .map(
+                        (x) => `<tr>
+                          <td style="font-size:11.5px;white-space:nowrap;">
+                            ${x.invoiceDate ? `<div>HĐ: <strong>${fmtDate(x.invoiceDate)}</strong></div>` : ''}
+                            ${x.deliveryDate ? `<div style="color:#0d8a55;">Giao: ${fmtDate(x.deliveryDate)}</div>` : ''}
+                            ${!x.invoiceDate && !x.deliveryDate ? fmtDate(x.saleEventDate) : ''}
+                          </td>
+                          <td style="font-size:11.5px;">
+                            ${x.invoiceNumber ? `<code>${esc(x.invoiceNumber)}</code>` : ''}
+                            ${x.contractNumber || x.orderNumber ? `<div style="font-size:10.5px;color:#64748b;">${esc(x.contractNumber || x.orderNumber)}</div>` : !x.invoiceNumber ? '--' : ''}
+                          </td>
+                          <td>
+                            <strong>${esc(x.model)}</strong> <span style="font-size:11px;color:#475569;">(${esc(x.color)})</span>
+                            ${x.vin ? `<div style="font-size:10.5px;color:#64748b;"><code>${esc(x.vin)}</code></div>` : ''}
+                          </td>
+                          <td>
+                            ${x.isInvoiced ? `<span class="s42-pill blue">🧾 Xuất HĐ</span> ` : ''}
+                            ${x.isDelivered ? `<span class="s42-pill green">🤝 Đã giao</span>` : !x.isInvoiced ? `<span class="s42-pill green">${esc(x.statusLabel)}</span>` : ''}
+                          </td>
+                          <td style="font-size:11.5px;">${esc(x.salesStaffFullName || '--')}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${x.amount > 0 ? `<strong style="color:#047857;">${fmtVnd(x.amount)}</strong>` : '<span style="color:#94a3b8;">--</span>'}
+                          </td>
+                        </tr>`
+                      )
+                      .join('') || `<tr><td colspan="6">Không có xe xuất hóa đơn / xuất bán khớp bộ lọc trong ${esc(ms.monthLabel)}.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="s42-card" style="background:#f8fafc;border-color:#6ee7b7;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+              <strong style="font-size:13px;">💬 Báo cáo nhanh Xuất HĐ &amp; Xuất bán ${esc(ms.monthLabel)} (gửi Zalo)</strong>
+              <button class="s42-btn primary s42-copy-inline" data-ta="s42-veh-sold-zalo" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+            </div>
+            <textarea id="s42-veh-sold-zalo" class="s42-zalo-box" rows="6">${esc(ms.zaloMessage)}</textarea>
+          </div>
+        `;
+      } else if (state.vehSubTab === 'models') {
         subHtml = `
           <div class="s42-card">
             <strong style="font-size:13px;display:block;margin-bottom:4px;">📊 Tổng hợp Số lượng &amp; Số tiền theo từng Dòng xe</strong>
@@ -14323,12 +15060,12 @@ function mountLevel1Assistant(CONFIG) {
 
     return `
       <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
-        <strong style="font-size:13.5px;display:block;margin-bottom:4px;">🚗 Tổng tồn kho xe mới, Dòng xe, Xe đang đặt &amp; Công nợ bán hàng</strong>
+        <strong style="font-size:13.5px;display:block;margin-bottom:4px;">🚗 Bán xe mới: Xuất hóa đơn / Xuất bán tháng, Tồn kho, Dòng xe &amp; Xe đang đặt</strong>
         <div style="font-size:12px;color:#475569;margin-bottom:8px;">
-          Hỗ trợ trực tiếp trang <code>dealer/sales/receivable-reconciliations</code> và các màn hình Bán hàng / Kho xe mới trên DMS (100% CHỈ ĐỌC GET).
+          Hỗ trợ kiểm tra số xe xuất hóa đơn / xuất bán trong tháng, tổng tồn kho, xe đang đặt &amp; công nợ bán hàng trên DMS (100% CHỈ ĐỌC GET).
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <button class="s42-btn primary" id="s42-btn-scan-vehicles" type="button" ${state.isScanningVehicles ? 'disabled' : ''}>🔄 Quét Kho xe mới</button>
+          <button class="s42-btn primary" id="s42-btn-scan-vehicles" type="button" ${state.isScanningVehicles ? 'disabled' : ''}>🔄 Quét Kho xe &amp; Xuất bán</button>
           <button class="s42-btn" id="s42-btn-copy-veh-tsv" type="button" ${analysis ? '' : 'disabled'}>📋 Copy bảng (TSV)</button>
           <button class="s42-btn" id="s42-btn-export-veh-xlsx" type="button" ${analysis ? '' : 'disabled'}>📥 Xuất Excel</button>
           <button class="s42-btn" id="s42-btn-copy-veh-diag" type="button" ${state.lastVehDiagJson ? '' : 'disabled'}>🛠️ Copy chẩn đoán API Xe mới</button>
@@ -14342,16 +15079,20 @@ function mountLevel1Assistant(CONFIG) {
           <summary style="cursor:pointer;color:#475569;">⚙️ Tùy chỉnh đường dẫn API Bán hàng / Kho xe (nếu muốn nhập tay)</summary>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:6px;">
             <div>
+              <label style="display:block;font-size:11px;font-weight:700;">Endpoint Xuất HĐ / Xuất bán xe</label>
+              <input id="s42-veh-ep-sold" class="s42-input" type="text" value="${esc(state.vehSalesInvoiceEndpoint)}" placeholder="vd: sales/invoices hoặc sales/deliveries" style="width:100%;padding:5px;" />
+            </div>
+            <div>
               <label style="display:block;font-size:11px;font-weight:700;">Endpoint Tồn kho xe mới</label>
               <input id="s42-veh-ep-inv" class="s42-input" type="text" value="${esc(state.vehInventoryEndpoint)}" placeholder="vd: sales/vehicle-inventory" style="width:100%;padding:5px;" />
             </div>
             <div>
               <label style="display:block;font-size:11px;font-weight:700;">Endpoint Xe đang đặt</label>
-              <input id="s42-veh-ep-ord" class="s42-input" type="text" value="${esc(state.vehOrderEndpoint)}" placeholder="vd: sales/vehicle-orders" style="width:100%;padding:5px;" />
+              <input id="s42-veh-ep-ord" class="s42-input" type="text" value="${esc(state.vehOrderEndpoint)}" placeholder="vd: purchase-orders" style="width:100%;padding:5px;" />
             </div>
             <div>
               <label style="display:block;font-size:11px;font-weight:700;">Endpoint Đối chiếu công nợ</label>
-              <input id="s42-veh-ep-rec" class="s42-input" type="text" value="${esc(state.vehReceivableEndpoint)}" placeholder="vd: sales/receivable-reconciliations" style="width:100%;padding:5px;" />
+              <input id="s42-veh-ep-rec" class="s42-input" type="text" value="${esc(state.vehReceivableEndpoint)}" placeholder="vd: receivable-reconciliations" style="width:100%;padding:5px;" />
             </div>
           </div>
         </details>
@@ -15706,6 +16447,39 @@ function mountLevel1Assistant(CONFIG) {
       });
     }
 
+    const vehSalesMonthSel = bodyEl.querySelector('#s42-veh-sales-month');
+    if (vehSalesMonthSel) {
+      vehSalesMonthSel.addEventListener('change', () => {
+        state.vehSalesMonth = vehSalesMonthSel.value || state.vehSalesMonth;
+        if (state.vehScan?.rawData) {
+          state.vehScan.analysis = analyzeVehicleStock(
+            state.vehScan.rawData,
+            getEffectiveConfig(),
+            new Date(),
+            { salesMonth: state.vehSalesMonth }
+          );
+        }
+        renderActiveTab();
+      });
+    }
+
+    bodyEl.querySelectorAll('.s42-veh-sold-filter').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.vehSoldFilter = btn.getAttribute('data-sfilter') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    const copyVehSoldTsvBtn = bodyEl.querySelector('#s42-btn-copy-veh-sold-tsv');
+    if (copyVehSoldTsvBtn) {
+      copyVehSoldTsvBtn.addEventListener('click', async () => {
+        const ms = state.vehScan?.analysis?.monthlySales;
+        if (!ms) return toast('Chưa có dữ liệu xuất bán tháng để copy.');
+        await copyClipboard(ms.tsvText);
+        toast(`Đã copy bảng TSV Xuất bán ${ms.monthLabel} (${ms.soldTotalCount} xe)!`);
+      });
+    }
+
     const vehModelFilterSel = bodyEl.querySelector('#s42-veh-model-filter');
     if (vehModelFilterSel) {
       vehModelFilterSel.addEventListener('change', () => {
@@ -15743,18 +16517,22 @@ function mountLevel1Assistant(CONFIG) {
         const rawInvEp = bodyEl.querySelector('#s42-veh-ep-inv')?.value.trim() ?? state.vehInventoryEndpoint;
         const rawOrdEp = bodyEl.querySelector('#s42-veh-ep-ord')?.value.trim() ?? state.vehOrderEndpoint;
         const recEp = bodyEl.querySelector('#s42-veh-ep-rec')?.value.trim() ?? state.vehReceivableEndpoint;
+        const rawSoldEp = bodyEl.querySelector('#s42-veh-ep-sold')?.value.trim() ?? state.vehSalesInvoiceEndpoint;
         state.vehInventoryEndpoint = badEp.test(rawInvEp) ? '' : rawInvEp;
         state.vehOrderEndpoint = badEp.test(rawOrdEp) ? '' : rawOrdEp;
         state.vehReceivableEndpoint = recEp;
+        state.vehSalesInvoiceEndpoint = badEp.test(rawSoldEp) ? '' : rawSoldEp;
         state.isScanningVehicles = true;
         scanVehBtn.disabled = true;
-        statusEl.textContent = 'Đang dò & quét Tổng tồn kho xe mới, Xe đang đặt & Công nợ bán hàng...';
+        statusEl.textContent = 'Đang dò & quét Tồn kho xe mới, Xe đang đặt, Xuất hóa đơn/Xuất bán tháng & Công nợ...';
         try {
           const vRes = await scanVehicleStock({
             config: getEffectiveConfig(),
             customInventoryEndpoint: state.vehInventoryEndpoint,
             customOrderEndpoint: state.vehOrderEndpoint,
             customReceivableEndpoint: state.vehReceivableEndpoint,
+            customSalesInvoiceEndpoint: state.vehSalesInvoiceEndpoint,
+            salesMonth: state.vehSalesMonth,
             onProgress: (m) => {
               statusEl.textContent = m;
             },
@@ -15770,23 +16548,31 @@ function mountLevel1Assistant(CONFIG) {
           if (vRes.discovery?.winningReceivableEndpoint) {
             state.vehReceivableEndpoint = vRes.discovery.winningReceivableEndpoint;
           }
+          if (vRes.discovery?.winningSalesInvoiceEndpoint) {
+            state.vehSalesInvoiceEndpoint = vRes.discovery.winningSalesInvoiceEndpoint;
+          }
+          if (vRes.analysis && vRes.analysis.summary.totalAll === 0 && vRes.analysis.monthlySales?.soldTotalCount > 0) {
+            state.vehSubTab = 'sold_month';
+          }
           persistState();
           if (vRes.sessionExpired) {
             statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
             toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
           } else if (vRes.analysis) {
             const s = vRes.analysis.summary;
-            const moneyTxt = s.totalValueVnd > 0 ? ` • Tổng tiền ${vehFmtVndShort(s.totalValueVnd)}` : '';
-            statusEl.textContent = `Kho xe mới: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount} • Giữ chỗ ${s.reservedCount} • ${s.modelCount} dòng xe${moneyTxt}).`;
-            toast(`Quét xong: Tổng ${s.totalAll} xe${moneyTxt}!`);
+            const ms = vRes.analysis.monthlySales;
+            const moneyTxt = s.totalValueVnd > 0 ? ` • Kho ${vehFmtVndShort(s.totalValueVnd)}` : '';
+            const soldTxt = ms ? ` • Xuất bán ${ms.monthLabel}: ${ms.soldTotalCount} xe (HĐ ${ms.invoicedCount})` : '';
+            statusEl.textContent = `Bán xe & Kho: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount}${moneyTxt})${soldTxt}.`;
+            toast(`Quét xong: Kho ${s.totalAll} xe • Xuất bán ${ms?.monthLabel || ''}: ${ms?.soldTotalCount || 0} xe!`);
           } else {
-            statusEl.textContent = 'Chưa thấy API Kho xe mới — hãy mở trang Kho xe / Đặt xe / Đối chiếu công nợ trên DMS rồi bấm Quét lại.';
-            toast('Hãy mở trang Kho xe / Đặt xe trên DMS rồi bấm Quét lại, hoặc Copy chẩn đoán API gửi em nha!');
+            statusEl.textContent = 'Chưa thấy API Bán xe / Xuất HĐ / Kho xe — hãy mở trang Hóa đơn / Hợp đồng / Kho xe trên DMS rồi bấm Quét lại.';
+            toast('Hãy mở trang Hóa đơn / Hợp đồng / Kho xe trên DMS rồi bấm Quét lại, hoặc Copy chẩn đoán API gửi em nha!');
           }
           renderActiveTab();
         } catch (err) {
-          statusEl.textContent = 'Lỗi quét Kho xe mới: ' + err.message;
-          toast('Lỗi quét Kho xe mới: ' + err.message);
+          statusEl.textContent = 'Lỗi quét Kho xe & Xuất bán: ' + err.message;
+          toast('Lỗi quét Kho xe & Xuất bán: ' + err.message);
         } finally {
           state.isScanningVehicles = false;
           const refreshedBtn = bodyEl.querySelector('#s42-btn-scan-vehicles');

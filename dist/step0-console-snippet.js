@@ -322,6 +322,7 @@ const CONFIG = {
     "customInventoryEndpoint": "",
     "customOrderEndpoint": "",
     "customReceivableEndpoint": "",
+    "customSalesInvoiceEndpoint": "",
     "maxPages": 10,
     "candidateInventoryEndpoints": [
       "sales/vehicle-inventory",
@@ -353,6 +354,24 @@ const CONFIG = {
       "sales/reconciliations",
       "dealer/sales/receivable-reconciliations",
       "finance/receivable-reconciliations"
+    ],
+    "candidateSalesInvoiceEndpoints": [
+      "sales/invoices",
+      "sales-invoices",
+      "vehicle-invoices",
+      "car-invoices",
+      "sales/deliveries",
+      "vehicle-deliveries",
+      "car-deliveries",
+      "vehicle-handovers",
+      "sales/handovers",
+      "sales/retail-orders",
+      "retail-orders",
+      "customer-orders",
+      "sales-orders",
+      "sales/contracts",
+      "vehicle-contracts",
+      "invoices"
     ]
   },
   "rsaControl": {
