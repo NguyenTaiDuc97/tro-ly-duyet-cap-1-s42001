@@ -251,16 +251,24 @@ export function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal
   });
 
   const receivableCandidates = eligible.filter((p) => /(receivable|reconcil|cong-?no)/i.test(p) && !/options$/i.test(p));
+  const vehicleSoldCandidates = eligible.filter(
+    (p) =>
+      /(invoice|deliver|handover|retail|contract|sold|billing|xuat-?ban|hoa-?don)/i.test(p) &&
+      !receivableCandidates.includes(p) &&
+      !/options$|metadata$/i.test(p)
+  );
   const vehicleOrderCandidates = eligible.filter(
     (p) =>
       /(order|wholesale|allocation|booking|preorder|quota|po\b)/i.test(p) &&
       !receivableCandidates.includes(p) &&
+      !vehicleSoldCandidates.includes(p) &&
       !/options$|metadata$/i.test(p)
   );
   const vehicleInventoryCandidates = eligible.filter(
     (p) =>
       /(vehicle|inv|stock|car|showroom|warehouse|fleet|unit|vin|^assets$)/i.test(p) &&
       !receivableCandidates.includes(p) &&
+      !vehicleSoldCandidates.includes(p) &&
       !vehicleOrderCandidates.includes(p) &&
       !/options$|metadata$/i.test(p)
   );
@@ -268,6 +276,7 @@ export function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal
   const otherSalesCandidates = eligible.filter(
     (p) =>
       !receivableCandidates.includes(p) &&
+      !vehicleSoldCandidates.includes(p) &&
       !vehicleOrderCandidates.includes(p) &&
       !vehicleInventoryCandidates.includes(p) &&
       !/options$|config$|summary$|count$|metadata$/i.test(p)
@@ -291,6 +300,7 @@ export function collectObservedSalesApiPaths(apiBaseUrl = 'https://dealer-portal
   return {
     allPaths,
     receivableCandidates,
+    vehicleSoldCandidates,
     vehicleInventoryCandidates,
     vehicleOrderCandidates,
     otherSalesCandidates,
@@ -329,43 +339,49 @@ export function vehNormalizeModelName(rawModel, rawVariant = '') {
  * - IN_STOCK: Sẵn tại kho / Showroom sẵn giao
  * - ON_ORDER: Đang đặt nhà máy / Chờ phân bổ / Đang vận chuyển
  * - RESERVED: Đã giữ chỗ / Đặt cọc / Đã ghép hợp đồng chờ giao
- * - EXCLUDED: Đã giao khách / Đã bán / Đã hủy
+ * - EXCLUDED: Đã giao khách / Đã xuất hóa đơn / Đã bán (subBucket: SOLD_DELIVERED | INVOICED) hoặc Đã hủy (CANCELLED)
  */
 export function vehClassifyStatus(rawStatus, sourceType = 'inventory') {
   const st = String(rawStatus || '').trim();
   const upper = st.toUpperCase();
 
-  if (/(CANCEL|VOID|DELETED|REJECT|HỦY|TU CHOI|TỪ CHỐI)/i.test(upper)) {
-    return { bucket: 'EXCLUDED', label: st || 'Đã hủy' };
+  if (/(CANCEL|VOID|DELETED|REJECT|HỦY|HUỶ|TU CHOI|TỪ CHỐI)/i.test(upper)) {
+    return { bucket: 'EXCLUDED', subBucket: 'CANCELLED', label: st || 'Đã hủy' };
   }
-  if (/(DELIVERED|HANDED_OVER|HANDOVER_DONE|SOLD|COMPLETED|FINISHED|CLOSED|ĐÃ GIAO|ĐÃ BÁN|HOÀN TẤT)/i.test(upper)) {
-    return { bucket: 'EXCLUDED', label: st || 'Đã giao' };
+  if (/(DELIVERED|HANDED_OVER|HANDOVER_DONE|SOLD|COMPLETED|FINISHED|CLOSED|ĐÃ GIAO|ĐÃ BÁN|XUẤT BÁN|HOÀN TẤT)/i.test(upper)) {
+    return { bucket: 'EXCLUDED', subBucket: 'SOLD_DELIVERED', label: st || 'Đã giao / Xuất bán' };
+  }
+  if (/(INVOICED|VAT_INVOICED|BILLED|ISSUED|XUẤT HÓA ĐƠN|XUẤT HOÁ ĐƠN|ĐÃ XUẤT HĐ|HÓA ĐƠN)/i.test(upper)) {
+    return { bucket: 'EXCLUDED', subBucket: 'INVOICED', label: st || 'Đã xuất hóa đơn' };
   }
   if (/(RESERVED|BOOKED|DEPOSIT|HOLD|MATCHED|CONTRACT|WAIT_HANDOVER|ALLOCATED_TO_CUSTOMER|GIỮ CHỖ|ĐẶT CỌC|CHỜ GIAO|GHÉP XE)/i.test(upper)) {
-    return { bucket: 'RESERVED', label: st || 'Đã giữ chỗ / Chờ giao' };
+    return { bucket: 'RESERVED', subBucket: 'RESERVED', label: st || 'Đã giữ chỗ / Chờ giao' };
   }
   if (
     /(ON_ORDER|ORDERED|IN_TRANSIT|TRANSIT|SHIPPING|DISPATCHED|ALLOCATED|PENDING|CONFIRMED|SUBMITTED|APPROVED|PROCESSING|PRODUCING|MANUFACTURING|DRAFT|WAIT_DELIVERY|WAIT_ALLOCATION|WAIT_APPROVAL|PURCHASED|ĐANG ĐẶT|CHỜ VỀ|ĐANG VẬN CHUYỂN|ĐÃ ĐẶT|CHỜ PHÂN BỔ|CHỜ DUYỆT|NHÁP)/i.test(
       upper
     )
   ) {
-    return { bucket: 'ON_ORDER', label: st || 'Đang đặt / Chờ về' };
+    return { bucket: 'ON_ORDER', subBucket: 'ON_ORDER', label: st || 'Đang đặt / Chờ về' };
   }
   if (/(IN_STOCK|AVAILABLE|READY|ON_HAND|AT_DEALER|SHOWROOM|RECEIVED|ARRIVED|STORED|STOCK|WAREHOUSE|TỒN KHO|SẴN|TẠI KHO)/i.test(upper)) {
-    return { bucket: 'IN_STOCK', label: st || 'Sẵn tại kho' };
+    return { bucket: 'IN_STOCK', subBucket: 'IN_STOCK', label: st || 'Sẵn tại kho' };
   }
 
+  if (sourceType === 'sales_invoice') {
+    return { bucket: 'EXCLUDED', subBucket: 'INVOICED', label: st || 'Đã xuất HĐ / Xuất bán' };
+  }
   if (sourceType === 'order') {
-    return { bucket: 'ON_ORDER', label: st || 'Đang đặt' };
+    return { bucket: 'ON_ORDER', subBucket: 'ON_ORDER', label: st || 'Đang đặt' };
   }
   if (sourceType === 'receivable') {
-    return { bucket: 'ON_ORDER', label: st || 'Đối chiếu / Chờ xử lý' };
+    return { bucket: 'ON_ORDER', subBucket: 'ON_ORDER', label: st || 'Đối chiếu / Chờ xử lý' };
   }
-  return { bucket: 'IN_STOCK', label: st || 'Tồn kho' };
+  return { bucket: 'IN_STOCK', subBucket: 'IN_STOCK', label: st || 'Tồn kho' };
 }
 
 /**
- * Chặn nhận nhầm API không phải xe mới (phiếu điều chỉnh kho phụ tùng, lịch sử xuất file exports, đơn phụ tùng thuần...).
+ * Chặn nhận nhầm API không phải xe mới (phiếu điều chỉnh kho phụ tùng, lịch sử xuất file exports, đơn phụ tùng thuần, hóa đơn sửa chữa hậu mãi...).
  */
 export function vehIsNonVehiclePayload(items, role = 'inventory', usedParams = {}) {
   if (!Array.isArray(items) || items.length === 0) return null;
@@ -386,7 +402,18 @@ export function vehIsNonVehiclePayload(items, role = 'inventory', usedParams = {
   );
   if (looksPartAdj) return 'Bỏ qua: phiếu điều chỉnh kho phụ tùng (inventory/adjustments), không phải xe mới';
 
-  // 3. Nếu gọi purchase-orders mà KHÔNG có tham số lọc xe ô tô và 100% là đơn phụ tùng (ZVOR/ZVOP)
+  // 3. Chặn hóa đơn sửa chữa dịch vụ hậu mãi (có workOrderNumber / workOrderId / laborAmount) khi dò Xuất bán xe mới
+  if (role === 'sales_invoice') {
+    const looksServiceInvoice = sample.every(
+      (x) =>
+        ('workOrderNumber' in x || 'workOrderId' in x || 'repairOrderNumber' in x) &&
+        !x.salesContractNumber &&
+        !x.retailOrderNumber
+    );
+    if (looksServiceInvoice) return 'Bỏ qua: hóa đơn dịch vụ sửa chữa (WO hậu mãi), không phải xuất bán xe mới';
+  }
+
+  // 4. Nếu gọi purchase-orders mà KHÔNG có tham số lọc xe ô tô và 100% là đơn phụ tùng (ZVOR/ZVOP)
   const hasCarFilter = Object.values(usedParams || {}).some((v) => /car|veh|auto|10|01/i.test(String(v)));
   if (role === 'order' && !hasCarFilter) {
     const allPartsPo = sample.every(
@@ -635,14 +662,86 @@ function vehExtractRow(raw, sourceType, now, parentMeta = null) {
   const daysInStock = cls.bucket === 'IN_STOCK' && orderDt ? vehDiffDays(orderDt, now) : null;
   const note = String(pickFirst(merged, ['note', 'remark', 'remarks', 'description', 'reason']) || '').trim();
 
+  const invoiceNumber = String(
+    pickFirst(merged, [
+      'invoiceNumber',
+      'vatInvoiceNumber',
+      'eInvoiceNumber',
+      'invoiceCode',
+      'invoiceNo',
+      'taxInvoiceNumber',
+      'billNumber',
+      'receiptNumber',
+    ]) || ''
+  ).trim();
+  const contractNumber = String(
+    pickFirst(merged, ['contractNumber', 'salesContractNumber', 'retailOrderNumber', 'bookingNumber']) || ''
+  ).trim();
+  const invoiceDt = toDateOrNull(
+    pickFirst(merged, [
+      'invoiceDate',
+      'invoicedDate',
+      'invoicedAt',
+      'vatInvoiceDate',
+      'eInvoiceDate',
+      'billingDate',
+      'issueDate',
+      'issuedAt',
+    ])
+  );
+  const deliveryDt = toDateOrNull(
+    pickFirst(merged, [
+      'actualDeliveryDate',
+      'deliveredAt',
+      'deliveredDate',
+      'handoverDate',
+      'handedOverAt',
+      'handoverAt',
+      'soldDate',
+      'soldAt',
+      'completedAt',
+    ])
+  );
+  const salesStaffFullName = String(
+    pickFirst(merged, [
+      'salesConsultantName',
+      'salesmanName',
+      'sellerName',
+      'salesAdvisorName',
+      'consultantName',
+      'assignedSalesName',
+      'salesPersonName',
+      'staffName',
+      'salesConsultant.fullName',
+      'salesConsultant.name',
+      'createdByName',
+    ]) || ''
+  ).trim();
+
+  const isCancelled = cls.subBucket === 'CANCELLED';
+  const rawStatusStr = String(rawStatus || '');
+  const isInvoiced =
+    !isCancelled &&
+    (Boolean(invoiceNumber || invoiceDt) ||
+      cls.subBucket === 'INVOICED' ||
+      /(INVOIC|BILL|ISSUED|HÓA ĐƠN|HOÁ ĐƠN|HOA DON|XUẤT HĐ)/i.test(rawStatusStr) ||
+      sourceType === 'sales_invoice');
+  const isDelivered =
+    !isCancelled &&
+    (Boolean(deliveryDt) ||
+      cls.subBucket === 'SOLD_DELIVERED' ||
+      /(DELIVER|HANDOVER|HANDED_OVER|SOLD|ĐÃ GIAO|ĐÃ BÁN|XUẤT BÁN|COMPLETED)/i.test(rawStatusStr));
+  const saleEventDt = invoiceDt || deliveryDt || (isInvoiced || isDelivered ? orderDt : null);
+
   // Nhận biết bản ghi có thông tin xe cụ thể hay chỉ là dòng đối chiếu tài chính thuần
   const hasVehicleIdentity = Boolean(vin || rawModel || color);
 
   return {
-    id: String(raw.id || raw._id || vin || orderNumber || ''),
+    id: String(raw.id || raw._id || vin || invoiceNumber || orderNumber || ''),
     sourceType,
     bucket: cls.bucket,
-    statusRaw: String(rawStatus || ''),
+    subBucket: cls.subBucket || cls.bucket,
+    statusRaw: rawStatusStr,
     statusLabel: cls.label,
     model,
     rawModel: String(rawModel || ''),
@@ -651,10 +750,19 @@ function vehExtractRow(raw, sourceType, now, parentMeta = null) {
     interiorColor,
     vin,
     orderNumber,
+    invoiceNumber,
+    contractNumber,
     warehouse,
     quantity,
     etaDate: etaDt ? etaDt.toISOString() : null,
     orderDate: orderDt ? orderDt.toISOString() : null,
+    invoiceDate: invoiceDt ? invoiceDt.toISOString() : null,
+    deliveryDate: deliveryDt ? deliveryDt.toISOString() : null,
+    saleEventDate: saleEventDt ? saleEventDt.toISOString() : null,
+    salesStaffFullName,
+    isCancelled,
+    isInvoiced,
+    isDelivered,
     daysInStock,
     amount: pricing.amount,
     unitPrice: pricing.unitPrice,
@@ -687,6 +795,11 @@ function vehExpandRawRecord(raw, sourceType, now) {
 
   const parentMeta = {
     orderNumber: pickFirst(raw, ['orderNumber', 'salesOrderNumber', 'dealerOrderNumber', 'purchaseNumber', 'poNumber', 'code']),
+    invoiceNumber: pickFirst(raw, ['invoiceNumber', 'vatInvoiceNumber', 'eInvoiceNumber', 'invoiceCode', 'invoiceNo']),
+    contractNumber: pickFirst(raw, ['contractNumber', 'salesContractNumber', 'retailOrderNumber']),
+    invoiceDate: pickFirst(raw, ['invoiceDate', 'invoicedDate', 'invoicedAt', 'vatInvoiceDate', 'issueDate']),
+    actualDeliveryDate: pickFirst(raw, ['actualDeliveryDate', 'deliveredAt', 'handoverDate', 'soldDate', 'completedAt']),
+    salesConsultantName: pickFirst(raw, ['salesConsultantName', 'salesmanName', 'sellerName', 'salesAdvisorName', 'createdByName']),
     status: pickFirst(raw, ['orderStatus', 'statusLabel', 'statusName', 'status']),
     expectedDeliveryDate: pickFirst(raw, ['expectedDeliveryDate', 'estimatedDeliveryDate', 'requestDeliveryDate', 'etaDate']),
     orderDate: pickFirst(raw, ['orderDate', 'orderedAt', 'createdAt']),
@@ -732,6 +845,7 @@ export async function discoverVehicleStockApi({
   customInventoryEndpoint = '',
   customOrderEndpoint = '',
   customReceivableEndpoint = '',
+  customSalesInvoiceEndpoint = '',
   onProgress = () => {},
 } = {}) {
   const isRealBrowser = typeof window !== 'undefined' && typeof performance !== 'undefined';
@@ -770,6 +884,14 @@ export async function discoverVehicleStockApi({
     ...observed.vehicleOrderCandidates,
     ...observed.otherSalesCandidates,
     ...(vehCfg.candidateOrderEndpoints || []),
+  ]);
+
+  const salesInvoicePool = cleanList([
+    customSalesInvoiceEndpoint,
+    vehCfg.customSalesInvoiceEndpoint,
+    ...observed.vehicleSoldCandidates,
+    ...observed.otherSalesCandidates,
+    ...(vehCfg.candidateSalesInvoiceEndpoints || []),
   ]);
 
   let sessionExpired = false;
@@ -842,11 +964,13 @@ export async function discoverVehicleStockApi({
   const triedReceivables = [];
   const triedInventory = [];
   const triedOrders = [];
+  const triedSalesInvoices = [];
 
   // Ưu tiên dò đúng receivable-reconciliations trước nếu user đang ở trang đó
   const recRes = await probePool(receivablePool, 'receivable', 'Đối chiếu công nợ', triedReceivables);
   const invRes = await probePool(inventoryPool, 'inventory', 'Tồn kho xe mới', triedInventory);
   const ordRes = await probePool(orderPool, 'order', 'Xe đang đặt', triedOrders);
+  const soldRes = await probePool(salesInvoicePool, 'sales_invoice', 'Xuất HĐ & Xuất bán xe', triedSalesInvoices);
 
   const diagnosticJson = {
     dealerCode: config?.dealer?.code || 'S42001',
@@ -855,6 +979,7 @@ export async function discoverVehicleStockApi({
     winningInventoryEndpoint: invRes.winningEndpoint,
     winningOrderEndpoint: ordRes.winningEndpoint,
     winningReceivableEndpoint: recRes.winningEndpoint,
+    winningSalesInvoiceEndpoint: soldRes.winningEndpoint,
     sessionExpired,
     rateLimited,
     observedDmsApiPaths: observed.allPaths,
@@ -863,6 +988,7 @@ export async function discoverVehicleStockApi({
     observedSafeParams: observed.observedSafeParams,
     observedSalesCandidates: {
       receivable: observed.receivableCandidates,
+      soldInvoice: observed.vehicleSoldCandidates,
       inventory: observed.vehicleInventoryCandidates,
       order: observed.vehicleOrderCandidates,
       otherSales: observed.otherSalesCandidates,
@@ -870,13 +996,16 @@ export async function discoverVehicleStockApi({
     triedReceivables,
     triedInventory,
     triedOrders,
+    triedSalesInvoices,
     inventorySampleSchema: invRes.sample && invRes.sample.length > 0 ? buildSchemaTree(invRes.sample) : null,
     orderSampleSchema: ordRes.sample && ordRes.sample.length > 0 ? buildSchemaTree(ordRes.sample) : null,
     orderDetailSampleSchema: null,
+    salesInvoiceSampleSchema: soldRes.sample && soldRes.sample.length > 0 ? buildSchemaTree(soldRes.sample) : null,
     receivableSampleSchema: recRes.sample && recRes.sample.length > 0 ? buildSchemaTree(recRes.sample) : null,
     distinctEnums: {
       inventory: invRes.items.length > 0 ? collectDistinctEnums(invRes.items) : null,
       order: ordRes.items.length > 0 ? collectDistinctEnums(ordRes.items) : null,
+      salesInvoice: soldRes.items.length > 0 ? collectDistinctEnums(soldRes.items) : null,
       receivable: recRes.items.length > 0 ? collectDistinctEnums(recRes.items) : null,
     },
   };
@@ -888,9 +1017,12 @@ export async function discoverVehicleStockApi({
     winningOrderParams: ordRes.winningParams,
     winningReceivableEndpoint: recRes.winningEndpoint,
     winningReceivableParams: recRes.winningParams,
+    winningSalesInvoiceEndpoint: soldRes.winningEndpoint,
+    winningSalesInvoiceParams: soldRes.winningParams,
     inventoryItems: invRes.items,
     orderItems: ordRes.items,
     receivableItems: recRes.items,
+    salesInvoiceItems: soldRes.items,
     observedPaths: observed.allPaths,
     sessionExpired,
     rateLimited,
@@ -898,25 +1030,105 @@ export async function discoverVehicleStockApi({
   };
 }
 
+function vehMonthKeyFromDate(dt) {
+  if (!dt) return '';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function vehDateKeyFromDate(dt) {
+  if (!dt) return '';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function vehFormatMonthLabel(monthKey) {
+  const m = String(monthKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return monthKey || 'Tháng hiện tại';
+  return `Tháng ${Number(m[2])}/${m[1]}`;
+}
+
 /**
  * Tổng hợp Tổng tồn kho xe mới, phân theo Dòng xe (số lượng + số tiền + màu sắc),
- * Danh sách Xe đang đặt, và tóm tắt Đối chiếu công nợ (receivable-reconciliations).
+ * Danh sách Xe đang đặt, Đối chiếu công nợ (receivable-reconciliations),
+ * VÀ Báo cáo Xuất hóa đơn / Xuất bán xe trong tháng (monthlySales).
  */
 export function analyzeVehicleStock(
-  { inventoryItems = [], orderItems = [], receivableItems = [] } = {},
+  { inventoryItems = [], orderItems = [], receivableItems = [], salesInvoiceItems = [] } = {},
   config = {},
-  nowInput = new Date()
+  nowInput = new Date(),
+  options = {}
 ) {
   const now = toDateOrNull(nowInput) || new Date();
-  const seenVins = new Set();
+  const targetMonthKey =
+    typeof options.salesMonth === 'string' && /^\d{4}-\d{2}$/.test(options.salesMonth.trim())
+      ? options.salesMonth.trim()
+      : vehMonthKeyFromDate(now);
+  const todayKey = vehDateKeyFromDate(now);
 
+  const seenVins = new Set();
   const inStockList = [];
   const onOrderList = [];
   const reservedList = [];
   const excludedCount = { count: 0 };
 
+  // Kho gom toàn bộ xe đã xuất hóa đơn / xuất bán (không trùng VIN) từ tất cả các nguồn
+  const soldByKey = new Map();
+  let soldAnonSeq = 0;
+
+  const registerSoldOrInvoiced = (item) => {
+    if (!item || item.isCancelled) return;
+    if (!item.isInvoiced && !item.isDelivered) return;
+    const dedupKey = item.vin
+      ? `VIN:${item.vin}`
+      : item.invoiceNumber
+        ? `INV:${item.invoiceNumber.toUpperCase()}`
+        : item.contractNumber
+          ? `CTR:${item.contractNumber.toUpperCase()}`
+          : item.id
+            ? `ID:${item.id}`
+            : `ANON:${(soldAnonSeq += 1)}`;
+
+    const existing = soldByKey.get(dedupKey);
+    if (!existing) {
+      soldByKey.set(dedupKey, { ...item });
+      return;
+    }
+    // Gộp bổ sung thông tin (ví dụ: kho có VIN + màu, còn hóa đơn có số HĐ + ngày xuất HĐ + số tiền)
+    existing.isInvoiced = existing.isInvoiced || item.isInvoiced;
+    existing.isDelivered = existing.isDelivered || item.isDelivered;
+    if (!existing.invoiceNumber && item.invoiceNumber) existing.invoiceNumber = item.invoiceNumber;
+    if (!existing.contractNumber && item.contractNumber) existing.contractNumber = item.contractNumber;
+    if (!existing.invoiceDate && item.invoiceDate) existing.invoiceDate = item.invoiceDate;
+    if (!existing.deliveryDate && item.deliveryDate) existing.deliveryDate = item.deliveryDate;
+    if (!existing.saleEventDate && item.saleEventDate) existing.saleEventDate = item.saleEventDate;
+    if ((!existing.model || existing.model === 'Chưa rõ dòng xe') && item.model && item.model !== 'Chưa rõ dòng xe') {
+      existing.model = item.model;
+    }
+    if ((!existing.color || existing.color === '--') && item.color && item.color !== '--') existing.color = item.color;
+    if (!existing.salesStaffFullName && item.salesStaffFullName) existing.salesStaffFullName = item.salesStaffFullName;
+    if ((!existing.amount || existing.amount === 0) && item.amount > 0) {
+      existing.amount = item.amount;
+      existing.unitPrice = item.unitPrice;
+    }
+    if ((!existing.wholesaleAmount || existing.wholesaleAmount === 0) && item.wholesaleAmount > 0) {
+      existing.wholesaleAmount = item.wholesaleAmount;
+    }
+    if ((!existing.retailAmount || existing.retailAmount === 0) && item.retailAmount > 0) {
+      existing.retailAmount = item.retailAmount;
+    }
+    if (existing.isInvoiced && existing.isDelivered) {
+      existing.statusLabel = 'Đã xuất HĐ & Giao xe';
+    }
+  };
+
   const pushNormalized = (item) => {
     if (!item) return;
+    if (!item.isCancelled && (item.isInvoiced || item.isDelivered)) {
+      registerSoldOrInvoiced(item);
+    }
     if (item.bucket === 'EXCLUDED') {
       excludedCount.count += item.quantity;
       return;
@@ -942,6 +1154,15 @@ export function analyzeVehicleStock(
     }
   }
 
+  // Nguồn chuyên biệt Xuất hóa đơn / Giao xe / Hợp đồng bán lẻ
+  for (const raw of salesInvoiceItems || []) {
+    for (const row of vehExpandRawRecord(raw, 'sales_invoice', now)) {
+      if (!row.isCancelled) {
+        registerSoldOrInvoiced(row);
+      }
+    }
+  }
+
   // Xử lý dữ liệu Đối chiếu công nợ (receivable-reconciliations)
   const receivableList = [];
   let totalReceivableVnd = 0;
@@ -955,6 +1176,9 @@ export function analyzeVehicleStock(
       totalPaidVnd += row.paidAmount || 0;
       totalOutstandingVnd += row.outstandingAmount || 0;
 
+      if (!row.isCancelled && (row.isInvoiced || row.isDelivered)) {
+        registerSoldOrInvoiced(row);
+      }
       // Nếu bản ghi đối chiếu có thông tin xe (VIN hoặc dòng xe) và chưa xuất hiện trong inventory/order -> đưa vào bảng tồn/đặt xe luôn!
       if (row.hasVehicleIdentity && row.bucket !== 'EXCLUDED') {
         pushNormalized(row);
@@ -962,7 +1186,187 @@ export function analyzeVehicleStock(
     }
   }
 
-  // Tổng hợp theo từng dòng xe (kèm đầy đủ số tiền & đơn giá trung bình)
+  // === Tổng hợp Xuất hóa đơn & Xuất bán trong tháng đang chọn (targetMonthKey) ===
+  const allSoldList = [...soldByKey.values()];
+  const monthSoldList = allSoldList.filter((item) => {
+    const invM = vehMonthKeyFromDate(item.invoiceDate);
+    const delM = vehMonthKeyFromDate(item.deliveryDate);
+    const evM = vehMonthKeyFromDate(item.saleEventDate);
+    return invM === targetMonthKey || delM === targetMonthKey || evM === targetMonthKey;
+  });
+
+  monthSoldList.sort((a, b) => {
+    const da = a.invoiceDate || a.deliveryDate || a.saleEventDate || '';
+    const db = b.invoiceDate || b.deliveryDate || b.saleEventDate || '';
+    return db.localeCompare(da) || (b.amount || 0) - (a.amount || 0);
+  });
+
+  const soldModelMap = new Map();
+  const soldStaffMap = new Map();
+  let soldTotalCount = 0;
+  let invoicedCount = 0;
+  let deliveredCount = 0;
+  let soldTodayCount = 0;
+  let monthRevenueVnd = 0;
+  let invoicedRevenueVnd = 0;
+  let deliveredRevenueVnd = 0;
+  let monthPricedCount = 0;
+
+  for (const item of monthSoldList) {
+    const qty = item.quantity || 1;
+    const amt = item.amount || 0;
+    const invInMonth = item.isInvoiced && (!item.invoiceDate || vehMonthKeyFromDate(item.invoiceDate) === targetMonthKey);
+    const delInMonth = item.isDelivered && (!item.deliveryDate || vehMonthKeyFromDate(item.deliveryDate) === targetMonthKey);
+    const isToday =
+      vehDateKeyFromDate(item.invoiceDate) === todayKey ||
+      vehDateKeyFromDate(item.deliveryDate) === todayKey ||
+      vehDateKeyFromDate(item.saleEventDate) === todayKey;
+
+    soldTotalCount += qty;
+    if (invInMonth) {
+      invoicedCount += qty;
+      invoicedRevenueVnd += amt;
+    }
+    if (delInMonth) {
+      deliveredCount += qty;
+      deliveredRevenueVnd += amt;
+    }
+    if (isToday) soldTodayCount += qty;
+    if (amt > 0) {
+      monthRevenueVnd += amt;
+      monthPricedCount += qty;
+    }
+
+    const mKey = item.model || 'Chưa rõ dòng xe';
+    if (!soldModelMap.has(mKey)) {
+      soldModelMap.set(mKey, {
+        model: mKey,
+        soldCount: 0,
+        invoicedCount: 0,
+        deliveredCount: 0,
+        revenueVnd: 0,
+        pricedCount: 0,
+        colorCounts: new Map(),
+      });
+    }
+    const sm = soldModelMap.get(mKey);
+    sm.soldCount += qty;
+    if (invInMonth) sm.invoicedCount += qty;
+    if (delInMonth) sm.deliveredCount += qty;
+    if (amt > 0) {
+      sm.revenueVnd += amt;
+      sm.pricedCount += qty;
+    }
+    if (item.color && item.color !== '--') {
+      sm.colorCounts.set(item.color, (sm.colorCounts.get(item.color) || 0) + qty);
+    }
+
+    if (item.salesStaffFullName) {
+      const sKey = item.salesStaffFullName;
+      if (!soldStaffMap.has(sKey)) {
+        soldStaffMap.set(sKey, {
+          staffFullName: sKey,
+          soldCount: 0,
+          invoicedCount: 0,
+          deliveredCount: 0,
+          revenueVnd: 0,
+        });
+      }
+      const st = soldStaffMap.get(sKey);
+      st.soldCount += qty;
+      if (invInMonth) st.invoicedCount += qty;
+      if (delInMonth) st.deliveredCount += qty;
+      st.revenueVnd += amt;
+    }
+  }
+
+  const soldByModel = [...soldModelMap.values()]
+    .map((m) => ({
+      model: m.model,
+      soldCount: m.soldCount,
+      invoicedCount: m.invoicedCount,
+      deliveredCount: m.deliveredCount,
+      revenueVnd: m.revenueVnd,
+      avgPriceVnd: m.pricedCount > 0 ? Math.round(m.revenueVnd / m.pricedCount) : 0,
+      colorsText:
+        [...m.colorCounts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .map(([c, cnt]) => `${c} (${cnt})`)
+          .join(', ') || '--',
+    }))
+    .sort((a, b) => b.soldCount - a.soldCount || b.revenueVnd - a.revenueVnd || a.model.localeCompare(b.model));
+
+  const soldByStaff = [...soldStaffMap.values()].sort(
+    (a, b) => b.soldCount - a.soldCount || b.revenueVnd - a.revenueVnd || a.staffFullName.localeCompare(b.staffFullName)
+  );
+
+  const monthLabel = vehFormatMonthLabel(targetMonthKey);
+  const dealerName = config?.dealer?.name || 'XDV VinFast S42001';
+  const dateStr = vehFmtDateShort(now);
+
+  const soldZaloLines = [
+    `BÁO CÁO XUẤT HÓA ĐƠN & XUẤT BÁN XE MỚI — ${monthLabel.toUpperCase()} (${dealerName} - ${dateStr})`,
+    `• Tổng xe xuất HĐ / xuất bán tháng: ${soldTotalCount} xe (Xuất HĐ: ${invoicedCount} xe | Đã giao/xuất bán: ${deliveredCount} xe | Hôm nay: ${soldTodayCount} xe)`,
+  ];
+  if (monthRevenueVnd > 0) {
+    soldZaloLines.push(`• Tổng doanh thu tháng: ${vehFmtVndShort(monthRevenueVnd)} (${vehFmtVnd(monthRevenueVnd)})`);
+  }
+  if (soldByModel.length > 0) {
+    soldZaloLines.push('', '1. Theo từng dòng xe:');
+    soldByModel.forEach((m, idx) => {
+      const moneyTxt = m.revenueVnd > 0 ? ` — ${vehFmtVndShort(m.revenueVnd)}` : '';
+      const colorTxt = m.colorsText && m.colorsText !== '--' ? ` [${m.colorsText}]` : '';
+      soldZaloLines.push(
+        `${idx + 1}. ${m.model}: ${m.soldCount} xe (HĐ: ${m.invoicedCount}, Giao: ${m.deliveredCount})${moneyTxt}${colorTxt}`
+      );
+    });
+  } else {
+    soldZaloLines.push('', `Chưa có dữ liệu xe xuất hóa đơn / xuất bán trong ${monthLabel}.`);
+  }
+  if (soldByStaff.length > 0) {
+    soldZaloLines.push('', '2. Theo TVBH / Nhân sự:');
+    soldByStaff.forEach((st, idx) => {
+      const moneyTxt = st.revenueVnd > 0 ? ` — ${vehFmtVndShort(st.revenueVnd)}` : '';
+      soldZaloLines.push(`${idx + 1}. ${st.staffFullName}: ${st.soldCount} xe (HĐ: ${st.invoicedCount}, Giao: ${st.deliveredCount})${moneyTxt}`);
+    });
+  }
+
+  const soldTsvRows = [
+    ['Dòng xe', 'Xuất hóa đơn', 'Đã giao / Xuất bán', 'Tổng xe tháng', 'Tổng doanh thu (VNĐ)', 'Đơn giá TB (VNĐ)', 'Màu sắc'].join('\t'),
+    ...soldByModel.map((m) =>
+      [
+        m.model,
+        m.invoicedCount,
+        m.deliveredCount,
+        m.soldCount,
+        m.revenueVnd > 0 ? Math.round(m.revenueVnd) : '',
+        m.avgPriceVnd > 0 ? Math.round(m.avgPriceVnd) : '',
+        m.colorsText,
+      ].join('\t')
+    ),
+    ['TỔNG CỘNG', invoicedCount, deliveredCount, soldTotalCount, monthRevenueVnd > 0 ? Math.round(monthRevenueVnd) : '', '', ''].join('\t'),
+  ];
+
+  const monthlySales = {
+    monthKey: targetMonthKey,
+    monthLabel,
+    soldTotalCount,
+    invoicedCount,
+    deliveredCount,
+    soldTodayCount,
+    allMonthsSoldCount: allSoldList.reduce((s, x) => s + (x.quantity || 1), 0),
+    totalRevenueVnd: monthRevenueVnd,
+    invoicedRevenueVnd,
+    deliveredRevenueVnd,
+    avgPriceVnd: monthPricedCount > 0 ? Math.round(monthRevenueVnd / monthPricedCount) : 0,
+    byModel: soldByModel,
+    bySalesStaff: soldByStaff,
+    list: monthSoldList,
+    zaloMessage: soldZaloLines.join('\n'),
+    tsvText: soldTsvRows.join('\n'),
+  };
+
+  // Tổng hợp theo từng dòng xe tồn kho / đang đặt (kèm đầy đủ số tiền & đơn giá trung bình)
   const modelMap = new Map();
   const ensureModel = (modelName) => {
     const key = modelName || 'Chưa rõ dòng xe';
@@ -1071,15 +1475,18 @@ export function analyzeVehicleStock(
   // Sắp xếp xe sẵn kho theo số ngày tồn kho giảm dần (xe tồn lâu nổi lên trên)
   inStockList.sort((a, b) => (b.daysInStock ?? -1) - (a.daysInStock ?? -1) || a.model.localeCompare(b.model));
 
-  const dealerName = config?.dealer?.name || 'XDV VinFast S42001';
-  const dateStr = vehFmtDateShort(now);
   const totalMoneyTag = totalValueVnd > 0 ? ` | Tổng giá trị: ${vehFmtVndShort(totalValueVnd)} (${vehFmtVnd(totalValueVnd)})` : '';
   const zaloLines = [
     `BÁO CÁO TỒN KHO XE MỚI (${dealerName} - ${dateStr})`,
     `Tổng xe đang quản lý: ${totalAll} xe (Sẵn kho: ${inStockCount} | Đang đặt/chờ về: ${onOrderCount} | Giữ chỗ: ${reservedCount})${totalMoneyTag}`,
-    '',
-    '1. Chi tiết theo từng dòng xe & số tiền:',
   ];
+  if (soldTotalCount > 0) {
+    const revTag = monthRevenueVnd > 0 ? ` — Doanh thu: ${vehFmtVndShort(monthRevenueVnd)}` : '';
+    zaloLines.push(
+      `Xuất bán ${monthLabel}: ${soldTotalCount} xe (Xuất HĐ: ${invoicedCount} | Đã giao: ${deliveredCount} | Hôm nay: ${soldTodayCount})${revTag}`
+    );
+  }
+  zaloLines.push('', '1. Chi tiết theo từng dòng xe & số tiền:');
   if (byModel.length === 0) {
     zaloLines.push('Chưa đọc được dữ liệu xe mới từ DMS.');
   } else {
@@ -1153,7 +1560,13 @@ export function analyzeVehicleStock(
       totalReceivableVnd,
       totalPaidVnd,
       totalOutstandingVnd,
+      monthSoldCount: soldTotalCount,
+      monthInvoicedCount: invoicedCount,
+      monthDeliveredCount: deliveredCount,
+      monthSoldTodayCount: soldTodayCount,
+      monthSalesRevenueVnd: monthRevenueVnd,
     },
+    monthlySales,
     byModel,
     inStockList,
     onOrderList,
@@ -1165,7 +1578,7 @@ export function analyzeVehicleStock(
 }
 
 /**
- * Chuẩn bị dữ liệu 4 sheet để xuất Excel (SheetJS) khi người dùng bấm Xuất Excel.
+ * Chuẩn bị dữ liệu sheet Excel (SheetJS) gồm Tồn kho + Đặt xe + Công nợ + Xuất hóa đơn / Xuất bán trong tháng.
  */
 export function buildVehicleStockExcelSheets(analysis) {
   if (!analysis) return [];
@@ -1257,6 +1670,49 @@ export function buildVehicleStockExcelSheets(analysis) {
         'Đã thanh toán': r.paidAmount ? Math.round(r.paidAmount) : 0,
         'Còn phải thu/trả': r.outstandingAmount ? Math.round(r.outstandingAmount) : 0,
         'Ghi chú': r.note || '',
+      })),
+    });
+  }
+
+  const ms = analysis.monthlySales;
+  if (ms && (ms.list || []).length > 0) {
+    const msModelRows = (ms.byModel || []).map((m, idx) => ({
+      STT: idx + 1,
+      'Dòng xe': m.model,
+      'Xuất hóa đơn': m.invoicedCount,
+      'Đã giao / Xuất bán': m.deliveredCount,
+      'Tổng xe tháng': m.soldCount,
+      'Tổng doanh thu (VNĐ)': m.revenueVnd ? Math.round(m.revenueVnd) : '',
+      'Đơn giá TB (VNĐ)': m.avgPriceVnd ? Math.round(m.avgPriceVnd) : '',
+      'Màu sắc': m.colorsText,
+    }));
+    msModelRows.push({
+      STT: '',
+      'Dòng xe': `TỔNG CỘNG (${ms.monthLabel})`,
+      'Xuất hóa đơn': ms.invoicedCount,
+      'Đã giao / Xuất bán': ms.deliveredCount,
+      'Tổng xe tháng': ms.soldTotalCount,
+      'Tổng doanh thu (VNĐ)': ms.totalRevenueVnd ? Math.round(ms.totalRevenueVnd) : '',
+      'Đơn giá TB (VNĐ)': '',
+      'Màu sắc': '',
+    });
+    sheets.push({ name: 'XuatBan_Thang_DongXe', rows: msModelRows });
+
+    sheets.push({
+      name: 'ChiTiet_XuatBan_Thang',
+      rows: ms.list.map((x, idx) => ({
+        STT: idx + 1,
+        'Ngày xuất HĐ': vehFmtDateShort(x.invoiceDate) || '--',
+        'Ngày giao / bán': vehFmtDateShort(x.deliveryDate) || '--',
+        'Số hóa đơn': x.invoiceNumber || '--',
+        'Số HĐ / Đơn hàng': x.contractNumber || x.orderNumber || '--',
+        VIN: x.vin || '--',
+        'Dòng xe': x.model,
+        'Màu ngoại thất': x.color,
+        'Số lượng': x.quantity,
+        'Trạng thái': x.statusLabel,
+        'TVBH / Nhân sự': x.salesStaffFullName || '--',
+        'Doanh thu (VNĐ)': x.amount ? Math.round(x.amount) : '',
       })),
     });
   }

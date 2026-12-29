@@ -1012,6 +1012,7 @@ export async function scanVehicleStock(options = {}) {
     customInventoryEndpoint: options.customInventoryEndpoint,
     customOrderEndpoint: options.customOrderEndpoint,
     customReceivableEndpoint: options.customReceivableEndpoint,
+    customSalesInvoiceEndpoint: options.customSalesInvoiceEndpoint,
     onProgress,
   });
 
@@ -1062,6 +1063,12 @@ export async function scanVehicleStock(options = {}) {
     discovery.receivableItems,
     'Đối chiếu công nợ',
     discovery.winningReceivableParams
+  );
+  const salesInvoiceItems = await paginateEndpoint(
+    discovery.winningSalesInvoiceEndpoint,
+    discovery.salesInvoiceItems,
+    'Xuất hóa đơn & Xuất bán xe',
+    discovery.winningSalesInvoiceParams
   );
 
   // Nếu đơn đặt xe (VD: purchase-orders) trả về danh sách có items: [] rỗng chưa có dòng xe chi tiết -> đọc nhẹ detail từng đơn (CHỈ ĐỌC GET)
@@ -1131,24 +1138,32 @@ export async function scanVehicleStock(options = {}) {
     }
   }
 
-  const hasAnyData = inventoryItems.length > 0 || orderItems.length > 0 || receivableItems.length > 0;
+  const hasAnyData =
+    inventoryItems.length > 0 || orderItems.length > 0 || receivableItems.length > 0 || salesInvoiceItems.length > 0;
   const analysis = hasAnyData
-    ? analyzeVehicleStock({ inventoryItems, orderItems, receivableItems }, config, options.now)
+    ? analyzeVehicleStock(
+        { inventoryItems, orderItems, receivableItems, salesInvoiceItems },
+        config,
+        options.now,
+        { salesMonth: options.salesMonth }
+      )
     : null;
 
   onProgress(
     analysis
-      ? `Kho xe mới: tổng ${analysis.summary.totalAll} xe (Sẵn kho ${analysis.summary.inStockCount} • Đang đặt ${analysis.summary.onOrderCount} • Giữ chỗ ${analysis.summary.reservedCount}).`
-      : 'Chưa thấy API Kho xe mới / Xe đang đặt — mở trang Kho xe / Đặt xe / Công nợ trên DMS rồi bấm Quét lại.'
+      ? `Kho xe mới: tổng ${analysis.summary.totalAll} xe (Sẵn kho ${analysis.summary.inStockCount} • Đang đặt ${analysis.summary.onOrderCount}) • Xuất bán ${analysis.monthlySales.monthLabel}: ${analysis.monthlySales.soldTotalCount} xe (HĐ ${analysis.monthlySales.invoicedCount}).`
+      : 'Chưa thấy API Kho xe mới / Xuất bán xe — mở trang Kho xe / Xuất hóa đơn / Đơn đặt xe trên DMS rồi bấm Quét lại.'
   );
 
   return {
     scannedAt: new Date().toISOString(),
     discovery,
     analysis,
+    rawData: { inventoryItems, orderItems, receivableItems, salesInvoiceItems },
     rawInventoryCount: inventoryItems.length,
     rawOrderCount: orderItems.length,
     rawReceivableCount: receivableItems.length,
+    rawSalesInvoiceCount: salesInvoiceItems.length,
     sessionExpired,
     rateLimited,
   };

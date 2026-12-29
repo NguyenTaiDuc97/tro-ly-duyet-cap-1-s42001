@@ -403,3 +403,103 @@ test('vehIsNonVehiclePayload rejects inventory/adjustments, exports, and spare-p
   assert.equal(vehFmtVndShort(1560000000), '1,56 tỷ');
   assert.match(res.analysis.zaloMessage, /Tổng giá trị:/);
 });
+
+test('analyzeVehicleStock & scanVehicleStock track monthly invoiced/delivered vehicles without VIN duplication and reject service WO invoices', async () => {
+  // Chặn nhầm hóa đơn sửa chữa hậu mãi (có workOrderNumber)
+  assert.ok(
+    vehIsNonVehiclePayload([{ workOrderNumber: 'S42001-WO-2612-001', totalAmount: 2500000 }], 'sales_invoice')
+  );
+
+  const now = new Date('2026-12-29T10:00:00');
+  const inventoryItems = [
+    // Xe 1: Đã giao trong tháng 12, trùng VIN với hóa đơn bên dưới -> KHÔNG được đếm trùng!
+    {
+      id: 'inv-sold-1',
+      vin: 'RLLV3000000000101',
+      vehicleModelName: 'VF3',
+      exteriorColorName: 'Vàng',
+      status: 'DELIVERED',
+      actualDeliveryDate: '2026-12-29T08:30:00',
+    },
+    // Xe 2: Đã bán tháng 11 -> KHÔNG tính vào tháng 12
+    {
+      id: 'inv-sold-prev',
+      vin: 'RLLV5000000000102',
+      vehicleModelName: 'VF5',
+      status: 'DELIVERED',
+      actualDeliveryDate: '2026-11-20T10:00:00',
+      retailPrice: 529000000,
+    },
+  ];
+
+  const salesInvoiceItems = [
+    {
+      id: 'si-1',
+      invoiceNumber: 'HD-2026-1201',
+      vin: 'RLLV3000000000101',
+      vehicleModelName: 'VF3',
+      exteriorColorName: 'Vàng',
+      status: 'INVOICED',
+      invoiceDate: '2026-12-28T15:00:00',
+      salesConsultantName: 'Trần Minh Phúc',
+      totalAmount: 299000000,
+    },
+    {
+      id: 'si-2',
+      invoiceNumber: 'HD-2026-1202',
+      vin: 'RLLV6000000000103',
+      vehicleModelName: 'VF6',
+      variantName: 'Plus',
+      exteriorColorName: 'Trắng',
+      status: 'INVOICED',
+      invoiceDate: '2026-12-29T09:15:00',
+      salesConsultantName: 'Nguyễn Hoàng Phúc',
+      totalAmount: 765000000,
+    },
+    // Hóa đơn đã hủy -> bỏ qua
+    {
+      id: 'si-cancel',
+      invoiceNumber: 'HD-2026-1203',
+      vin: 'RLLV7000000000104',
+      vehicleModelName: 'VF7',
+      status: 'CANCELLED',
+      invoiceDate: '2026-12-15T10:00:00',
+      totalAmount: 850000000,
+    },
+  ];
+
+  const res = analyzeVehicleStock(
+    { inventoryItems, orderItems: [], receivableItems: [], salesInvoiceItems },
+    CONFIG,
+    now,
+    { salesMonth: '2026-12' }
+  );
+
+  const ms = res.monthlySales;
+  assert.equal(ms.monthKey, '2026-12');
+  assert.equal(ms.soldTotalCount, 2, '2 xe trong tháng 12 (VF 3 gộp trùng VIN + VF 6 Plus), bỏ xe tháng 11 và hóa đơn hủy');
+  assert.equal(ms.invoicedCount, 2);
+  assert.equal(ms.deliveredCount, 1);
+  assert.equal(ms.soldTodayCount, 2, 'Cả 2 xe đều có giao/xuất HĐ ngày 29/12');
+  assert.equal(ms.allMonthsSoldCount, 3, 'Tính cả xe tháng 11 là 3 xe');
+  assert.equal(ms.totalRevenueVnd, 299000000 + 765000000);
+  assert.equal(ms.byModel.length, 2);
+  assert.equal(ms.bySalesStaff.length, 2);
+  assert.match(ms.zaloMessage, /Trần Minh Phúc/);
+  assert.match(ms.zaloMessage, /Nguyễn Hoàng Phúc/);
+  assert.match(ms.tsvText, /TỔNG CỘNG\t2\t1\t2/);
+
+  const sheets = buildVehicleStockExcelSheets(res);
+  assert.ok(sheets.some((s) => s.name === 'XuatBan_Thang_DongXe'));
+  assert.ok(sheets.some((s) => s.name === 'ChiTiet_XuatBan_Thang'));
+
+  // Kiểm tra chuyển tháng sang 2026-11 không cần gọi lại API
+  const prevMonthRes = analyzeVehicleStock(
+    { inventoryItems, orderItems: [], receivableItems: [], salesInvoiceItems },
+    CONFIG,
+    now,
+    { salesMonth: '2026-11' }
+  );
+  assert.equal(prevMonthRes.monthlySales.soldTotalCount, 1);
+  assert.equal(prevMonthRes.monthlySales.deliveredCount, 1);
+});

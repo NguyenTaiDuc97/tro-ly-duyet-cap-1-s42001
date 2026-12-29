@@ -32,7 +32,12 @@ import {
 } from './scanner.js';
 import { buildMissingWcTsv, buildMissingWcZaloGroups, buildMorningBriefing } from './ops-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
-import { buildVehicleStockExcelSheets, initPassiveSalesApiObserver, vehFmtVndShort } from './vehicle-stock.js';
+import {
+  analyzeVehicleStock,
+  buildVehicleStockExcelSheets,
+  initPassiveSalesApiObserver,
+  vehFmtVndShort,
+} from './vehicle-stock.js';
 import { buildRsaMissingWtExcelSheets, initPassiveRsaApiObserver } from './rsa-control.js';
 import { dumpSample } from './dump-sample.js';
 import {
@@ -196,6 +201,16 @@ export function mountLevel1Assistant(CONFIG) {
       ? ''
       : String(saved.vehOrderEndpoint || CONFIG?.vehicleStock?.customOrderEndpoint || ''),
     vehReceivableEndpoint: String(saved.vehReceivableEndpoint || CONFIG?.vehicleStock?.customReceivableEndpoint || ''),
+    vehSalesInvoiceEndpoint: /^(exports|inventory\/adjustments)(\/|$)/i.test(
+      String(saved.vehSalesInvoiceEndpoint || '').trim()
+    )
+      ? ''
+      : String(saved.vehSalesInvoiceEndpoint || CONFIG?.vehicleStock?.customSalesInvoiceEndpoint || ''),
+    vehSalesMonth: (() => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    })(),
+    vehSoldFilter: 'ALL',
     vehScan: null,
     vehSubTab: 'models',
     vehModelFilter: 'ALL',
@@ -262,6 +277,7 @@ export function mountLevel1Assistant(CONFIG) {
       if (state.vehInventoryEndpoint) cloned.vehicleStock.customInventoryEndpoint = state.vehInventoryEndpoint;
       if (state.vehOrderEndpoint) cloned.vehicleStock.customOrderEndpoint = state.vehOrderEndpoint;
       if (state.vehReceivableEndpoint) cloned.vehicleStock.customReceivableEndpoint = state.vehReceivableEndpoint;
+      if (state.vehSalesInvoiceEndpoint) cloned.vehicleStock.customSalesInvoiceEndpoint = state.vehSalesInvoiceEndpoint;
     }
     if (cloned.rsaControl) {
       if (state.rsaEndpoint) cloned.rsaControl.customRsaEndpoint = state.rsaEndpoint;
@@ -305,6 +321,7 @@ export function mountLevel1Assistant(CONFIG) {
       vehInventoryEndpoint: state.vehInventoryEndpoint,
       vehOrderEndpoint: state.vehOrderEndpoint,
       vehReceivableEndpoint: state.vehReceivableEndpoint,
+      vehSalesInvoiceEndpoint: state.vehSalesInvoiceEndpoint,
       rsaEndpoint: state.rsaEndpoint,
       rsaOnlyCompleted: state.rsaOnlyCompleted,
       rsaLookbackDays: state.rsaLookbackDays,
@@ -563,8 +580,8 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.0</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • RSA chưa úp WT • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.1</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • RSA chưa úp WT • Bán xe &amp; Xuất HĐ tháng • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
@@ -580,7 +597,7 @@ export function mountLevel1Assistant(CONFIG) {
           <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
           <button class="s42-tab" data-tab="rsa" type="button">🚨 RSA→WT (<span id="s42-cnt-rsa-tab">0</span>)</button>
           <button class="s42-tab" data-tab="revenue" type="button">💰 Doanh thu</button>
-          <button class="s42-tab" data-tab="vehicles" type="button">🚗 Kho xe mới (<span id="s42-cnt-vehicles">0</span>)</button>
+          <button class="s42-tab" data-tab="vehicles" type="button">🚗 Bán xe &amp; Kho (<span id="s42-cnt-vehicles">0</span>)</button>
           <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
           <button class="s42-tab" data-tab="wc" type="button">🛠️ WC (<span id="s42-cnt-wc">0</span>)</button>
           <button class="s42-tab" data-tab="wt" type="button">🚛 WT (<span id="s42-cnt-wt">0</span>)</button>
@@ -2351,32 +2368,52 @@ export function mountLevel1Assistant(CONFIG) {
     const activeEps = [
       disc?.winningInventoryEndpoint ? `Tồn kho: <code>${esc(disc.winningInventoryEndpoint)}</code>` : '',
       disc?.winningOrderEndpoint ? `Đặt xe: <code>${esc(disc.winningOrderEndpoint)}</code>` : '',
+      disc?.winningSalesInvoiceEndpoint ? `Xuất HĐ/Bán: <code>${esc(disc.winningSalesInvoiceEndpoint)}</code>` : '',
       disc?.winningReceivableEndpoint ? `Công nợ: <code>${esc(disc.winningReceivableEndpoint)}</code>` : '',
     ].filter(Boolean);
+
+    const ms = analysis?.monthlySales || {
+      monthKey: state.vehSalesMonth,
+      monthLabel: state.vehSalesMonth,
+      soldTotalCount: 0,
+      invoicedCount: 0,
+      deliveredCount: 0,
+      soldTodayCount: 0,
+      allMonthsSoldCount: 0,
+      totalRevenueVnd: 0,
+      byModel: [],
+      bySalesStaff: [],
+      list: [],
+      zaloMessage: '',
+      tsvText: '',
+    };
 
     let noticeHtml = '';
     if (vs?.sessionExpired) {
       noticeHtml = `<div class="s42-card" style="background:#fef2f2;border-color:#dc2626;font-size:12.5px;">⚠️ Phiên đăng nhập DMS hết hạn (HTTP 401). Anh tải lại trang DMS rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nha.</div>`;
     } else if (vs?.rateLimited) {
       noticeHtml = `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">⚠️ DMS có tạm giới hạn tốc độ (HTTP 429) — bảng bên dưới vẫn giữ phần dữ liệu đã đọc được. Chờ 15–20 giây rồi quét lại nếu cần.</div>`;
-    } else if (vs && (!analysis || (!disc?.winningInventoryEndpoint && !disc?.winningOrderEndpoint))) {
+    } else if (
+      vs &&
+      (!analysis || (!disc?.winningInventoryEndpoint && !disc?.winningOrderEndpoint && !disc?.winningSalesInvoiceEndpoint))
+    ) {
       const curPath = disc?.diagnosticJson?.currentPagePath || window.location.pathname || '';
       const isAftersalesPage = /aftersales/i.test(curPath);
       noticeHtml = `
         <div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">
-          <strong>🔎 Chưa bắt được API Kho xe mới / Xe đang đặt trên trang hiện tại</strong>
+          <strong>🔎 Chưa bắt được API Kho xe mới / Xuất hóa đơn / Xe đang đặt trên trang hiện tại</strong>
           <div style="margin-top:4px;color:#475569;line-height:1.5;">
             Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${isAftersalesPage ? ' <strong style="color:#b91c1c;">(đang ở mục Hậu mãi, chưa vào mục Kinh doanh!)</strong>' : ''}<br/>
-            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Đơn đặt hàng ô tô</strong> (<code>/dealer/sales/purchase-orders/car</code>) hoặc <strong>Tồn kho xe mới</strong> trên DMS, chờ bảng danh sách xe hiện ra.<br/>
-            2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe mới</strong>.<br/>
+            1. Anh mở đúng menu <strong>Kinh doanh / Bán hàng → Hóa đơn / Hợp đồng / Giao xe</strong> hoặc <strong>Đơn đặt hàng ô tô / Tồn kho xe mới</strong> trên DMS, chờ bảng danh sách hiện ra.<br/>
+            2. Đứng ngay tại trang đó, mở Trợ lý rồi bấm <strong>🔄 Quét Kho xe &amp; Xuất bán</strong>.<br/>
             3. Nếu bảng vẫn chưa đủ, bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> (đã ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
           </div>
         </div>
       `;
-    } else if (vs && analysis && !disc?.winningInventoryEndpoint && disc?.winningOrderEndpoint) {
+    } else if (vs && analysis && !disc?.winningSalesInvoiceEndpoint && ms.allMonthsSoldCount === 0) {
       noticeHtml = `
         <div class="s42-card" style="background:#eff6ff;border-color:#93c5fd;font-size:12px;color:#1e3a8a;">
-          ℹ️ Đã đọc dữ liệu <strong>Xe đang đặt</strong> từ <code>${esc(disc.winningOrderEndpoint)}</code>. Để hiện thêm <strong>Xe sẵn tại kho</strong>, anh mở thêm màn hình <strong>Kho xe mới / Tồn kho</strong> bên Kinh doanh rồi bấm <strong>🔄 Quét Kho xe mới</strong> lại nhé!
+          ℹ️ Để hiện số liệu <strong>Xuất hóa đơn / Xuất bán xe trong tháng</strong>, anh mở thêm màn hình <strong>Hóa đơn bán xe / Hợp đồng / Giao xe</strong> bên Kinh doanh chờ bảng tải ra, rồi bấm <strong>🔄 Quét lại</strong> (hoặc bấm <strong>🛠️ Copy chẩn đoán API Xe mới</strong> gửi em map thẳng đường dẫn API nhé!).
         </div>
       `;
     }
@@ -2384,6 +2421,12 @@ export function mountLevel1Assistant(CONFIG) {
     const kpiHtml = analysis
       ? `
         <div class="s42-kpi-grid">
+          <div class="s42-kpi" style="border-left:4px solid #059669;background:#f0fdf4;">
+            <div class="s42-kpi-label">🧾 Xuất bán ${esc(ms.monthLabel)}</div>
+            <div class="s42-kpi-val" style="color:#047857;">${ms.soldTotalCount} <span style="font-size:13px;color:#64748b;">xe</span></div>
+            <div style="font-size:12px;font-weight:700;color:#065f46;">${ms.totalRevenueVnd > 0 ? `💰 ${esc(vehFmtVndShort(ms.totalRevenueVnd))}` : `HĐ: ${ms.invoicedCount} • Giao: ${ms.deliveredCount}`}</div>
+            <div style="font-size:11px;color:#334155;">HĐ: <strong>${ms.invoicedCount}</strong> • Giao: <strong>${ms.deliveredCount}</strong> • Hôm nay: <strong>${ms.soldTodayCount}</strong></div>
+          </div>
           <div class="s42-kpi" style="border-left:4px solid #1464f4;">
             <div class="s42-kpi-label">🚗 Tổng xe mới &amp; đang đặt</div>
             <div class="s42-kpi-val" style="color:#1464f4;">${summary.totalAll} <span style="font-size:13px;color:#64748b;">xe</span></div>
@@ -2423,6 +2466,7 @@ export function mountLevel1Assistant(CONFIG) {
     let bodyContent = '';
     if (analysis) {
       const subTabs = [
+        { id: 'sold_month', label: `🧾 Xuất bán ${ms.monthLabel} (${ms.soldTotalCount})` },
         { id: 'models', label: `📊 Theo dòng xe (${analysis.byModel.length})` },
         { id: 'on_order', label: `🚚 Xe đang đặt (${summary.onOrderCount})` },
         { id: 'in_stock', label: `🏢 Sẵn tại kho (${summary.inStockCount})` },
@@ -2463,7 +2507,201 @@ export function mountLevel1Assistant(CONFIG) {
           : '';
 
       let subHtml = '';
-      if (state.vehSubTab === 'models') {
+      if (state.vehSubTab === 'sold_month') {
+        const monthChoices = [];
+        const baseNow = new Date();
+        for (let i = 0; i < 6; i += 1) {
+          const dt = new Date(baseNow.getFullYear(), baseNow.getMonth() - i, 1);
+          const mk = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+          monthChoices.push({ key: mk, label: `Tháng ${dt.getMonth() + 1}/${dt.getFullYear()}` });
+        }
+        if (!monthChoices.some((m) => m.key === state.vehSalesMonth)) {
+          monthChoices.unshift({ key: state.vehSalesMonth, label: ms.monthLabel });
+        }
+
+        const soldFiltered = (ms.list || []).filter((x) => {
+          if (state.vehSoldFilter === 'INVOICED' && !x.isInvoiced) return false;
+          if (state.vehSoldFilter === 'DELIVERED' && !x.isDelivered) return false;
+          if (q) {
+            const hay = `${x.model} ${x.color} ${x.vin} ${x.invoiceNumber} ${x.contractNumber} ${x.orderNumber} ${x.salesStaffFullName} ${x.statusLabel}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+        const soldFilteredQty = soldFiltered.reduce((sum, x) => sum + (x.quantity || 1), 0);
+        const soldFilteredRev = soldFiltered.reduce((sum, x) => sum + (x.amount || 0), 0);
+
+        subHtml = `
+          <div class="s42-card" style="border-color:#6ee7b7;background:#f0fdf4;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <strong style="font-size:13px;color:#065f46;">🧾 Kiểm tra Xuất hóa đơn &amp; Xuất bán xe — ${esc(ms.monthLabel)}</strong>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <select id="s42-veh-sales-month" class="s42-input" style="padding:4px 8px;font-size:12px;">
+                  ${monthChoices
+                    .map((mc) => `<option value="${esc(mc.key)}" ${state.vehSalesMonth === mc.key ? 'selected' : ''}>${esc(mc.label)}</option>`)
+                    .join('')}
+                </select>
+                <button class="s42-btn" id="s42-btn-copy-veh-sold-tsv" type="button" style="padding:4px 8px;font-size:12px;">📋 Copy TSV xuất bán</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px;color:#0f172a;">
+              <span>Tổng tháng: <strong style="color:#047857;">${ms.soldTotalCount} xe</strong></span>
+              <span>Xuất hóa đơn: <strong style="color:#1464f4;">${ms.invoicedCount} xe</strong></span>
+              <span>Đã giao / Xuất bán: <strong style="color:#0d8a55;">${ms.deliveredCount} xe</strong></span>
+              <span>Hôm nay: <strong style="color:#d97706;">${ms.soldTodayCount} xe</strong></span>
+              ${ms.totalRevenueVnd > 0 ? `<span>Doanh thu tháng: <strong style="color:#047857;">${fmtVnd(ms.totalRevenueVnd)}</strong> (${esc(vehFmtVndShort(ms.totalRevenueVnd))})</span>` : ''}
+            </div>
+          </div>
+
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">📊 Xuất hóa đơn / Xuất bán ${esc(ms.monthLabel)} theo từng Dòng xe</strong>
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>Dòng xe</th>
+                    <th style="text-align:right;">Xuất HĐ</th>
+                    <th style="text-align:right;">Đã giao / Bán</th>
+                    <th style="text-align:right;">Tổng xe</th>
+                    <th style="text-align:right;">Tổng doanh thu</th>
+                    <th style="text-align:right;">Đơn giá TB</th>
+                    <th>Màu sắc</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    (ms.byModel || [])
+                      .map(
+                        (m) => `<tr>
+                          <td><strong>${esc(m.model)}</strong></td>
+                          <td style="text-align:right;color:#1464f4;font-weight:700;">${m.invoicedCount}</td>
+                          <td style="text-align:right;color:#0d8a55;font-weight:700;">${m.deliveredCount}</td>
+                          <td style="text-align:right;"><span class="s42-pill green">${m.soldCount}</span></td>
+                          <td style="text-align:right;font-weight:700;white-space:nowrap;">${m.revenueVnd > 0 ? `${fmtVnd(m.revenueVnd)}<div style="font-size:10.5px;color:#047857;">${esc(vehFmtVndShort(m.revenueVnd))}</div>` : '<span style="color:#94a3b8;">--</span>'}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">${m.avgPriceVnd > 0 ? fmtVnd(m.avgPriceVnd) : '<span style="color:#94a3b8;">--</span>'}</td>
+                          <td style="font-size:11.5px;">${esc(m.colorsText)}</td>
+                        </tr>`
+                      )
+                      .join('') || `<tr><td colspan="7">Chưa có dữ liệu xe xuất hóa đơn / xuất bán trong ${esc(ms.monthLabel)}.</td></tr>`
+                  }
+                  ${
+                    (ms.byModel || []).length > 0
+                      ? `<tr style="background:#f1f5f9;font-weight:700;">
+                          <td>TỔNG CỘNG</td>
+                          <td style="text-align:right;color:#1464f4;">${ms.invoicedCount}</td>
+                          <td style="text-align:right;color:#0d8a55;">${ms.deliveredCount}</td>
+                          <td style="text-align:right;">${ms.soldTotalCount}</td>
+                          <td style="text-align:right;color:#047857;white-space:nowrap;">${ms.totalRevenueVnd > 0 ? `${fmtVnd(ms.totalRevenueVnd)}<div style="font-size:10.5px;">${esc(vehFmtVndShort(ms.totalRevenueVnd))}</div>` : '--'}</td>
+                          <td></td>
+                          <td></td>
+                        </tr>`
+                      : ''
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          ${
+            (ms.bySalesStaff || []).length > 0
+              ? `<div class="s42-card">
+                  <strong style="font-size:13px;display:block;margin-bottom:6px;">👤 Theo TVBH / Nhân sự bán hàng (${esc(ms.monthLabel)})</strong>
+                  <div class="s42-table-wrap">
+                    <table class="s42-table">
+                      <thead>
+                        <tr>
+                          <th>Họ tên đầy đủ</th>
+                          <th style="text-align:right;">Xuất HĐ</th>
+                          <th style="text-align:right;">Đã giao / Bán</th>
+                          <th style="text-align:right;">Tổng xe</th>
+                          <th style="text-align:right;">Doanh thu</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${ms.bySalesStaff
+                          .map(
+                            (st) => `<tr>
+                              <td><strong>${esc(st.staffFullName)}</strong></td>
+                              <td style="text-align:right;color:#1464f4;">${st.invoicedCount}</td>
+                              <td style="text-align:right;color:#0d8a55;">${st.deliveredCount}</td>
+                              <td style="text-align:right;"><span class="s42-pill green">${st.soldCount}</span></td>
+                              <td style="text-align:right;font-weight:700;white-space:nowrap;">${st.revenueVnd > 0 ? fmtVnd(st.revenueVnd) : '--'}</td>
+                            </tr>`
+                          )
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>`
+              : ''
+          }
+
+          <div class="s42-card">
+            <strong style="font-size:13px;display:block;margin-bottom:6px;">
+              📋 Chi tiết xe xuất hóa đơn / xuất bán ${esc(ms.monthLabel)} (${soldFilteredQty} xe${soldFilteredRev > 0 ? ` • 💰 ${esc(vehFmtVndShort(soldFilteredRev))}` : ''})
+            </strong>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+              <button class="s42-btn s42-veh-sold-filter ${state.vehSoldFilter === 'ALL' ? 'primary' : ''}" data-sfilter="ALL" type="button" style="font-size:12px;padding:4px 9px;">Tất cả (${ms.soldTotalCount})</button>
+              <button class="s42-btn s42-veh-sold-filter ${state.vehSoldFilter === 'INVOICED' ? 'primary' : ''}" data-sfilter="INVOICED" type="button" style="font-size:12px;padding:4px 9px;">🧾 Đã xuất HĐ (${ms.invoicedCount})</button>
+              <button class="s42-btn s42-veh-sold-filter ${state.vehSoldFilter === 'DELIVERED' ? 'primary' : ''}" data-sfilter="DELIVERED" type="button" style="font-size:12px;padding:4px 9px;">🤝 Đã giao / Xuất bán (${ms.deliveredCount})</button>
+              <input id="s42-veh-search" class="s42-input" type="text" value="${esc(state.vehSearchQuery)}" placeholder="Tìm VIN, số HĐ, dòng xe, TVBH..." style="padding:4px 8px;font-size:12px;min-width:160px;flex:1;" />
+            </div>
+            <div class="s42-table-wrap">
+              <table class="s42-table">
+                <thead>
+                  <tr>
+                    <th>Ngày HĐ / Giao</th>
+                    <th>Số HĐ / Hợp đồng</th>
+                    <th>VIN &amp; Dòng xe</th>
+                    <th>Trạng thái</th>
+                    <th>TVBH</th>
+                    <th style="text-align:right;">Số tiền (VNĐ)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    soldFiltered
+                      .map(
+                        (x) => `<tr>
+                          <td style="font-size:11.5px;white-space:nowrap;">
+                            ${x.invoiceDate ? `<div>HĐ: <strong>${fmtDate(x.invoiceDate)}</strong></div>` : ''}
+                            ${x.deliveryDate ? `<div style="color:#0d8a55;">Giao: ${fmtDate(x.deliveryDate)}</div>` : ''}
+                            ${!x.invoiceDate && !x.deliveryDate ? fmtDate(x.saleEventDate) : ''}
+                          </td>
+                          <td style="font-size:11.5px;">
+                            ${x.invoiceNumber ? `<code>${esc(x.invoiceNumber)}</code>` : ''}
+                            ${x.contractNumber || x.orderNumber ? `<div style="font-size:10.5px;color:#64748b;">${esc(x.contractNumber || x.orderNumber)}</div>` : !x.invoiceNumber ? '--' : ''}
+                          </td>
+                          <td>
+                            <strong>${esc(x.model)}</strong> <span style="font-size:11px;color:#475569;">(${esc(x.color)})</span>
+                            ${x.vin ? `<div style="font-size:10.5px;color:#64748b;"><code>${esc(x.vin)}</code></div>` : ''}
+                          </td>
+                          <td>
+                            ${x.isInvoiced ? `<span class="s42-pill blue">🧾 Xuất HĐ</span> ` : ''}
+                            ${x.isDelivered ? `<span class="s42-pill green">🤝 Đã giao</span>` : !x.isInvoiced ? `<span class="s42-pill green">${esc(x.statusLabel)}</span>` : ''}
+                          </td>
+                          <td style="font-size:11.5px;">${esc(x.salesStaffFullName || '--')}</td>
+                          <td style="text-align:right;font-size:11.5px;white-space:nowrap;">
+                            ${x.amount > 0 ? `<strong style="color:#047857;">${fmtVnd(x.amount)}</strong>` : '<span style="color:#94a3b8;">--</span>'}
+                          </td>
+                        </tr>`
+                      )
+                      .join('') || `<tr><td colspan="6">Không có xe xuất hóa đơn / xuất bán khớp bộ lọc trong ${esc(ms.monthLabel)}.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="s42-card" style="background:#f8fafc;border-color:#6ee7b7;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+              <strong style="font-size:13px;">💬 Báo cáo nhanh Xuất HĐ &amp; Xuất bán ${esc(ms.monthLabel)} (gửi Zalo)</strong>
+              <button class="s42-btn primary s42-copy-inline" data-ta="s42-veh-sold-zalo" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy Zalo</button>
+            </div>
+            <textarea id="s42-veh-sold-zalo" class="s42-zalo-box" rows="6">${esc(ms.zaloMessage)}</textarea>
+          </div>
+        `;
+      } else if (state.vehSubTab === 'models') {
         subHtml = `
           <div class="s42-card">
             <strong style="font-size:13px;display:block;margin-bottom:4px;">📊 Tổng hợp Số lượng &amp; Số tiền theo từng Dòng xe</strong>
@@ -2680,12 +2918,12 @@ export function mountLevel1Assistant(CONFIG) {
 
     return `
       <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
-        <strong style="font-size:13.5px;display:block;margin-bottom:4px;">🚗 Tổng tồn kho xe mới, Dòng xe, Xe đang đặt &amp; Công nợ bán hàng</strong>
+        <strong style="font-size:13.5px;display:block;margin-bottom:4px;">🚗 Bán xe mới: Xuất hóa đơn / Xuất bán tháng, Tồn kho, Dòng xe &amp; Xe đang đặt</strong>
         <div style="font-size:12px;color:#475569;margin-bottom:8px;">
-          Hỗ trợ trực tiếp trang <code>dealer/sales/receivable-reconciliations</code> và các màn hình Bán hàng / Kho xe mới trên DMS (100% CHỈ ĐỌC GET).
+          Hỗ trợ kiểm tra số xe xuất hóa đơn / xuất bán trong tháng, tổng tồn kho, xe đang đặt &amp; công nợ bán hàng trên DMS (100% CHỈ ĐỌC GET).
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <button class="s42-btn primary" id="s42-btn-scan-vehicles" type="button" ${state.isScanningVehicles ? 'disabled' : ''}>🔄 Quét Kho xe mới</button>
+          <button class="s42-btn primary" id="s42-btn-scan-vehicles" type="button" ${state.isScanningVehicles ? 'disabled' : ''}>🔄 Quét Kho xe &amp; Xuất bán</button>
           <button class="s42-btn" id="s42-btn-copy-veh-tsv" type="button" ${analysis ? '' : 'disabled'}>📋 Copy bảng (TSV)</button>
           <button class="s42-btn" id="s42-btn-export-veh-xlsx" type="button" ${analysis ? '' : 'disabled'}>📥 Xuất Excel</button>
           <button class="s42-btn" id="s42-btn-copy-veh-diag" type="button" ${state.lastVehDiagJson ? '' : 'disabled'}>🛠️ Copy chẩn đoán API Xe mới</button>
@@ -2699,16 +2937,20 @@ export function mountLevel1Assistant(CONFIG) {
           <summary style="cursor:pointer;color:#475569;">⚙️ Tùy chỉnh đường dẫn API Bán hàng / Kho xe (nếu muốn nhập tay)</summary>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:6px;">
             <div>
+              <label style="display:block;font-size:11px;font-weight:700;">Endpoint Xuất HĐ / Xuất bán xe</label>
+              <input id="s42-veh-ep-sold" class="s42-input" type="text" value="${esc(state.vehSalesInvoiceEndpoint)}" placeholder="vd: sales/invoices hoặc sales/deliveries" style="width:100%;padding:5px;" />
+            </div>
+            <div>
               <label style="display:block;font-size:11px;font-weight:700;">Endpoint Tồn kho xe mới</label>
               <input id="s42-veh-ep-inv" class="s42-input" type="text" value="${esc(state.vehInventoryEndpoint)}" placeholder="vd: sales/vehicle-inventory" style="width:100%;padding:5px;" />
             </div>
             <div>
               <label style="display:block;font-size:11px;font-weight:700;">Endpoint Xe đang đặt</label>
-              <input id="s42-veh-ep-ord" class="s42-input" type="text" value="${esc(state.vehOrderEndpoint)}" placeholder="vd: sales/vehicle-orders" style="width:100%;padding:5px;" />
+              <input id="s42-veh-ep-ord" class="s42-input" type="text" value="${esc(state.vehOrderEndpoint)}" placeholder="vd: purchase-orders" style="width:100%;padding:5px;" />
             </div>
             <div>
               <label style="display:block;font-size:11px;font-weight:700;">Endpoint Đối chiếu công nợ</label>
-              <input id="s42-veh-ep-rec" class="s42-input" type="text" value="${esc(state.vehReceivableEndpoint)}" placeholder="vd: sales/receivable-reconciliations" style="width:100%;padding:5px;" />
+              <input id="s42-veh-ep-rec" class="s42-input" type="text" value="${esc(state.vehReceivableEndpoint)}" placeholder="vd: receivable-reconciliations" style="width:100%;padding:5px;" />
             </div>
           </div>
         </details>
@@ -4063,6 +4305,39 @@ export function mountLevel1Assistant(CONFIG) {
       });
     }
 
+    const vehSalesMonthSel = bodyEl.querySelector('#s42-veh-sales-month');
+    if (vehSalesMonthSel) {
+      vehSalesMonthSel.addEventListener('change', () => {
+        state.vehSalesMonth = vehSalesMonthSel.value || state.vehSalesMonth;
+        if (state.vehScan?.rawData) {
+          state.vehScan.analysis = analyzeVehicleStock(
+            state.vehScan.rawData,
+            getEffectiveConfig(),
+            new Date(),
+            { salesMonth: state.vehSalesMonth }
+          );
+        }
+        renderActiveTab();
+      });
+    }
+
+    bodyEl.querySelectorAll('.s42-veh-sold-filter').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.vehSoldFilter = btn.getAttribute('data-sfilter') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    const copyVehSoldTsvBtn = bodyEl.querySelector('#s42-btn-copy-veh-sold-tsv');
+    if (copyVehSoldTsvBtn) {
+      copyVehSoldTsvBtn.addEventListener('click', async () => {
+        const ms = state.vehScan?.analysis?.monthlySales;
+        if (!ms) return toast('Chưa có dữ liệu xuất bán tháng để copy.');
+        await copyClipboard(ms.tsvText);
+        toast(`Đã copy bảng TSV Xuất bán ${ms.monthLabel} (${ms.soldTotalCount} xe)!`);
+      });
+    }
+
     const vehModelFilterSel = bodyEl.querySelector('#s42-veh-model-filter');
     if (vehModelFilterSel) {
       vehModelFilterSel.addEventListener('change', () => {
@@ -4100,18 +4375,22 @@ export function mountLevel1Assistant(CONFIG) {
         const rawInvEp = bodyEl.querySelector('#s42-veh-ep-inv')?.value.trim() ?? state.vehInventoryEndpoint;
         const rawOrdEp = bodyEl.querySelector('#s42-veh-ep-ord')?.value.trim() ?? state.vehOrderEndpoint;
         const recEp = bodyEl.querySelector('#s42-veh-ep-rec')?.value.trim() ?? state.vehReceivableEndpoint;
+        const rawSoldEp = bodyEl.querySelector('#s42-veh-ep-sold')?.value.trim() ?? state.vehSalesInvoiceEndpoint;
         state.vehInventoryEndpoint = badEp.test(rawInvEp) ? '' : rawInvEp;
         state.vehOrderEndpoint = badEp.test(rawOrdEp) ? '' : rawOrdEp;
         state.vehReceivableEndpoint = recEp;
+        state.vehSalesInvoiceEndpoint = badEp.test(rawSoldEp) ? '' : rawSoldEp;
         state.isScanningVehicles = true;
         scanVehBtn.disabled = true;
-        statusEl.textContent = 'Đang dò & quét Tổng tồn kho xe mới, Xe đang đặt & Công nợ bán hàng...';
+        statusEl.textContent = 'Đang dò & quét Tồn kho xe mới, Xe đang đặt, Xuất hóa đơn/Xuất bán tháng & Công nợ...';
         try {
           const vRes = await scanVehicleStock({
             config: getEffectiveConfig(),
             customInventoryEndpoint: state.vehInventoryEndpoint,
             customOrderEndpoint: state.vehOrderEndpoint,
             customReceivableEndpoint: state.vehReceivableEndpoint,
+            customSalesInvoiceEndpoint: state.vehSalesInvoiceEndpoint,
+            salesMonth: state.vehSalesMonth,
             onProgress: (m) => {
               statusEl.textContent = m;
             },
@@ -4127,23 +4406,31 @@ export function mountLevel1Assistant(CONFIG) {
           if (vRes.discovery?.winningReceivableEndpoint) {
             state.vehReceivableEndpoint = vRes.discovery.winningReceivableEndpoint;
           }
+          if (vRes.discovery?.winningSalesInvoiceEndpoint) {
+            state.vehSalesInvoiceEndpoint = vRes.discovery.winningSalesInvoiceEndpoint;
+          }
+          if (vRes.analysis && vRes.analysis.summary.totalAll === 0 && vRes.analysis.monthlySales?.soldTotalCount > 0) {
+            state.vehSubTab = 'sold_month';
+          }
           persistState();
           if (vRes.sessionExpired) {
             statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
             toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
           } else if (vRes.analysis) {
             const s = vRes.analysis.summary;
-            const moneyTxt = s.totalValueVnd > 0 ? ` • Tổng tiền ${vehFmtVndShort(s.totalValueVnd)}` : '';
-            statusEl.textContent = `Kho xe mới: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount} • Giữ chỗ ${s.reservedCount} • ${s.modelCount} dòng xe${moneyTxt}).`;
-            toast(`Quét xong: Tổng ${s.totalAll} xe${moneyTxt}!`);
+            const ms = vRes.analysis.monthlySales;
+            const moneyTxt = s.totalValueVnd > 0 ? ` • Kho ${vehFmtVndShort(s.totalValueVnd)}` : '';
+            const soldTxt = ms ? ` • Xuất bán ${ms.monthLabel}: ${ms.soldTotalCount} xe (HĐ ${ms.invoicedCount})` : '';
+            statusEl.textContent = `Bán xe & Kho: Tổng ${s.totalAll} xe (Sẵn kho ${s.inStockCount} • Đang đặt ${s.onOrderCount}${moneyTxt})${soldTxt}.`;
+            toast(`Quét xong: Kho ${s.totalAll} xe • Xuất bán ${ms?.monthLabel || ''}: ${ms?.soldTotalCount || 0} xe!`);
           } else {
-            statusEl.textContent = 'Chưa thấy API Kho xe mới — hãy mở trang Kho xe / Đặt xe / Đối chiếu công nợ trên DMS rồi bấm Quét lại.';
-            toast('Hãy mở trang Kho xe / Đặt xe trên DMS rồi bấm Quét lại, hoặc Copy chẩn đoán API gửi em nha!');
+            statusEl.textContent = 'Chưa thấy API Bán xe / Xuất HĐ / Kho xe — hãy mở trang Hóa đơn / Hợp đồng / Kho xe trên DMS rồi bấm Quét lại.';
+            toast('Hãy mở trang Hóa đơn / Hợp đồng / Kho xe trên DMS rồi bấm Quét lại, hoặc Copy chẩn đoán API gửi em nha!');
           }
           renderActiveTab();
         } catch (err) {
-          statusEl.textContent = 'Lỗi quét Kho xe mới: ' + err.message;
-          toast('Lỗi quét Kho xe mới: ' + err.message);
+          statusEl.textContent = 'Lỗi quét Kho xe & Xuất bán: ' + err.message;
+          toast('Lỗi quét Kho xe & Xuất bán: ' + err.message);
         } finally {
           state.isScanningVehicles = false;
           const refreshedBtn = bodyEl.querySelector('#s42-btn-scan-vehicles');
