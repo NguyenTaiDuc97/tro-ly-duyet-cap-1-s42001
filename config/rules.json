@@ -346,5 +346,28 @@
       "dealer/sales/receivable-reconciliations",
       "finance/receivable-reconciliations"
     ]
+  },
+  "rsaControl": {
+    "customRsaEndpoint": "",
+    "maxPages": 12,
+    "wtMaxPages": 15,
+    "agingRedDays": 5,
+    "draftRedDays": 2,
+    "lookbackDays": 60,
+    "onlyCompletedRsa": true,
+    "rsaPageUrl": "https://dealer-portal.vinfast.com/dealer/aftersales/rsa#rsaCreatedDatePreset=ALL&rsaDatePreset=ALL&rsaLimit=20&rsaPage=1",
+    "candidateRsaEndpoints": [
+      "rsa",
+      "rsa/requests",
+      "rsa-requests",
+      "rsa/cases",
+      "rsa-cases",
+      "aftersales/rsa",
+      "warranty/rsa",
+      "roadside-assistance",
+      "roadside-assistances",
+      "rescue-requests",
+      "towing-requests"
+    ]
   }
 }

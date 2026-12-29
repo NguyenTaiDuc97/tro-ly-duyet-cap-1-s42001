@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         S42001 – Trợ lý Kiểm soát DMS & Duyệt cấp 1 (WC • WT • Phụ tùng VOR • WO • KPI)
 // @namespace    https://github.com/NguyenTaiDuc97/tro-ly-duyet-cap-1-s42001
-// @version      1.7.3
-// @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Tổng tồn kho xe mới & xe đang đặt, dò WO hạng mục W đã quyết toán chưa úp WC, Báo cáo Doanh thu hàng ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng VOR, săn WCS, kho WC-13 & KPI CVDV.
+// @version      1.8.0
+// @description  Trợ lý vận hành DMS toàn diện (CHỈ ĐỌC GET): Rà soát RSA cứu hộ chưa úp WT (mở/nháp/trả về), Tổng tồn kho xe mới & xe đang đặt, dò WO hạng mục W đã quyết toán chưa úp WC, Báo cáo Doanh thu hàng ngày, duyệt cấp 1 WC/WT, tự soi giống Cấp 2 trả về, kiểm soát đặt hàng Phụ tùng VOR, săn WCS, kho WC-13 & KPI CVDV.
 // @author       XDV VinFast Huy Tiến Dũng Sa Đéc (S42001)
 // @match        https://dealer-portal.vinfast.com/*
 // @grant        GM_xmlhttpRequest
@@ -361,6 +361,29 @@ const CONFIG = {
       "sales/reconciliations",
       "dealer/sales/receivable-reconciliations",
       "finance/receivable-reconciliations"
+    ]
+  },
+  "rsaControl": {
+    "customRsaEndpoint": "",
+    "maxPages": 12,
+    "wtMaxPages": 15,
+    "agingRedDays": 5,
+    "draftRedDays": 2,
+    "lookbackDays": 60,
+    "onlyCompletedRsa": true,
+    "rsaPageUrl": "https://dealer-portal.vinfast.com/dealer/aftersales/rsa#rsaCreatedDatePreset=ALL&rsaDatePreset=ALL&rsaLimit=20&rsaPage=1",
+    "candidateRsaEndpoints": [
+      "rsa",
+      "rsa/requests",
+      "rsa-requests",
+      "rsa/cases",
+      "rsa-cases",
+      "aftersales/rsa",
+      "warranty/rsa",
+      "roadside-assistance",
+      "roadside-assistances",
+      "rescue-requests",
+      "towing-requests"
     ]
   }
 };
@@ -8693,6 +8716,1071 @@ function buildVehicleStockExcelSheets(analysis) {
   return sheets;
 }
 
+// === src/rsa-control.js ===
+/**
+ * Module Rà soát Hồ sơ Cứu hộ (RSA) chưa úp Đề xuất cứu hộ (WT)
+ * hoặc WT còn ở trạng thái Mở / Nháp / Bị trả về chưa nộp lại — XDV VinFast S42001.
+ *
+ * Nguyên tắc bắt buộc:
+ * - 100% CHỈ ĐỌC (GET-only), dùng phiên DMS đang đăng nhập, không lưu mật khẩu.
+ * - Không bịa dữ liệu: nếu API RSA dùng đường dẫn/tên trường khác, xuất JSON chẩn đoán đã ẩn PII
+ *   để ánh xạ chuẩn xác 100%.
+ * - Giữ nguyên HỌ TÊN ĐẦY ĐỦ nhân sự / CVDV (không bao giờ viết tắt).
+ * - Tất cả helper đều có tiền tố rsa* để an toàn tuyệt đối khi bundle thành userscript đơn file.
+ */
+
+
+
+
+const RSA_MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function rsaSleep(ms) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function rsaFmtDateShort(dt) {
+  if (!dt) return '--';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (Number.isNaN(d.getTime())) return '--';
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+}
+
+function rsaFmtVnd(n) {
+  const v = toNumberOrNull(n);
+  if (v === null || v === 0) return '--';
+  return `${Math.round(v).toLocaleString('vi-VN')}đ`;
+}
+
+function rsaDiffDays(fromDt, toDt) {
+  if (!fromDt || !toDt) return null;
+  const a = new Date(fromDt);
+  const b = new Date(toDt);
+  a.setHours(0, 0, 0, 0);
+  b.setHours(0, 0, 0, 0);
+  return Math.floor((b.getTime() - a.getTime()) / RSA_MS_PER_DAY);
+}
+
+function rsaNormCode(val) {
+  return String(val || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+const RSA_OBS_PATHS = new Set();
+const RSA_OBS_QUERY_KEYS = new Map();
+const RSA_OBS_SAFE_PARAMS = new Map();
+const RSA_OBS_OTHER_HOSTS = new Set();
+let RSA_OBSERVER_STARTED = false;
+
+// Chỉ lưu giá trị các tham số lọc enum/preset kỹ thuật (tuyệt đối KHÔNG chứa PII như SĐT/tên/VIN/search)
+const RSA_SAFE_PARAM_KEYS = new Set([
+  'createddatepreset',
+  'rsacreateddatepreset',
+  'datepreset',
+  'rsadatepreset',
+  'status',
+  'statuses',
+  'rsastatus',
+  'type',
+  'rsatype',
+  'rescuetype',
+  'category',
+  'tab',
+  'scope',
+  'source',
+  'assettype',
+  'vehicletype',
+  'stage',
+  'iscompleted',
+  'haswt',
+  'hasclaim',
+  'sort',
+  'sortby',
+  'sortorder',
+  'orderby',
+]);
+
+function rsaRecordResourceUrl(rawName, baseOrigin, basePathPrefix) {
+  const name = String(rawName || '');
+  if (!name || !/^https?:\/\//i.test(name)) return;
+  try {
+    const u = new URL(name);
+    if (/\.(js|css|png|jpg|jpeg|svg|woff2?|ico|webp|map)(\?|$)/i.test(u.pathname)) return;
+    if (!/vinfast/i.test(u.hostname)) return;
+
+    if (u.origin === baseOrigin && u.pathname.startsWith(basePathPrefix)) {
+      const rel = u.pathname.slice(basePathPrefix.length).replace(/^\/+|\/+$/g, '');
+      if (!rel) return;
+      const cleanRel = rel.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(\/.*)?$/i, '');
+      if (cleanRel) {
+        RSA_OBS_PATHS.add(cleanRel);
+        const keys = [...u.searchParams.keys()].sort();
+        if (keys.length > 0) {
+          const prev = RSA_OBS_QUERY_KEYS.get(cleanRel) || new Set();
+          keys.forEach((k) => prev.add(k));
+          RSA_OBS_QUERY_KEYS.set(cleanRel, prev);
+
+          const safeObj = {};
+          for (const [k, v] of u.searchParams.entries()) {
+            const lk = String(k || '').toLowerCase();
+            const val = String(v || '').trim();
+            if (RSA_SAFE_PARAM_KEYS.has(lk) && val && val.length <= 40 && /^[A-Za-z0-9_.,-]+$/.test(val)) {
+              safeObj[k] = val;
+            }
+          }
+          if (Object.keys(safeObj).length > 0) {
+            RSA_OBS_SAFE_PARAMS.set(cleanRel, safeObj);
+          }
+        }
+      }
+    } else if (
+      u.origin !== (typeof window !== 'undefined' && window.location ? window.location.origin : '') ||
+      /\/api\//i.test(u.pathname)
+    ) {
+      const cleanPath = u.pathname.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(\/.*)?$/i, '');
+      if (/rsa|roadside|rescue|towing|aftersales|api/i.test(`${u.hostname}${cleanPath}`)) {
+        RSA_OBS_OTHER_HOSTS.add(`${u.origin}${cleanPath}`);
+      }
+    }
+  } catch (_) {
+    // bỏ qua URL không hợp lệ
+  }
+}
+function rsaResetObservedApiCacheForTest() {
+  RSA_OBS_PATHS.clear();
+  RSA_OBS_QUERY_KEYS.clear();
+  RSA_OBS_SAFE_PARAMS.clear();
+  RSA_OBS_OTHER_HOSTS.clear();
+  RSA_OBSERVER_STARTED = false;
+}
+
+/**
+ * Mở bộ quan sát thụ động PerformanceObserver (100% read-only) cho trang /dealer/aftersales/rsa.
+ */
+function initPassiveRsaApiObserver(apiBaseUrl = 'https://dealer-portal-api.vinfast.com/api/') {
+  if (RSA_OBSERVER_STARTED) return;
+  RSA_OBSERVER_STARTED = true;
+
+  let baseOrigin = 'https://dealer-portal-api.vinfast.com';
+  let basePathPrefix = '/api/';
+  try {
+    const u = new URL(apiBaseUrl);
+    baseOrigin = u.origin;
+    basePathPrefix = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
+  } catch (_) {
+    // giữ mặc định
+  }
+
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.setResourceTimingBufferSize === 'function') {
+      performance.setResourceTimingBufferSize(1500);
+    }
+  } catch (_) {
+    // bỏ qua
+  }
+
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      for (const e of performance.getEntriesByType('resource') || []) {
+        rsaRecordResourceUrl(e?.name, baseOrigin, basePathPrefix);
+      }
+    }
+  } catch (_) {
+    // bỏ qua
+  }
+
+  try {
+    if (typeof PerformanceObserver === 'function') {
+      const obs = new PerformanceObserver((list) => {
+        for (const e of list.getEntries() || []) {
+          rsaRecordResourceUrl(e?.name, baseOrigin, basePathPrefix);
+        }
+      });
+      obs.observe({ entryTypes: ['resource'] });
+    }
+  } catch (_) {
+    // bỏ qua
+  }
+}
+
+/**
+ * Đọc thụ động các đường dẫn API RSA mà DMS SPA vừa gọi khi mở trang /dealer/aftersales/rsa.
+ */
+function collectObservedRsaApiPaths(apiBaseUrl = 'https://dealer-portal-api.vinfast.com/api/') {
+  let baseOrigin = 'https://dealer-portal-api.vinfast.com';
+  let basePathPrefix = '/api/';
+  try {
+    const u = new URL(apiBaseUrl);
+    baseOrigin = u.origin;
+    basePathPrefix = u.pathname.endsWith('/') ? u.pathname : `${u.pathname}/`;
+  } catch (_) {
+    // giữ mặc định
+  }
+
+  if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+    for (const e of performance.getEntriesByType('resource') || []) {
+      rsaRecordResourceUrl(e?.name, baseOrigin, basePathPrefix);
+    }
+  }
+
+  const ignorePattern =
+    /(work-orders|warranty\/claims|warranty\/claim-submissions|warranty\/towings|detail-technician-reports|files\/|auth\/|user-preferences|user-reports|notifications|announcements|feature-ui-config|feature-config|pending-count|vehicle-model-codes|address-units|survey\/|navigation\/|users\/profile|knowledge-base|support-tickets|workshop-holding|back-order-reports|kpi\b|^dealers(\/|$)|^exports(\/|$)|^inventory\/adjustments(\/|$)|^purchase-orders(\/|$)|^assets(\/|$)|^receivable-reconciliations(\/|$))/i;
+
+  const allPaths = [...RSA_OBS_PATHS].sort();
+  const eligible = allPaths.filter((p) => !ignorePattern.test(p) && !/(options|metadata|config|summary|count|export)$/i.test(p));
+
+  const rsaCandidates = eligible.filter((p) => /(rsa|roadside|rescue|sos|incident|dispatch|towing)/i.test(p));
+  const otherCandidates = eligible.filter((p) => !rsaCandidates.includes(p));
+
+  const observedQueryKeys = {};
+  for (const [k, setVal] of RSA_OBS_QUERY_KEYS.entries()) {
+    if (!ignorePattern.test(k)) {
+      observedQueryKeys[k] = [...setVal].sort();
+    }
+  }
+
+  const observedSafeParams = {};
+  for (const [k, obj] of RSA_OBS_SAFE_PARAMS.entries()) {
+    if (!ignorePattern.test(k)) {
+      observedSafeParams[k] = { ...obj };
+    }
+  }
+
+  return {
+    allPaths,
+    rsaCandidates,
+    otherCandidates,
+    observedOtherHosts: [...RSA_OBS_OTHER_HOSTS].sort(),
+    observedQueryKeys,
+    observedSafeParams,
+  };
+}
+
+/**
+ * Chặn nhận nhầm API không phải hồ sơ RSA (exports, điều chỉnh kho phụ tùng, WC, WT, WO...).
+ */
+function rsaIsNonRsaPayload(items) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const sample = items.slice(0, 5).filter((x) => x && typeof x === 'object');
+  if (sample.length === 0) return null;
+
+  if (
+    sample.every(
+      (x) =>
+        ('progressPercent' in x || 'fileSizeBytes' in x || 'rowsProcessed' in x) &&
+        ('dataset' in x || 'format' in x || 'expiresAt' in x)
+    )
+  ) {
+    return 'Bỏ qua: dữ liệu lịch sử xuất file (exports), không phải RSA';
+  }
+
+  if (
+    sample.every(
+      (x) => ('partSource' in x || 'adjustedBy' in x || 'batchStatus' in x) && ('failedCount' in x || 'totalRecords' in x)
+    )
+  ) {
+    return 'Bỏ qua: phiếu điều chỉnh kho phụ tùng, không phải RSA';
+  }
+
+  if (sample.every((x) => 'wtCode' in x || 'warrantyClaimNumber' in x || 'workOrderNumber' in x)) {
+    return 'Bỏ qua: đây là danh sách WT/WC/WO, không phải danh sách sự vụ RSA';
+  }
+
+  return null;
+}
+
+/**
+ * Phân loại trạng thái hồ sơ RSA:
+ * - COMPLETED: Đã cứu hộ xong / Đã hoàn thành / Đã giao xe về xưởng
+ * - IN_PROGRESS: Đang mở / Đang điều phối / Đang xử lý
+ * - CANCELLED: Đã hủy / Từ chối / Trùng
+ */
+function rsaClassifyRsaStatus(rawStatus) {
+  const st = String(rawStatus || '').trim();
+  const upper = st.toUpperCase();
+
+  if (/(CANCEL|VOID|DELETED|REJECT|DUPLICATE|ABORT|NO_SHOW|HỦY|HUỶ|TỪ CHỐI|TRÙNG)/i.test(upper)) {
+    return { bucket: 'CANCELLED', label: st || 'Đã hủy' };
+  }
+  if (
+    /(COMPLET|DONE|FINISH|CLOSED|RESCUED|DELIVERED|HANDED_OVER|ARRIVED_DEALER|AT_DEALER|SUCCESS|HOÀN THÀNH|HOÀN TẤT|ĐÃ CỨU HỘ|ĐÃ KÉO|ĐÃ GIAO|ĐÓNG)/i.test(
+      upper
+    )
+  ) {
+    return { bucket: 'COMPLETED', label: st || 'Đã cứu hộ xong' };
+  }
+  return { bucket: 'IN_PROGRESS', label: st || 'Đang xử lý / Mở' };
+}
+
+/**
+ * Phân loại trạng thái Đề xuất cứu hộ (WT):
+ * - CANCELLED: Đã hủy / Xóa
+ * - DRAFT_OPEN: Nháp / Mở / Mới tạo / Chưa nộp duyệt
+ * - RETURNED: Bị trả về cấp 1 / cấp 2 chưa nộp lại
+ * - SUBMITTED_OR_APPROVED: Đã nộp chờ duyệt cấp 1/2 hoặc đã duyệt
+ */
+function rsaClassifyWtStatus(rawStatus) {
+  const st = String(rawStatus || '').trim();
+  const upper = st.toUpperCase();
+
+  if (/(CANCEL|VOID|DELETED|HỦY|HUỶ)/i.test(upper)) {
+    return { bucket: 'CANCELLED', label: st || 'Đã hủy' };
+  }
+  if (/(RETURN|REJECT|REVISE|NEED_EDIT|TRẢ VỀ|TỪ CHỐI|YÊU CẦU SỬA)/i.test(upper)) {
+    return { bucket: 'RETURNED', label: st || 'Bị trả về' };
+  }
+  if (
+    /(PENDING_LEVEL|WAITING_APPROVAL|WAIT_APPROVAL|SUBMITTED|APPROVED|PAID|SETTLED|COMPLETED|CLOSED|LOCKED|CHỜ DUYỆT|ĐÃ DUYỆT|ĐÃ NỘP)/i.test(
+      upper
+    )
+  ) {
+    return { bucket: 'SUBMITTED_OR_APPROVED', label: st || 'Đã nộp / Đã duyệt' };
+  }
+  if (/(DRAFT|OPEN|NEW|CREATED|INIT|SAVED|NOT_SUBMIT|IN_PROGRESS|PENDING_SUBMIT|NHÁP|MỞ|MỚI TẠO|CHƯA NỘP)/i.test(upper) || !upper) {
+    return { bucket: 'DRAFT_OPEN', label: st || 'Mở / Nháp' };
+  }
+  return { bucket: 'DRAFT_OPEN', label: st };
+}
+
+/**
+ * Chuẩn hóa 1 bản ghi RSA từ API DMS.
+ */
+function rsaExtractRsaRecord(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const id = String(pickFirst(raw, ['id', '_id', 'rsaId', 'requestId', 'caseId']) || '').trim();
+  const rsaCode = String(
+    pickFirst(raw, [
+      'rsaNumber',
+      'rsaCode',
+      'caseNumber',
+      'caseCode',
+      'requestNumber',
+      'requestCode',
+      'incidentNumber',
+      'incidentCode',
+      'ticketNumber',
+      'code',
+      'number',
+    ]) || ''
+  ).trim();
+
+  const vin = String(pickFirst(raw, ['vin', 'vehicleVin', 'chassisNumber', 'vehicle.vin', 'asset.vin']) || '')
+    .trim()
+    .toUpperCase();
+  const licensePlate = String(
+    pickFirst(raw, ['plateNumber', 'licensePlate', 'vehiclePlate', 'vehicle.licensePlate', 'asset.licensePlate']) || ''
+  )
+    .trim()
+    .toUpperCase();
+
+  const rawStatus = pickFirst(raw, [
+    'rsaStatusLabel',
+    'statusLabels.labelVi',
+    'statusLabel',
+    'rsaStatus',
+    'rescueStatus',
+    'caseStatus',
+    'requestStatus',
+    'statusName',
+    'status',
+  ]);
+  const statusCls = rsaClassifyRsaStatus(rawStatus);
+
+  // Giữ nguyên HỌ TÊN ĐẦY ĐỦ người phụ trách / CVDV / cứu hộ viên
+  const staffFullName = String(
+    pickFirst(raw, [
+      'assignedServiceAdvisorName',
+      'serviceAdvisorName',
+      'advisorName',
+      'assignedToName',
+      'assigneeName',
+      'handlerName',
+      'rescuerName',
+      'technicianName',
+      'driverName',
+      'coordinatorName',
+      'picName',
+      'createdByName',
+      'updatedByName',
+      'assignedTo.fullName',
+      'assignedTo.name',
+      'rescuer.name',
+    ]) || ''
+  ).trim();
+
+  const createdAt = toDateOrNull(
+    pickFirst(raw, ['rsaCreatedDate', 'rsaCreatedAt', 'rsaDate', 'incidentTime', 'requestTime', 'createdAt', 'createdDate'])
+  );
+  const completedAt = toDateOrNull(
+    pickFirst(raw, [
+      'completedAt',
+      'completedDate',
+      'finishedAt',
+      'closedAt',
+      'handoverTime',
+      'deliveredAt',
+      'arrivedDealerAt',
+      'rescuerArrivalTime',
+      'updatedAt',
+    ])
+  );
+  const eventDate = completedAt || createdAt;
+
+  const rescueType = String(
+    pickFirst(raw, [
+      'rescueTypeLabels.labelVi',
+      'rescueTypeName',
+      'rescueType',
+      'serviceTypeName',
+      'serviceType',
+      'towingType',
+      'typeLabel',
+      'type',
+    ]) || ''
+  ).trim();
+
+  const issueText = String(
+    pickFirst(raw, [
+      'causeOfRescue',
+      'rescueReason',
+      'issueDescription',
+      'problemDescription',
+      'customerRequest',
+      'symptom',
+      'description',
+      'reason',
+      'note',
+    ]) || ''
+  ).trim();
+
+  const location = String(
+    pickFirst(raw, [
+      'pickupAddress',
+      'incidentAddress',
+      'rescueAddress',
+      'locationAddress',
+      'customerAddress',
+      'pickupLocation',
+      'location',
+      'address',
+    ]) || ''
+  ).trim();
+
+  const kmApp = toNumberOrNull(pickFirst(raw, ['distanceTraveled', 'kmApp', 'appKm', 'rsaDistance', 'distance', 'km']));
+  const linkedWtCode = String(
+    pickFirst(raw, ['wtCode', 'towingCode', 'towingNumber', 'warrantyTowingCode', 'towingClaimNumber', 'towing.wtCode']) || ''
+  ).trim();
+  const linkedWtStatus = String(
+    pickFirst(raw, ['wtStatus', 'towingStatus', 'warrantyTowingStatus', 'towing.status']) || ''
+  ).trim();
+  const workOrderNumber = String(pickFirst(raw, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']) || '').trim();
+
+  return {
+    id,
+    rsaCode: rsaCode || id || MISSING_DATA_LABEL,
+    rsaCodeNorm: rsaNormCode(rsaCode),
+    vin: vin || MISSING_DATA_LABEL,
+    vinNorm: rsaNormCode(vin),
+    licensePlate: licensePlate || MISSING_DATA_LABEL,
+    staffFullName: staffFullName || MISSING_DATA_LABEL,
+    rsaStatusRaw: String(rawStatus || ''),
+    rsaStatusBucket: statusCls.bucket,
+    rsaStatusLabel: statusCls.label,
+    createdAt: createdAt ? createdAt.toISOString() : null,
+    completedAt: completedAt ? completedAt.toISOString() : null,
+    eventDate: eventDate ? eventDate.toISOString() : null,
+    rescueType,
+    issueText,
+    location,
+    kmApp,
+    linkedWtCode,
+    linkedWtStatus,
+    workOrderNumber,
+  };
+}
+
+/**
+ * Chuẩn hóa thông tin tóm tắt của 1 Đề xuất cứu hộ (WT) để đối chiếu với RSA.
+ */
+function rsaExtractWtSummary(rawWt) {
+  if (!rawWt || typeof rawWt !== 'object') return null;
+  const id = String(pickFirst(rawWt, ['id', '_id', 'towingId']) || '').trim();
+  const wtCode = String(pickFirst(rawWt, ['wtCode', 'towingNumber', 'claimNumber', 'code', 'number']) || id || MISSING_DATA_LABEL).trim();
+  const rsaCode = String(pickFirst(rawWt, ['rsaNumber', 'rsaCode', 'rsaCaseNumber', 'caseCode', 'rsa.rsaNumber']) || '').trim();
+  const rsaId = String(pickFirst(rawWt, ['rsaId', 'rsaRequestId', 'rsaCaseId', 'rsa.id']) || '').trim();
+  const vin = String(pickFirst(rawWt, ['vin', 'vehicleVin', 'workOrder.vin']) || '').trim().toUpperCase();
+  const licensePlate = String(pickFirst(rawWt, ['plateNumber', 'licensePlate', 'workOrder.licensePlate']) || '').trim().toUpperCase();
+  const rawStatus = pickFirst(rawWt, ['statusLabels.labelVi', 'statusLabel', 'status']);
+  const statusCls = rsaClassifyWtStatus(rawStatus);
+
+  const cvdvFullName = String(
+    pickFirst(rawWt, [
+      'assignedServiceAdvisorName',
+      'submittedBy',
+      'createdByName',
+      'userName',
+      'updatedByName',
+      'workOrder.assignedServiceAdvisorName',
+    ]) || MISSING_DATA_LABEL
+  ).trim();
+
+  const proposedAmount =
+    toNumberOrNull(pickFirst(rawWt, ['totalProposedAmount', 'totalAmountBeforeTax', 'totalAmount', 'amount'])) || 0;
+  const rsaDate = toDateOrNull(pickFirst(rawWt, ['rsaCreatedDate', 'rsaCreatedAt', 'rescuerArrivalTime']));
+  const createdAt = toDateOrNull(pickFirst(rawWt, ['createdAt', 'submitAt', 'submittedAt']));
+  const returnedAt = toDateOrNull(pickFirst(rawWt, ['returnedAt', 'updatedAt']));
+  const workOrderNumber = String(pickFirst(rawWt, ['workOrderNumber', 'woNumber', 'workOrder.workOrderNumber']) || '').trim();
+
+  return {
+    id,
+    wtCode,
+    rsaCode,
+    rsaCodeNorm: rsaNormCode(rsaCode),
+    rsaId,
+    vin: vin || MISSING_DATA_LABEL,
+    vinNorm: rsaNormCode(vin),
+    licensePlate: licensePlate || MISSING_DATA_LABEL,
+    statusRaw: String(rawStatus || ''),
+    statusBucket: statusCls.bucket,
+    statusLabel: statusCls.label,
+    cvdvFullName,
+    proposedAmount,
+    rsaDate: rsaDate ? rsaDate.toISOString() : null,
+    createdAt: createdAt ? createdAt.toISOString() : null,
+    returnedAt: returnedAt ? returnedAt.toISOString() : null,
+    workOrderNumber,
+  };
+}
+
+/**
+ * Dò endpoint RSA (CHỈ ĐỌC GET) từ bộ quan sát thụ động + danh sách ứng viên.
+ */
+async function discoverRsaApi({
+  client,
+  config = {},
+  customRsaEndpoint = '',
+  onProgress = () => {},
+} = {}) {
+  const isRealBrowser = typeof window !== 'undefined' && typeof performance !== 'undefined';
+  const probeDelayMs = isRealBrowser ? 220 : 0;
+  const rsaCfg = config?.rsaControl || {};
+  const observed = collectObservedRsaApiPaths(config?.api?.baseUrl);
+
+  const badCachedPattern = /^(exports|inventory\/adjustments|warranty\/towings|warranty\/claims|work-orders)(\/|$)/i;
+  const pool = [
+    ...new Set(
+      [
+        customRsaEndpoint,
+        rsaCfg.customRsaEndpoint,
+        ...observed.rsaCandidates,
+        ...observed.otherCandidates,
+        ...(rsaCfg.candidateRsaEndpoints || []),
+      ]
+        .map((p) => String(p || '').trim().replace(/^\/+|\/+$/g, ''))
+        .filter((p) => Boolean(p) && !badCachedPattern.test(p))
+    ),
+  ];
+
+  let winningRsaEndpoint = null;
+  let winningRsaParams = {};
+  let rsaItems = [];
+  let rsaSample = null;
+  let sessionExpired = false;
+  let rateLimited = false;
+  const triedRsa = [];
+
+  for (const ep of pool) {
+    if (sessionExpired || rateLimited) break;
+    if (triedRsa.length > 0 && probeDelayMs > 0) await rsaSleep(probeDelayMs);
+    const safeParams = observed.observedSafeParams?.[ep] ? { ...observed.observedSafeParams[ep] } : {};
+    onProgress(`Đang dò API RSA: GET ${ep}...`);
+    try {
+      const payload = await client.get(ep, { ...safeParams, page: 1, limit: 20 }, { retry429Max: 1 });
+      const parsed = extractList(payload);
+      const rejectedReason = rsaIsNonRsaPayload(parsed.items);
+      if (rejectedReason) {
+        triedRsa.push({
+          endpoint: ep,
+          status: 200,
+          itemCount: parsed.items.length,
+          shape: parsed.shape,
+          usedParams: Object.keys(safeParams).length > 0 ? safeParams : undefined,
+          rejected: rejectedReason,
+        });
+        continue;
+      }
+      triedRsa.push({
+        endpoint: ep,
+        status: 200,
+        itemCount: parsed.items.length,
+        shape: parsed.shape,
+        usedParams: Object.keys(safeParams).length > 0 ? safeParams : undefined,
+      });
+      if (parsed.items.length > 0 || parsed.shape !== 'unknown') {
+        winningRsaEndpoint = ep;
+        winningRsaParams = safeParams;
+        rsaItems = parsed.items;
+        rsaSample = parsed.items.slice(0, 3);
+        break;
+      }
+    } catch (err) {
+      const st = err?.status || 'ERR';
+      triedRsa.push({ endpoint: ep, status: st, error: String(err?.message || '').slice(0, 120) });
+      if (st === 401) {
+        sessionExpired = true;
+        break;
+      }
+      if (st === 429) {
+        rateLimited = true;
+        break;
+      }
+    }
+  }
+
+  const diagnosticJson = {
+    dealerCode: config?.dealer?.code || 'S42001',
+    feature: 'rsaMissingWtDiscovery',
+    currentPagePath: typeof window !== 'undefined' && window.location ? window.location.pathname : '',
+    currentPageHash: typeof window !== 'undefined' && window.location ? window.location.hash : '',
+    winningRsaEndpoint,
+    sessionExpired,
+    rateLimited,
+    observedDmsApiPaths: observed.allPaths,
+    observedOtherHosts: observed.observedOtherHosts,
+    observedQueryKeys: observed.observedQueryKeys,
+    observedSafeParams: observed.observedSafeParams,
+    observedRsaCandidates: {
+      rsa: observed.rsaCandidates,
+      other: observed.otherCandidates,
+    },
+    triedRsa,
+    rsaSampleSchema: rsaSample && rsaSample.length > 0 ? buildSchemaTree(rsaSample) : null,
+    distinctEnums: rsaItems.length > 0 ? collectDistinctEnums(rsaItems) : null,
+  };
+
+  return {
+    winningRsaEndpoint,
+    winningRsaParams,
+    rsaItems,
+    sessionExpired,
+    rateLimited,
+    diagnosticJson,
+  };
+}
+
+/**
+ * Đối chiếu danh sách hồ sơ cứu hộ RSA với danh sách Đề xuất cứu hộ (WT) để tìm:
+ * 1) RSA đã cứu hộ nhưng CHƯA tạo WT (NO_WT)
+ * 2) RSA đã có WT nhưng WT còn ở trạng thái MỞ / NHÁP chưa nộp (WT_DRAFT_OPEN)
+ * 3) RSA có WT bị TRẢ VỀ chưa nộp lại (WT_RETURNED)
+ * 4) Các WT đang MỞ / NHÁP / BỊ TRẢ VỀ trên warranty/towings (ngay cả khi chưa tải được list RSA)
+ */
+function analyzeRsaMissingWt({
+  rsaItems = [],
+  wtItems = [],
+  config = {},
+  now = new Date(),
+  onlyCompletedRsa = true,
+  lookbackDays = 60,
+} = {}) {
+  const nowDt = toDateOrNull(now) || new Date();
+  const rsaCfg = config?.rsaControl || {};
+  const agingRedDays = Number(rsaCfg.agingRedDays || 5);
+  const draftRedDays = Number(rsaCfg.draftRedDays || 2);
+  const maxLookback = Number(lookbackDays || 0);
+
+  // 1. Lập chỉ mục WT (bỏ qua WT đã hủy)
+  const wtList = (wtItems || [])
+    .map((w) => rsaExtractWtSummary(w))
+    .filter((w) => w && w.statusBucket !== 'CANCELLED');
+
+  const wtByRsaCode = new Map();
+  const wtByRsaId = new Map();
+  const wtByVin = new Map();
+
+  const statusRank = { SUBMITTED_OR_APPROVED: 3, RETURNED: 2, DRAFT_OPEN: 1 };
+  const pickBetterWt = (existing, candidate) => {
+    if (!existing) return candidate;
+    return (statusRank[candidate.statusBucket] || 0) >= (statusRank[existing.statusBucket] || 0) ? candidate : existing;
+  };
+
+  for (const w of wtList) {
+    if (w.rsaCodeNorm) {
+      wtByRsaCode.set(w.rsaCodeNorm, pickBetterWt(wtByRsaCode.get(w.rsaCodeNorm), w));
+    }
+    if (w.rsaId) {
+      wtByRsaId.set(w.rsaId, pickBetterWt(wtByRsaId.get(w.rsaId), w));
+    }
+    if (w.vinNorm && w.vinNorm.length >= 11) {
+      if (!wtByVin.has(w.vinNorm)) wtByVin.set(w.vinNorm, []);
+      wtByVin.get(w.vinNorm).push(w);
+    }
+  }
+
+  const matchedWtIds = new Set();
+  const alerts = [];
+  let eligibleRsaCount = 0;
+  let submittedOrApprovedCount = 0;
+  let excludedCancelledRsa = 0;
+  let excludedInProgressRsa = 0;
+
+  // 2. So khớp từng hồ sơ RSA
+  for (const rawRsa of rsaItems || []) {
+    const rsa = rsaExtractRsaRecord(rawRsa);
+    if (!rsa) continue;
+
+    if (rsa.rsaStatusBucket === 'CANCELLED') {
+      excludedCancelledRsa += 1;
+      continue;
+    }
+
+    const rsaDt = toDateOrNull(rsa.eventDate || rsa.createdAt);
+    const daysSinceRsa = rsaDt ? Math.max(0, rsaDiffDays(rsaDt, nowDt) ?? 0) : null;
+
+    if (maxLookback > 0 && daysSinceRsa !== null && daysSinceRsa > maxLookback) {
+      continue;
+    }
+
+    if (onlyCompletedRsa && rsa.rsaStatusBucket !== 'COMPLETED') {
+      excludedInProgressRsa += 1;
+      continue;
+    }
+
+    eligibleRsaCount += 1;
+
+    // Tìm WT khớp theo thứ tự: rsaCode -> rsaId -> VIN + gần ngày
+    let matchedWt = null;
+    let matchType = 'NONE';
+    if (rsa.rsaCodeNorm && wtByRsaCode.has(rsa.rsaCodeNorm)) {
+      matchedWt = wtByRsaCode.get(rsa.rsaCodeNorm);
+      matchType = 'RSA_CODE';
+    } else if (rsa.id && wtByRsaId.has(rsa.id)) {
+      matchedWt = wtByRsaId.get(rsa.id);
+      matchType = 'RSA_ID';
+    } else if (rsa.vinNorm && wtByVin.has(rsa.vinNorm)) {
+      const candidates = wtByVin.get(rsa.vinNorm);
+      for (const c of candidates) {
+        const cDt = toDateOrNull(c.rsaDate || c.createdAt);
+        if (rsaDt && cDt) {
+          const diff = rsaDiffDays(rsaDt, cDt);
+          if (diff !== null && diff >= -2 && diff <= 14) {
+            matchedWt = pickBetterWt(matchedWt, c);
+            matchType = 'VIN_DATE';
+          }
+        }
+      }
+    }
+
+    if (matchedWt) {
+      if (matchedWt.id) matchedWtIds.add(matchedWt.id);
+      if (matchedWt.wtCode) matchedWtIds.add(matchedWt.wtCode);
+
+      if (matchedWt.statusBucket === 'SUBMITTED_OR_APPROVED') {
+        submittedOrApprovedCount += 1;
+        continue;
+      }
+
+      const alertType = matchedWt.statusBucket === 'RETURNED' ? 'WT_RETURNED' : 'WT_DRAFT_OPEN';
+      const severity =
+        alertType === 'WT_RETURNED' || (daysSinceRsa !== null && daysSinceRsa >= draftRedDays)
+          ? SEVERITY.RED
+          : SEVERITY.YELLOW;
+      const cvdvFullName =
+        matchedWt.cvdvFullName && matchedWt.cvdvFullName !== MISSING_DATA_LABEL
+          ? matchedWt.cvdvFullName
+          : rsa.staffFullName;
+
+      alerts.push({
+        alertType,
+        severity,
+        source: 'RSA_MATCHED_WT',
+        matchType,
+        rsaCode: rsa.rsaCode,
+        wtCode: matchedWt.wtCode,
+        workOrderNumber: matchedWt.workOrderNumber || rsa.workOrderNumber || '',
+        licensePlate: rsa.licensePlate !== MISSING_DATA_LABEL ? rsa.licensePlate : matchedWt.licensePlate,
+        vin: rsa.vin !== MISSING_DATA_LABEL ? rsa.vin : matchedWt.vin,
+        cvdvFullName,
+        rsaStatusLabel: rsa.rsaStatusLabel,
+        wtStatusLabel: matchedWt.statusLabel,
+        rsaDate: rsa.eventDate || rsa.createdAt,
+        daysSinceRsa,
+        location: rsa.location,
+        issueText: rsa.issueText || rsa.rescueType,
+        kmApp: rsa.kmApp,
+        proposedAmount: matchedWt.proposedAmount || 0,
+        actionText:
+          alertType === 'WT_RETURNED'
+            ? `WT ${matchedWt.wtCode} đang bị trả về (${matchedWt.statusLabel}) — sửa theo yêu cầu và nộp lại sớm kẻo khóa hồ sơ.`
+            : `WT ${matchedWt.wtCode} đang ở trạng thái ${matchedWt.statusLabel} (chưa nộp) — hoàn thiện ảnh/chứng từ và bấm gửi duyệt cấp 1.`,
+      });
+    } else if (rsa.linkedWtCode && rsa.linkedWtStatus) {
+      // Trường hợp bản ghi RSA có sẵn trường linkedWtCode + linkedWtStatus từ API
+      const linkedCls = rsaClassifyWtStatus(rsa.linkedWtStatus);
+      if (linkedCls.bucket === 'SUBMITTED_OR_APPROVED') {
+        submittedOrApprovedCount += 1;
+        continue;
+      }
+      if (linkedCls.bucket !== 'CANCELLED') {
+        const alertType = linkedCls.bucket === 'RETURNED' ? 'WT_RETURNED' : 'WT_DRAFT_OPEN';
+        const severity =
+          alertType === 'WT_RETURNED' || (daysSinceRsa !== null && daysSinceRsa >= draftRedDays)
+            ? SEVERITY.RED
+            : SEVERITY.YELLOW;
+        alerts.push({
+          alertType,
+          severity,
+          source: 'RSA_LINKED_FIELD',
+          matchType: 'RSA_LINKED',
+          rsaCode: rsa.rsaCode,
+          wtCode: rsa.linkedWtCode,
+          workOrderNumber: rsa.workOrderNumber || '',
+          licensePlate: rsa.licensePlate,
+          vin: rsa.vin,
+          cvdvFullName: rsa.staffFullName,
+          rsaStatusLabel: rsa.rsaStatusLabel,
+          wtStatusLabel: linkedCls.label,
+          rsaDate: rsa.eventDate || rsa.createdAt,
+          daysSinceRsa,
+          location: rsa.location,
+          issueText: rsa.issueText || rsa.rescueType,
+          kmApp: rsa.kmApp,
+          proposedAmount: 0,
+          actionText: `WT ${rsa.linkedWtCode} còn ở trạng thái ${linkedCls.label} — kiểm tra lại và gửi duyệt cấp 1.`,
+        });
+        continue;
+      }
+    } else {
+      // Chưa có bất kỳ ĐX cứu hộ (WT) nào!
+      const severity = daysSinceRsa !== null && daysSinceRsa >= agingRedDays ? SEVERITY.RED : SEVERITY.YELLOW;
+      alerts.push({
+        alertType: 'NO_WT',
+        severity,
+        source: 'RSA_ONLY',
+        matchType: 'NONE',
+        rsaCode: rsa.rsaCode,
+        wtCode: '',
+        workOrderNumber: rsa.workOrderNumber || '',
+        licensePlate: rsa.licensePlate,
+        vin: rsa.vin,
+        cvdvFullName: rsa.staffFullName,
+        rsaStatusLabel: rsa.rsaStatusLabel,
+        wtStatusLabel: 'Chưa tạo WT',
+        rsaDate: rsa.eventDate || rsa.createdAt,
+        daysSinceRsa,
+        location: rsa.location,
+        issueText: rsa.issueText || rsa.rescueType,
+        kmApp: rsa.kmApp,
+        proposedAmount: 0,
+        actionText: `Xe đã cứu hộ (RSA ${rsa.rsaCode}) nhưng CHƯA tạo Đề xuất cứu hộ (WT) — lập WT kèm đủ 9 mục ảnh/biên bản và gửi duyệt cấp 1.`,
+      });
+    }
+  }
+
+  // 3. Quét thêm toàn bộ WT đang ở trạng thái MỞ / NHÁP / BỊ TRẢ VỀ từ warranty/towings chưa xuất hiện trong RSA đã khớp
+  for (const w of wtList) {
+    if (w.statusBucket !== 'DRAFT_OPEN' && w.statusBucket !== 'RETURNED') continue;
+    if ((w.id && matchedWtIds.has(w.id)) || (w.wtCode && matchedWtIds.has(w.wtCode))) continue;
+
+    const refDt = toDateOrNull(w.rsaDate || w.createdAt || w.returnedAt);
+    const daysSinceRsa = refDt ? Math.max(0, rsaDiffDays(refDt, nowDt) ?? 0) : null;
+    if (maxLookback > 0 && daysSinceRsa !== null && daysSinceRsa > maxLookback) continue;
+
+    const alertType = w.statusBucket === 'RETURNED' ? 'WT_RETURNED' : 'WT_DRAFT_OPEN';
+    const severity =
+      alertType === 'WT_RETURNED' || (daysSinceRsa !== null && daysSinceRsa >= draftRedDays)
+        ? SEVERITY.RED
+        : SEVERITY.YELLOW;
+
+    alerts.push({
+      alertType,
+      severity,
+      source: 'WT_ONLY',
+      matchType: 'WT_SCAN',
+      rsaCode: w.rsaCode || MISSING_DATA_LABEL,
+      wtCode: w.wtCode,
+      workOrderNumber: w.workOrderNumber || '',
+      licensePlate: w.licensePlate,
+      vin: w.vin,
+      cvdvFullName: w.cvdvFullName,
+      rsaStatusLabel: w.rsaCode ? 'Có mã RSA (từ WT)' : 'Chưa gắn mã RSA',
+      wtStatusLabel: w.statusLabel,
+      rsaDate: w.rsaDate || w.createdAt,
+      daysSinceRsa,
+      location: '',
+      issueText: '',
+      kmApp: null,
+      proposedAmount: w.proposedAmount || 0,
+      actionText:
+        alertType === 'WT_RETURNED'
+          ? `WT ${w.wtCode} đang bị trả về (${w.statusLabel}) — sửa theo yêu cầu và nộp lại sớm.`
+          : `WT ${w.wtCode} đang để trạng thái ${w.statusLabel} (chưa úp lên duyệt) — hoàn thiện hồ sơ và bấm gửi duyệt cấp 1.`,
+    });
+  }
+
+  // Sắp xếp ưu tiên: RED trước -> NO_WT -> WT_RETURNED -> WT_DRAFT_OPEN -> tồn lâu nhất lên đầu
+  const typeOrder = { NO_WT: 0, WT_RETURNED: 1, WT_DRAFT_OPEN: 2 };
+  alerts.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === SEVERITY.RED ? -1 : 1;
+    if (a.alertType !== b.alertType) return (typeOrder[a.alertType] ?? 9) - (typeOrder[b.alertType] ?? 9);
+    return (b.daysSinceRsa ?? -1) - (a.daysSinceRsa ?? -1);
+  });
+
+  const noWtCount = alerts.filter((a) => a.alertType === 'NO_WT').length;
+  const draftOpenWtCount = alerts.filter((a) => a.alertType === 'WT_DRAFT_OPEN').length;
+  const returnedWtCount = alerts.filter((a) => a.alertType === 'WT_RETURNED').length;
+  const redCount = alerts.filter((a) => a.severity === SEVERITY.RED).length;
+  const yellowCount = alerts.filter((a) => a.severity === SEVERITY.YELLOW).length;
+  const totalEstimatedOpenWtVnd = alerts.reduce((s, a) => s + (a.proposedAmount || 0), 0);
+
+  // Gom tin nhắn Zalo tự nhiên theo HỌ TÊN ĐẦY ĐỦ nhân sự / CVDV
+  const byStaff = new Map();
+  for (const a of alerts) {
+    const staff = a.cvdvFullName || MISSING_DATA_LABEL;
+    if (!byStaff.has(staff)) byStaff.set(staff, []);
+    byStaff.get(staff).push(a);
+  }
+
+  const zaloGroups = [...byStaff.entries()]
+    .map(([cvdvFullName, items]) => {
+      const lines = [
+        `Anh/chị ${cvdvFullName} ơi, bên mình còn ${items.length} hồ sơ cứu hộ chưa úp xong ĐX cứu hộ (WT) nha:`,
+      ];
+      items.forEach((it, idx) => {
+        const plateTxt = it.licensePlate && it.licensePlate !== MISSING_DATA_LABEL ? it.licensePlate : it.vin;
+        const daysTxt = it.daysSinceRsa !== null ? ` (tồn ${it.daysSinceRsa} ngày)` : '';
+        const stTxt =
+          it.alertType === 'NO_WT'
+            ? `RSA ${it.rsaCode} — chưa tạo WT`
+            : it.alertType === 'WT_RETURNED'
+              ? `WT ${it.wtCode}${it.rsaCode && it.rsaCode !== MISSING_DATA_LABEL ? ` / RSA ${it.rsaCode}` : ''} — đang bị trả về (${it.wtStatusLabel})`
+              : `WT ${it.wtCode}${it.rsaCode && it.rsaCode !== MISSING_DATA_LABEL ? ` / RSA ${it.rsaCode}` : ''} — còn ${it.wtStatusLabel}`;
+        lines.push(`${idx + 1}. Xe ${plateTxt}: ${stTxt}${daysTxt}.`);
+      });
+      lines.push('Nhờ anh/chị kiểm tra hoàn thiện ảnh/biên bản rồi bấm gửi duyệt cấp 1 sớm giúp em nhé!');
+      return {
+        cvdvFullName,
+        count: items.length,
+        redCount: items.filter((x) => x.severity === SEVERITY.RED).length,
+        message: lines.join('\n'),
+      };
+    })
+    .sort((a, b) => b.redCount - a.redCount || b.count - a.count || a.cvdvFullName.localeCompare(b.cvdvFullName));
+
+  const dealerName = config?.dealer?.name || 'XDV VinFast S42001';
+  const summaryHeader = [
+    `BÁO CÁO HỒ SƠ CỨU HỘ CHƯA ÚP ĐX CỨU HỘ (WT) — ${dealerName} (${rsaFmtDateShort(nowDt)})`,
+    `Tổng cần xử lý: ${alerts.length} hồ sơ (Chưa tạo WT: ${noWtCount} | WT Mở/Nháp: ${draftOpenWtCount} | WT Bị trả về: ${returnedWtCount})`,
+    '',
+  ];
+  const zaloMessageAll =
+    alerts.length === 0
+      ? `${summaryHeader.join('\n')}Hiện tại không có hồ sơ RSA/WT tồn chưa úp duyệt.`
+      : `${summaryHeader.join('\n')}${zaloGroups.map((g) => g.message).join('\n\n')}`;
+
+  const tsvRows = [
+    [
+      'STT',
+      'Phân loại',
+      'Mức độ',
+      'Mã RSA',
+      'Mã WT',
+      'Biển số',
+      'VIN',
+      'Nhân sự / CVDV (đầy đủ)',
+      'Ngày cứu hộ',
+      'Số ngày tồn',
+      'Trạng thái RSA',
+      'Trạng thái WT',
+      'Số tiền WT (VNĐ)',
+      'Cần xử lý',
+    ].join('\t'),
+    ...alerts.map((a, idx) =>
+      [
+        idx + 1,
+        a.alertType === 'NO_WT' ? 'Chưa tạo WT' : a.alertType === 'WT_RETURNED' ? 'WT Bị trả về' : 'WT Mở / Nháp',
+        a.severity === SEVERITY.RED ? 'Gấp (Đỏ)' : 'Nhắc sớm (Vàng)',
+        a.rsaCode,
+        a.wtCode || '--',
+        a.licensePlate,
+        a.vin,
+        a.cvdvFullName,
+        rsaFmtDateShort(a.rsaDate),
+        a.daysSinceRsa ?? '--',
+        a.rsaStatusLabel,
+        a.wtStatusLabel,
+        a.proposedAmount > 0 ? Math.round(a.proposedAmount) : '',
+        a.actionText,
+      ].join('\t')
+    ),
+  ];
+
+  return {
+    analyzedAt: nowDt.toISOString(),
+    summary: {
+      totalRsaScanned: (rsaItems || []).length,
+      eligibleRsaCount,
+      excludedCancelledRsa,
+      excludedInProgressRsa,
+      totalWtScanned: wtList.length,
+      submittedOrApprovedCount,
+      missingTotal: alerts.length,
+      noWtCount,
+      draftOpenWtCount,
+      returnedWtCount,
+      redCount,
+      yellowCount,
+      totalEstimatedOpenWtVnd,
+    },
+    alerts,
+    zaloGroups,
+    zaloMessageAll,
+    tsvText: tsvRows.join('\n'),
+  };
+}
+
+/**
+ * Chuẩn bị 2 sheet Excel cho báo cáo RSA chưa úp WT.
+ */
+function buildRsaMissingWtExcelSheets(analysis) {
+  if (!analysis) return [];
+  return [
+    {
+      name: 'RSA_ChuaUp_WT',
+      rows: (analysis.alerts || []).map((a, idx) => ({
+        STT: idx + 1,
+        'Phân loại': a.alertType === 'NO_WT' ? 'Chưa tạo WT' : a.alertType === 'WT_RETURNED' ? 'WT Bị trả về' : 'WT Mở / Nháp',
+        'Mức độ': a.severity === SEVERITY.RED ? 'Gấp' : 'Nhắc sớm',
+        'Mã RSA': a.rsaCode,
+        'Mã WT': a.wtCode || '--',
+        'Biển số': a.licensePlate,
+        VIN: a.vin,
+        'Nhân sự / CVDV': a.cvdvFullName,
+        'Ngày cứu hộ': rsaFmtDateShort(a.rsaDate),
+        'Tồn (ngày)': a.daysSinceRsa ?? '',
+        'Trạng thái RSA': a.rsaStatusLabel,
+        'Trạng thái WT': a.wtStatusLabel,
+        'Số tiền WT (VNĐ)': a.proposedAmount ? Math.round(a.proposedAmount) : '',
+        'Vị trí / Nội dung': a.location || a.issueText || '--',
+        'Hướng xử lý': a.actionText,
+      })),
+    },
+    {
+      name: 'TomTat_TheoNhanSu',
+      rows: (analysis.zaloGroups || []).map((g, idx) => ({
+        STT: idx + 1,
+        'Nhân sự / CVDV (đầy đủ)': g.cvdvFullName,
+        'Tổng hồ sơ chưa úp': g.count,
+        'Mức gấp (Đỏ)': g.redCount,
+        'Tin nhắn Zalo gợi ý': g.message,
+      })),
+    },
+  ];
+}
+
 // === src/report.js ===
 /**
  * Report, DMS Return Comment, Zalo Messenger (gom theo họ tên đầy đủ CVDV),
@@ -9118,6 +10206,7 @@ function buildMobileSyncPayload(scanResult, options = {}) {
   const effectiveParts = options.partsAudit || null;
   const effectiveRev = options.dailyRevenue || null;
   const effectiveVeh = options.vehicleStock || null;
+  const effectiveRsa = options.rsaMissingWt || null;
 
   const woMissingWc = (effectiveWoOps?.missingWcAlerts || []).map((m) => ({
     workOrderNumber: m.workOrderNumber,
@@ -9185,6 +10274,22 @@ function buildMobileSyncPayload(scanResult, options = {}) {
       }
     : null;
 
+  const rsaMissingWt = (effectiveRsa?.alerts || []).slice(0, 150).map((a) => ({
+    alertType: a.alertType,
+    severity: a.severity,
+    rsaCode: a.rsaCode,
+    wtCode: a.wtCode || null,
+    licensePlate: a.licensePlate,
+    vin: a.vin,
+    cvdvFullName: a.cvdvFullName,
+    rsaStatusLabel: a.rsaStatusLabel,
+    wtStatusLabel: a.wtStatusLabel,
+    rsaDate: a.rsaDate || null,
+    daysSinceRsa: a.daysSinceRsa ?? null,
+    proposedAmount: a.proposedAmount || 0,
+    actionText: a.actionText || '',
+  }));
+
   return {
     schemaVersion: 2,
     dealerCode: 'S42001',
@@ -9202,6 +10307,7 @@ function buildMobileSyncPayload(scanResult, options = {}) {
     wcItems: wcResults.map(mapItem),
     wtItems: wtResults.map(mapItem),
     woMissingWc,
+    rsaMissingWt,
     returnedWatch,
     partsItems,
     dailyRevenue,
@@ -9309,6 +10415,7 @@ async function pullSnapshotFromGist({
  *    với giới hạn tối đa 5 request song song + cache theo phiên để tránh gọi lặp.
  * 4. Chạy Rule Engine (WC-01..15, WT-01..12) và trả ra kết quả chuẩn để render UI / sinh tin nhắn Zalo.
  */
+
 
 
 
@@ -10437,6 +11544,131 @@ async function scanVehicleStock(options = {}) {
   };
 }
 
+/**
+ * Quét & đối chiếu Hồ sơ cứu hộ RSA với Đề xuất cứu hộ (WT) (100% CHỈ ĐỌC GET-only):
+ * - Tự dò API RSA đang chạy trên /dealer/aftersales/rsa (hoặc ứng viên cấu hình) + phân trang êm chống HTTP 429.
+ * - Luôn đọc danh sách warranty/towings (WT) để đối chiếu 1-1 theo mã RSA / ID / VIN+ngày VÀ bắt sạch mọi WT đang Mở / Nháp / Bị trả về.
+ */
+async function scanRsaMissingWt(options = {}) {
+  const config = options.config || {};
+  const rsaCfg = config?.rsaControl || {};
+  const pageLimit = Number(config?.api?.pageLimit || 50);
+  const rsaMaxPages = Number(options.maxPages || rsaCfg.maxPages || 12);
+  const wtMaxPages = Number(options.wtMaxPages || rsaCfg.wtMaxPages || 15);
+  const onlyCompletedRsa =
+    options.onlyCompletedRsa !== undefined ? Boolean(options.onlyCompletedRsa) : rsaCfg.onlyCompletedRsa !== false;
+  const lookbackDays =
+    options.lookbackDays !== undefined ? Number(options.lookbackDays) : Number(rsaCfg.lookbackDays ?? 60);
+  const isMockFetch = typeof options.fetchFn === 'function' || Boolean(options.client);
+  const client =
+    options.client ||
+    createDmsClient({
+      baseUrl: config?.api?.baseUrl,
+      pageLimit,
+      maxConcurrency: 2,
+      fetchFn: options.fetchFn,
+    });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const discovery = await discoverRsaApi({
+    client,
+    config,
+    customRsaEndpoint: options.customRsaEndpoint,
+    onProgress,
+  });
+
+  let sessionExpired = Boolean(discovery.sessionExpired);
+  let rateLimited = Boolean(discovery.rateLimited);
+
+  // 1. Phân trang đầy đủ danh sách RSA nếu tìm thấy API RSA
+  let rsaItems = discovery.rsaItems || [];
+  if (discovery.winningRsaEndpoint && !sessionExpired && !rateLimited) {
+    try {
+      onProgress(`Đang tải đầy đủ hồ sơ cứu hộ RSA từ ${discovery.winningRsaEndpoint}...`);
+      const rsaPages = await client.getAllPages(
+        discovery.winningRsaEndpoint,
+        discovery.winningRsaParams || {},
+        {
+          maxPages: rsaMaxPages,
+          limit: pageLimit,
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 380),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc RSA, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Hồ sơ RSA: đã đọc trang ${page} (${totalCollected} hồ sơ)...`),
+        }
+      );
+      if (rsaPages.rateLimited) rateLimited = true;
+      if ((rsaPages.items || []).length > 0) rsaItems = rsaPages.items;
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+    }
+  }
+
+  // 2. Luôn đọc danh sách WT (warranty/towings) để đối chiếu & bắt tất cả WT đang Mở / Nháp / Bị trả về
+  let wtItems = Array.isArray(options.existingWtList) ? options.existingWtList : [];
+  if (wtItems.length === 0 && !sessionExpired && !rateLimited) {
+    try {
+      onProgress('Đang tải danh sách Đề xuất cứu hộ (WT) để đối chiếu...');
+      const wtPages = await client.getAllPages(
+        'warranty/towings',
+        {},
+        {
+          maxPages: wtMaxPages,
+          limit: pageLimit,
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 380),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc WT, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Đề xuất WT: đã đọc trang ${page} (${totalCollected} đề xuất)...`),
+        }
+      );
+      if (wtPages.rateLimited) rateLimited = true;
+      wtItems = wtPages.items || [];
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+    }
+  }
+
+  const analysis = analyzeRsaMissingWt({
+    rsaItems,
+    wtItems,
+    config,
+    now: options.now,
+    onlyCompletedRsa,
+    lookbackDays,
+  });
+
+  if (discovery.diagnosticJson) {
+    discovery.diagnosticJson.rawRsaCount = rsaItems.length;
+    discovery.diagnosticJson.rawWtCount = wtItems.length;
+    discovery.diagnosticJson.missingTotal = analysis.summary.missingTotal;
+    discovery.diagnosticJson.noWtCount = analysis.summary.noWtCount;
+    discovery.diagnosticJson.draftOpenWtCount = analysis.summary.draftOpenWtCount;
+    discovery.diagnosticJson.returnedWtCount = analysis.summary.returnedWtCount;
+  }
+
+  onProgress(
+    `Đối chiếu xong ${rsaItems.length} RSA & ${wtItems.length} WT: có ${analysis.summary.missingTotal} hồ sơ cần xử lý (Chưa tạo WT: ${analysis.summary.noWtCount} • WT Mở/Nháp: ${analysis.summary.draftOpenWtCount} • Trả về: ${analysis.summary.returnedWtCount}).`
+  );
+
+  return {
+    scannedAt: new Date().toISOString(),
+    onlyCompletedRsa,
+    lookbackDays,
+    discovery,
+    analysis,
+    rawRsaCount: rsaItems.length,
+    rawWtCount: wtItems.length,
+    sessionExpired,
+    rateLimited,
+  };
+}
+
 // === src/ui-panel.js ===
 /**
  * Giao diện Panel nổi Tampermonkey chạy trực tiếp trên https://dealer-portal.vinfast.com/*
@@ -10450,6 +11682,7 @@ async function scanVehicleStock(options = {}) {
  *   tùy chọn "🤖 AI soi ảnh (Gemini API)" (chỉ gợi ý 🟡, không tự kết luận ĐỦ),
  *   Copy TSV, Xuất Excel (SheetJS cdnjs chỉ tải khi bấm), Tab Tổng quan & Bài học cấp 2, Tab Cấu hình & Bước 0.
  */
+
 
 
 
@@ -10535,6 +11768,7 @@ function loadSheetJsOnDemand() {
 function mountLevel1Assistant(CONFIG) {
   if (document.getElementById('s42001-l1-fab')) return;
   initPassiveSalesApiObserver(CONFIG?.api?.baseUrl);
+  initPassiveRsaApiObserver(CONFIG?.api?.baseUrl);
 
   const saved = safeLoadState();
   const state = {
@@ -10611,6 +11845,19 @@ function mountLevel1Assistant(CONFIG) {
     vehSearchQuery: '',
     isScanningVehicles: false,
     lastVehDiagJson: '',
+    rsaEndpoint: /^(exports|inventory\/adjustments|warranty\/towings|warranty\/claims|work-orders)(\/|$)/i.test(
+      String(saved.rsaEndpoint || '').trim()
+    )
+      ? ''
+      : String(saved.rsaEndpoint || CONFIG?.rsaControl?.customRsaEndpoint || ''),
+    rsaScan: null,
+    rsaFilterType: 'ALL',
+    rsaSearchQuery: '',
+    rsaOnlyCompleted:
+      saved.rsaOnlyCompleted !== undefined ? Boolean(saved.rsaOnlyCompleted) : CONFIG?.rsaControl?.onlyCompletedRsa !== false,
+    rsaLookbackDays: Number(saved.rsaLookbackDays ?? CONFIG?.rsaControl?.lookbackDays ?? 60),
+    isScanningRsa: false,
+    lastRsaDiagJson: '',
     opsSubTab: 'wo',
     revDate: (() => {
       const d = new Date();
@@ -10659,6 +11906,11 @@ function mountLevel1Assistant(CONFIG) {
       if (state.vehOrderEndpoint) cloned.vehicleStock.customOrderEndpoint = state.vehOrderEndpoint;
       if (state.vehReceivableEndpoint) cloned.vehicleStock.customReceivableEndpoint = state.vehReceivableEndpoint;
     }
+    if (cloned.rsaControl) {
+      if (state.rsaEndpoint) cloned.rsaControl.customRsaEndpoint = state.rsaEndpoint;
+      cloned.rsaControl.onlyCompletedRsa = state.rsaOnlyCompleted;
+      cloned.rsaControl.lookbackDays = state.rsaLookbackDays;
+    }
     return cloned;
   }
 
@@ -10696,6 +11948,9 @@ function mountLevel1Assistant(CONFIG) {
       vehInventoryEndpoint: state.vehInventoryEndpoint,
       vehOrderEndpoint: state.vehOrderEndpoint,
       vehReceivableEndpoint: state.vehReceivableEndpoint,
+      rsaEndpoint: state.rsaEndpoint,
+      rsaOnlyCompleted: state.rsaOnlyCompleted,
+      rsaLookbackDays: state.rsaLookbackDays,
       woAgingRedDays: state.woAgingRedDays,
       woMissingLookbackDays: state.woMissingLookbackDays,
       woMissingSettledOnly: state.woMissingSettledOnly,
@@ -10951,12 +12206,13 @@ function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.3</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.0</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • RSA chưa úp WT • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
           <button class="s42-btn" id="s42-btn-scan-wo-quick" type="button" style="background:#f59e0b;color:#111827;border-color:#d97706;font-weight:700;" title="Bấm 1 cái biết ngay bao nhiêu lệnh WO hạng mục W đã quyết toán chưa úp bảo hành lên WC">🔎 WO chưa úp WC <span id="s42-cnt-wo-missing" style="display:none;background:#dc2626;color:#fff;padding:1px 6px;border-radius:999px;font-size:11px;margin-left:3px;">0</span></button>
+          <button class="s42-btn" id="s42-btn-scan-rsa-quick" type="button" style="background:#e11d48;color:#fff;border-color:#be123c;font-weight:700;" title="Bấm 1 cái rà soát các hồ sơ xe đã cứu hộ (RSA) nhưng chưa úp ĐX cứu hộ (WT) hoặc WT còn mở/nháp/trả về">🚨 RSA chưa úp WT <span id="s42-cnt-rsa-missing" style="display:none;background:#111827;color:#fff;padding:1px 6px;border-radius:999px;font-size:11px;margin-left:3px;">0</span></button>
           <button class="s42-btn" id="s42-btn-scan-recent" type="button" title="Chạy thử trên 5 WC &amp; 5 WT gần nhất để đối chiếu tay">🧪 Thử 5 WC + 5 WT</button>
           <button class="s42-btn" id="s42-btn-close" type="button">✕ Đóng</button>
         </div>
@@ -10965,6 +12221,7 @@ function mountLevel1Assistant(CONFIG) {
       <div class="s42-toolbar">
         <div class="s42-tabs">
           <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
+          <button class="s42-tab" data-tab="rsa" type="button">🚨 RSA→WT (<span id="s42-cnt-rsa-tab">0</span>)</button>
           <button class="s42-tab" data-tab="revenue" type="button">💰 Doanh thu</button>
           <button class="s42-tab" data-tab="vehicles" type="button">🚗 Kho xe mới (<span id="s42-cnt-vehicles">0</span>)</button>
           <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
@@ -13105,6 +14362,250 @@ function mountLevel1Assistant(CONFIG) {
     `;
   }
 
+  function renderRsaTab() {
+    const rs = state.rsaScan;
+    const disc = rs?.discovery;
+    const analysis = rs?.analysis;
+    const s = analysis?.summary || {
+      totalRsaScanned: 0,
+      eligibleRsaCount: 0,
+      totalWtScanned: 0,
+      submittedOrApprovedCount: 0,
+      missingTotal: 0,
+      noWtCount: 0,
+      draftOpenWtCount: 0,
+      returnedWtCount: 0,
+      redCount: 0,
+      yellowCount: 0,
+      totalEstimatedOpenWtVnd: 0,
+    };
+    const rsaPageUrl =
+      CONFIG?.rsaControl?.rsaPageUrl ||
+      'https://dealer-portal.vinfast.com/dealer/aftersales/rsa#rsaCreatedDatePreset=ALL&rsaDatePreset=ALL&rsaLimit=20&rsaPage=1';
+
+    let noticeHtml = '';
+    if (rs?.sessionExpired) {
+      noticeHtml = `<div class="s42-card" style="background:#fef2f2;border-color:#dc2626;font-size:12.5px;">⚠️ Phiên đăng nhập DMS hết hạn (HTTP 401). Anh tải lại trang DMS rồi bấm <strong>🔄 Quét RSA chưa úp WT</strong> lại nha.</div>`;
+    } else if (rs?.rateLimited) {
+      noticeHtml = `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">⚠️ DMS tạm giới hạn tốc độ (HTTP 429) — bảng dưới vẫn giữ phần dữ liệu đã đọc được.</div>`;
+    } else if (rs && !disc?.winningRsaEndpoint) {
+      const curPath = disc?.diagnosticJson?.currentPagePath || window.location.pathname || '';
+      const onRsaPage = /\/aftersales\/rsa/i.test(curPath);
+      noticeHtml = `
+        <div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">
+          <strong>🔎 Đã quét xong toàn bộ WT đang Mở / Nháp / Bị trả về (${s.draftOpenWtCount + s.returnedWtCount} hồ sơ), nhưng chưa bắt được API danh sách RSA</strong>
+          <div style="margin-top:4px;color:#475569;line-height:1.5;">
+            Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${onRsaPage ? '' : ' <strong style="color:#b91c1c;">(chưa mở trang RSA!)</strong>'}<br/>
+            1. Anh bấm <strong>🔗 Mở trang RSA DMS</strong> (<code>/dealer/aftersales/rsa</code>) để DMS tải danh sách hồ sơ cứu hộ.<br/>
+            2. Đứng ngay tại trang RSA đó, mở Trợ lý rồi bấm <strong>🔄 Quét RSA chưa úp WT</strong> — app sẽ tự bắt đúng API RSA.<br/>
+            3. Nếu vẫn chưa lên phần <strong>Chưa tạo WT</strong>, bấm <strong>🛠️ Copy chẩn đoán API RSA</strong> (ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
+          </div>
+        </div>
+      `;
+    }
+
+    const q = String(state.rsaSearchQuery || '').trim().toLowerCase();
+    const filteredAlerts = (analysis?.alerts || []).filter((a) => {
+      if (state.rsaFilterType !== 'ALL' && a.alertType !== state.rsaFilterType) return false;
+      if (q) {
+        const hay = `${a.rsaCode} ${a.wtCode} ${a.licensePlate} ${a.vin} ${a.cvdvFullName} ${a.rsaStatusLabel} ${a.wtStatusLabel} ${a.location} ${a.issueText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const filterPills = [
+      { id: 'ALL', label: `Tất cả chưa úp (${s.missingTotal})` },
+      { id: 'NO_WT', label: `🔴 Chưa tạo WT (${s.noWtCount})` },
+      { id: 'WT_DRAFT_OPEN', label: `🟡 WT Mở / Nháp (${s.draftOpenWtCount})` },
+      { id: 'WT_RETURNED', label: `↩️ WT Bị trả về (${s.returnedWtCount})` },
+    ];
+
+    const kpiHtml = analysis
+      ? `
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi" style="border-left:4px solid #e11d48;">
+            <div class="s42-kpi-label">🚨 Tổng hồ sơ chưa úp WT</div>
+            <div class="s42-kpi-val" style="color:#e11d48;">${s.missingTotal} <span style="font-size:13px;color:#64748b;">hồ sơ</span></div>
+            <div style="font-size:11px;color:#475569;">Gấp: <strong style="color:#dc2626;">${s.redCount}</strong> • Nhắc sớm: <strong style="color:#b45309;">${s.yellowCount}</strong></div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #dc2626;">
+            <div class="s42-kpi-label">🔴 Đã cứu hộ — Chưa tạo WT</div>
+            <div class="s42-kpi-val" style="color:#dc2626;">${s.noWtCount}</div>
+            <div style="font-size:11px;color:#475569;">Đã quét ${s.totalRsaScanned} RSA (${s.eligibleRsaCount} hợp lệ)</div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #d97706;">
+            <div class="s42-kpi-label">🟡 WT còn Mở / Nháp</div>
+            <div class="s42-kpi-val" style="color:#b45309;">${s.draftOpenWtCount}</div>
+            <div style="font-size:11px;color:#475569;">${s.totalEstimatedOpenWtVnd > 0 ? `Tiền WT tồn: ${fmtVnd(s.totalEstimatedOpenWtVnd)}` : 'Chưa bấm nộp duyệt'}</div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #7c3aed;">
+            <div class="s42-kpi-label">↩️ WT Bị trả về / Đã nộp</div>
+            <div class="s42-kpi-val" style="color:#6d28d9;">${s.returnedWtCount} <span style="font-size:12px;color:#0d8a55;">/ ✅ ${s.submittedOrApprovedCount}</span></div>
+            <div style="font-size:11px;color:#475569;">Đối chiếu trên ${s.totalWtScanned} WT</div>
+          </div>
+        </div>
+      `
+      : '';
+
+    const typeBadge = (a) => {
+      if (a.alertType === 'NO_WT') return `<span class="s42-pill red">🔴 Chưa tạo WT</span>`;
+      if (a.alertType === 'WT_RETURNED') return `<span class="s42-pill red">↩️ WT Bị trả về</span>`;
+      return `<span class="s42-pill yellow">🟡 WT Mở / Nháp</span>`;
+    };
+
+    const bodyHtml = analysis
+      ? `
+        <div class="s42-card">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+            ${filterPills
+              .map(
+                (fp) =>
+                  `<button class="s42-btn s42-rsa-filter-pill ${state.rsaFilterType === fp.id ? 'primary' : ''}" data-rfilter="${fp.id}" type="button" style="font-size:12px;padding:4px 9px;">${esc(fp.label)}</button>`
+              )
+              .join('')}
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+            <input id="s42-rsa-search" class="s42-input" type="text" value="${esc(state.rsaSearchQuery)}" placeholder="Tìm mã RSA, mã WT, biển số, VIN, CVDV..." style="padding:5px 8px;font-size:12px;min-width:180px;flex:1;" />
+          </div>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Phân loại</th>
+                  <th>Mã RSA / Mã WT</th>
+                  <th>Biển số &amp; VIN</th>
+                  <th>Nhân sự / CVDV</th>
+                  <th>Ngày cứu hộ / Tồn</th>
+                  <th>Trạng thái RSA / WT</th>
+                  <th>Ghi chú &amp; Cần xử lý</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  filteredAlerts
+                    .map(
+                      (a, idx) => `<tr>
+                        <td>${idx + 1}</td>
+                        <td>${typeBadge(a)}</td>
+                        <td>
+                          <code>${esc(a.rsaCode)}</code>
+                          ${a.wtCode ? `<div style="font-size:11px;color:#1464f4;font-weight:700;">WT: ${esc(a.wtCode)}</div>` : ''}
+                          ${a.proposedAmount > 0 ? `<div style="font-size:10.5px;color:#0d8a55;">${fmtVnd(a.proposedAmount)}</div>` : ''}
+                        </td>
+                        <td>
+                          <strong>${esc(a.licensePlate)}</strong>
+                          <div style="font-size:10.5px;color:#64748b;">${esc(a.vin)}</div>
+                        </td>
+                        <td><strong>${esc(a.cvdvFullName)}</strong></td>
+                        <td style="white-space:nowrap;">
+                          ${fmtDate(a.rsaDate)}
+                          ${a.daysSinceRsa !== null ? `<div style="font-size:11px;font-weight:700;color:${a.severity === SEVERITY.RED ? '#dc2626' : '#b45309'};">Tồn ${a.daysSinceRsa} ngày</div>` : ''}
+                        </td>
+                        <td style="font-size:11.5px;">
+                          <div>RSA: <strong>${esc(a.rsaStatusLabel)}</strong></div>
+                          <div>WT: <strong style="color:${a.alertType === 'NO_WT' ? '#dc2626' : '#b45309'};">${esc(a.wtStatusLabel)}</strong></div>
+                        </td>
+                        <td style="font-size:11.5px;">
+                          ${a.location ? `<div style="color:#475569;">📍 ${esc(a.location)}</div>` : ''}
+                          ${a.issueText ? `<div style="color:#334155;">• ${esc(a.issueText)}</div>` : ''}
+                          <div style="color:#0f172a;margin-top:2px;">👉 ${esc(a.actionText)}</div>
+                        </td>
+                      </tr>`
+                    )
+                    .join('') ||
+                  `<tr><td colspan="8" style="text-align:center;color:#0d8a55;font-weight:600;">✅ Không có hồ sơ cứu hộ tồn chưa úp WT khớp bộ lọc hiện tại.</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="s42-card" style="background:#f8fafc;border-color:#fda4af;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong style="font-size:13px;">💬 Nhắn Zalo nhắc úp hồ sơ cứu hộ (WT) theo từng nhân sự / CVDV</strong>
+            <button class="s42-btn primary s42-copy-inline" data-ta="s42-rsa-zalo-all" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy toàn bộ</button>
+          </div>
+          <textarea id="s42-rsa-zalo-all" class="s42-zalo-box" rows="6">${esc(analysis.zaloMessageAll)}</textarea>
+          ${
+            (analysis.zaloGroups || []).length > 1
+              ? `<div style="margin-top:8px;display:grid;gap:8px;">
+                  ${analysis.zaloGroups
+                    .map(
+                      (g, gi) => `
+                        <div style="background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:8px;">
+                          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                            <strong style="font-size:12.5px;">👤 ${esc(g.cvdvFullName)} (${g.count} hồ sơ${g.redCount > 0 ? ` • ${g.redCount} gấp` : ''})</strong>
+                            <button class="s42-btn s42-copy-inline" data-ta="s42-rsa-zalo-g-${gi}" type="button" style="padding:3px 8px;font-size:11.5px;">📋 Copy</button>
+                          </div>
+                          <textarea id="s42-rsa-zalo-g-${gi}" class="s42-zalo-box" rows="4">${esc(g.message)}</textarea>
+                        </div>
+                      `
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+      `
+      : `
+        <div class="s42-card" style="background:#fff1f2;border-color:#fda4af;font-size:12.5px;">
+          <strong>🚨 Sẵn sàng rà soát hồ sơ xe đã cứu hộ (RSA) chưa úp ĐX cứu hộ (WT)</strong>
+          <div style="margin-top:4px;color:#475569;line-height:1.5;">
+            Bấm <strong>🔄 Quét RSA chưa úp WT</strong> để đối chiếu toàn bộ sự vụ cứu hộ RSA với danh sách Đề xuất cứu hộ (WT):
+            bắt ngay những xe <strong>đã cứu hộ nhưng chưa tạo WT</strong> và những WT <strong>đang để Mở / Nháp / Bị trả về chưa nộp lại</strong>.
+          </div>
+        </div>
+      `;
+
+    return `
+      <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <strong style="font-size:13.5px;display:block;margin-bottom:4px;">🚨 Rà soát Hồ sơ Cứu hộ (RSA) chưa úp Đề xuất Cứu hộ (WT)</strong>
+        <div style="font-size:12px;color:#475569;margin-bottom:8px;">
+          Đối chiếu 100% CHỈ ĐỌC (GET) giữa danh sách <code>/dealer/aftersales/rsa</code> và <code>warranty/towings</code> để không sót hồ sơ chưa tạo WT hoặc còn Mở / Nháp / Trả về.
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+          <button class="s42-btn primary" id="s42-btn-scan-rsa" type="button" ${state.isScanningRsa ? 'disabled' : ''}>🔄 Quét RSA chưa úp WT</button>
+          <a class="s42-btn" href="${esc(rsaPageUrl)}" style="text-decoration:none;display:inline-flex;align-items:center;">🔗 Mở trang RSA DMS</a>
+          <button class="s42-btn" id="s42-btn-copy-rsa-tsv" type="button" ${analysis ? '' : 'disabled'}>📋 Copy bảng (TSV)</button>
+          <button class="s42-btn" id="s42-btn-export-rsa-xlsx" type="button" ${analysis ? '' : 'disabled'}>📥 Xuất Excel</button>
+          <button class="s42-btn" id="s42-btn-copy-rsa-diag" type="button" ${state.lastRsaDiagJson ? '' : 'disabled'}>🛠️ Copy chẩn đoán API RSA</button>
+        </div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;color:#334155;">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="s42-rsa-only-completed" type="checkbox" ${state.rsaOnlyCompleted ? 'checked' : ''} />
+            Chỉ lọc RSA đã cứu hộ xong (bỏ tick để xem cả RSA đang mở)
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;">
+            Khoảng thời gian:
+            <select id="s42-rsa-lookback" class="s42-input" style="padding:3px 6px;font-size:12px;">
+              <option value="30" ${state.rsaLookbackDays === 30 ? 'selected' : ''}>30 ngày gần nhất</option>
+              <option value="60" ${state.rsaLookbackDays === 60 ? 'selected' : ''}>60 ngày gần nhất</option>
+              <option value="90" ${state.rsaLookbackDays === 90 ? 'selected' : ''}>90 ngày gần nhất</option>
+              <option value="0" ${state.rsaLookbackDays === 0 ? 'selected' : ''}>Tất cả (ALL)</option>
+            </select>
+          </label>
+        </div>
+        ${
+          disc?.winningRsaEndpoint
+            ? `<div style="font-size:11.5px;color:#0d8a55;margin-top:6px;">✅ API RSA đang đọc: <code>${esc(disc.winningRsaEndpoint)}</code> • Đối chiếu trên <code>warranty/towings</code></div>`
+            : ''
+        }
+        <details style="margin-top:8px;font-size:12px;">
+          <summary style="cursor:pointer;color:#475569;">⚙️ Tùy chỉnh đường dẫn API RSA (nếu muốn nhập tay)</summary>
+          <div style="margin-top:6px;max-width:340px;">
+            <label style="display:block;font-size:11px;font-weight:700;">Endpoint danh sách RSA</label>
+            <input id="s42-rsa-ep" class="s42-input" type="text" value="${esc(state.rsaEndpoint)}" placeholder="vd: rsa hoặc rsa-requests" style="width:100%;padding:5px;" />
+          </div>
+        </details>
+      </div>
+      ${noticeHtml}
+      ${kpiHtml}
+      ${bodyHtml}
+    `;
+  }
+
   function renderOpsTab() {
     const ops = state.lastScan?.opsControl || null;
     const returnedWatch = ops?.returnedWatch || { total: 0, lockedCount: 0, urgentCount: 0, items: [], zaloByCvdv: [] };
@@ -13692,6 +15193,19 @@ function mountLevel1Assistant(CONFIG) {
     if (partsCntEl) partsCntEl.textContent = String(partsRedCnt);
     const vehCntEl = overlay.querySelector('#s42-cnt-vehicles');
     if (vehCntEl) vehCntEl.textContent = String(state.vehScan?.analysis?.summary?.totalAll || 0);
+    const rsaMissingCnt = state.rsaScan?.analysis?.summary?.missingTotal || 0;
+    const rsaTabCntEl = overlay.querySelector('#s42-cnt-rsa-tab');
+    if (rsaTabCntEl) rsaTabCntEl.textContent = String(rsaMissingCnt);
+    const rsaQuickBadgeEl = overlay.querySelector('#s42-cnt-rsa-missing');
+    if (rsaQuickBadgeEl) {
+      if (state.rsaScan || rsaMissingCnt > 0) {
+        rsaQuickBadgeEl.textContent = String(rsaMissingCnt);
+        rsaQuickBadgeEl.style.display = 'inline-block';
+        rsaQuickBadgeEl.style.background = rsaMissingCnt > 0 ? '#111827' : '#0d8a55';
+      } else {
+        rsaQuickBadgeEl.style.display = 'none';
+      }
+    }
     const urgCntEl = overlay.querySelector('#s42-cnt-urgent');
     if (urgCntEl) urgCntEl.textContent = String(urgentTotal);
 
@@ -13700,6 +15214,7 @@ function mountLevel1Assistant(CONFIG) {
     });
 
     if (state.activeTab === 'briefing') bodyEl.innerHTML = renderBriefingTab();
+    else if (state.activeTab === 'rsa') bodyEl.innerHTML = renderRsaTab();
     else if (state.activeTab === 'revenue') bodyEl.innerHTML = renderRevenueTab();
     else if (state.activeTab === 'vehicles') bodyEl.innerHTML = renderVehiclesTab();
     else if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
@@ -13712,6 +15227,66 @@ function mountLevel1Assistant(CONFIG) {
     else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
 
     bindDynamicEvents();
+  }
+
+  async function runRsaMissingWtScan() {
+    if (state.isScanningRsa) return;
+    const epInp = bodyEl.querySelector('#s42-rsa-ep');
+    if (epInp) {
+      const badEp = /^(exports|inventory\/adjustments|warranty\/towings|warranty\/claims|work-orders)(\/|$)/i;
+      const rawEp = epInp.value.trim();
+      state.rsaEndpoint = badEp.test(rawEp) ? '' : rawEp;
+    }
+    state.isScanningRsa = true;
+    closeMediaDrawer();
+    state.activeTab = 'rsa';
+    renderActiveTab();
+
+    const quickBtn = overlay.querySelector('#s42-btn-scan-rsa-quick');
+    const tabBtn = bodyEl.querySelector('#s42-btn-scan-rsa');
+    if (quickBtn) quickBtn.disabled = true;
+    if (tabBtn) tabBtn.disabled = true;
+
+    statusEl.textContent = 'Đang đối chiếu hồ sơ cứu hộ RSA với Đề xuất cứu hộ (WT) Mở / Nháp / Chưa úp...';
+    try {
+      const res = await scanRsaMissingWt({
+        config: getEffectiveConfig(),
+        customRsaEndpoint: state.rsaEndpoint,
+        onlyCompletedRsa: state.rsaOnlyCompleted,
+        lookbackDays: state.rsaLookbackDays,
+        onProgress: (m) => {
+          statusEl.textContent = m;
+        },
+      });
+      state.rsaScan = res;
+      state.lastRsaDiagJson = JSON.stringify(res.discovery?.diagnosticJson || {}, null, 2);
+      if (res.discovery?.winningRsaEndpoint) {
+        state.rsaEndpoint = res.discovery.winningRsaEndpoint;
+      }
+      persistState();
+      if (res.sessionExpired) {
+        statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
+        toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
+      } else {
+        const s = res.analysis.summary;
+        const rlTxt = res.rateLimited ? ' (DMS tạm giới hạn 429 ở cuối)' : '';
+        statusEl.textContent = `RSA → WT: Có ${s.missingTotal} hồ sơ cần xử lý (${s.noWtCount} chưa tạo WT • ${s.draftOpenWtCount} WT Mở/Nháp • ${s.returnedWtCount} bị trả về)${rlTxt}.`;
+        toast(
+          s.missingTotal > 0
+            ? `Phát hiện ${s.missingTotal} hồ sơ cứu hộ chưa úp xong WT (${s.noWtCount} chưa tạo, ${s.draftOpenWtCount} mở/nháp)!`
+            : 'Tuyệt vời! Không có hồ sơ cứu hộ / WT tồn chưa úp.'
+        );
+      }
+      renderActiveTab();
+    } catch (err) {
+      statusEl.textContent = 'Lỗi quét RSA chưa úp WT: ' + err.message;
+      toast('Lỗi quét RSA chưa úp WT: ' + err.message);
+    } finally {
+      state.isScanningRsa = false;
+      if (quickBtn) quickBtn.disabled = false;
+      const refreshedTabBtn = bodyEl.querySelector('#s42-btn-scan-rsa');
+      if (refreshedTabBtn) refreshedTabBtn.disabled = false;
+    }
   }
 
   async function runWoMissingWcDeepScan() {
@@ -13785,11 +15360,12 @@ function mountLevel1Assistant(CONFIG) {
       partsAudit: state.partsScan?.audit || null,
       dailyRevenue: state.revScan?.report || null,
       vehicleStock: state.vehScan?.analysis || null,
+      rsaMissingWt: state.rsaScan?.analysis || null,
     };
   }
 
   async function syncScanToMobile(silent = false) {
-    if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan) return;
+    if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan && !state.rsaScan) return;
     if (!state.githubGistToken) return;
     try {
       const payload = buildMobileSyncPayload(state.lastScan || { wcResults: [], wtResults: [] }, buildFullSyncOptions());
@@ -14258,6 +15834,100 @@ function mountLevel1Assistant(CONFIG) {
         if (!state.lastVehDiagJson) return;
         await copyClipboard(state.lastVehDiagJson);
         toast('Đã copy chẩn đoán API Xe mới (đã ẩn PII)! Anh dán gửi em nha.');
+      });
+    }
+
+    // Tab 🚨 RSA chưa úp WT (Mở / Nháp / Bị trả về)
+    const scanRsaBtn = bodyEl.querySelector('#s42-btn-scan-rsa');
+    if (scanRsaBtn) {
+      scanRsaBtn.addEventListener('click', () => runRsaMissingWtScan());
+    }
+
+    bodyEl.querySelectorAll('.s42-rsa-filter-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.rsaFilterType = btn.getAttribute('data-rfilter') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    const rsaOnlyCompChk = bodyEl.querySelector('#s42-rsa-only-completed');
+    if (rsaOnlyCompChk) {
+      rsaOnlyCompChk.addEventListener('change', () => {
+        state.rsaOnlyCompleted = rsaOnlyCompChk.checked;
+        persistState();
+        if (state.rsaScan) runRsaMissingWtScan();
+      });
+    }
+
+    const rsaLookbackSel = bodyEl.querySelector('#s42-rsa-lookback');
+    if (rsaLookbackSel) {
+      rsaLookbackSel.addEventListener('change', () => {
+        state.rsaLookbackDays = Number(rsaLookbackSel.value || 0);
+        persistState();
+        if (state.rsaScan) runRsaMissingWtScan();
+      });
+    }
+
+    const rsaSearchInp = bodyEl.querySelector('#s42-rsa-search');
+    if (rsaSearchInp) {
+      rsaSearchInp.addEventListener('input', () => {
+        state.rsaSearchQuery = rsaSearchInp.value || '';
+        clearTimeout(rsaSearchInp._t);
+        rsaSearchInp._t = setTimeout(() => {
+          const curPos = rsaSearchInp.selectionStart || 0;
+          renderActiveTab();
+          const nextInp = bodyEl.querySelector('#s42-rsa-search');
+          if (nextInp) {
+            nextInp.focus();
+            try {
+              nextInp.setSelectionRange(curPos, curPos);
+            } catch (_) {
+              // bỏ qua
+            }
+          }
+        }, 250);
+      });
+    }
+
+    const copyRsaTsvBtn = bodyEl.querySelector('#s42-btn-copy-rsa-tsv');
+    if (copyRsaTsvBtn) {
+      copyRsaTsvBtn.addEventListener('click', async () => {
+        const analysis = state.rsaScan?.analysis;
+        if (!analysis) return toast('Chưa có dữ liệu RSA chưa úp WT để copy.');
+        await copyClipboard(analysis.tsvText);
+        toast(`Đã copy bảng TSV (${analysis.summary.missingTotal} hồ sơ RSA/WT) để dán Excel!`);
+      });
+    }
+
+    const exportRsaXlsxBtn = bodyEl.querySelector('#s42-btn-export-rsa-xlsx');
+    if (exportRsaXlsxBtn) {
+      exportRsaXlsxBtn.addEventListener('click', async () => {
+        const analysis = state.rsaScan?.analysis;
+        if (!analysis) return toast('Chưa có dữ liệu RSA chưa úp WT để xuất Excel.');
+        try {
+          exportRsaXlsxBtn.disabled = true;
+          const XLSX = await loadSheetJsOnDemand();
+          const sheets = buildRsaMissingWtExcelSheets(analysis);
+          const wb = XLSX.utils.book_new();
+          for (const sh of sheets) {
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sh.rows), sh.name);
+          }
+          XLSX.writeFile(wb, `S42001_RSA_ChuaUp_WT_${new Date().toISOString().slice(0, 10)}.xlsx`);
+          toast(`Đã xuất Excel RSA chưa úp WT (${analysis.summary.missingTotal} hồ sơ)!`);
+        } catch (err) {
+          toast('Lỗi xuất Excel: ' + err.message);
+        } finally {
+          exportRsaXlsxBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyRsaDiagBtn = bodyEl.querySelector('#s42-btn-copy-rsa-diag');
+    if (copyRsaDiagBtn) {
+      copyRsaDiagBtn.addEventListener('click', async () => {
+        if (!state.lastRsaDiagJson) return;
+        await copyClipboard(state.lastRsaDiagJson);
+        toast('Đã copy chẩn đoán API RSA (đã ẩn PII)! Anh dán gửi em nha.');
       });
     }
 
@@ -14823,6 +16493,7 @@ function mountLevel1Assistant(CONFIG) {
 
   overlay.querySelector('#s42-btn-scan-l1').addEventListener('click', () => runScan('pending_l1', false));
   overlay.querySelector('#s42-btn-scan-wo-quick').addEventListener('click', () => runWoMissingWcDeepScan());
+  overlay.querySelector('#s42-btn-scan-rsa-quick').addEventListener('click', () => runRsaMissingWtScan());
   overlay.querySelector('#s42-btn-scan-recent').addEventListener('click', () => runScan('recent_5', false));
 
   overlay.querySelector('#s42-autopoll-chk').addEventListener('change', (e) => {

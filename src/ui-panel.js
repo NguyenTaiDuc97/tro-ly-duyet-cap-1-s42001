@@ -25,6 +25,7 @@ import {
   scanDailyRevenueData,
   scanLevel1Queue,
   scanPartsOrders,
+  scanRsaMissingWt,
   scanSettledWoMissingWc,
   scanTier2History,
   scanVehicleStock,
@@ -32,6 +33,7 @@ import {
 import { buildMissingWcTsv, buildMissingWcZaloGroups, buildMorningBriefing } from './ops-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
 import { buildVehicleStockExcelSheets, initPassiveSalesApiObserver, vehFmtVndShort } from './vehicle-stock.js';
+import { buildRsaMissingWtExcelSheets, initPassiveRsaApiObserver } from './rsa-control.js';
 import { dumpSample } from './dump-sample.js';
 import {
   QUICK_PHOTO_DEFECTS,
@@ -123,6 +125,7 @@ function loadSheetJsOnDemand() {
 export function mountLevel1Assistant(CONFIG) {
   if (document.getElementById('s42001-l1-fab')) return;
   initPassiveSalesApiObserver(CONFIG?.api?.baseUrl);
+  initPassiveRsaApiObserver(CONFIG?.api?.baseUrl);
 
   const saved = safeLoadState();
   const state = {
@@ -199,6 +202,19 @@ export function mountLevel1Assistant(CONFIG) {
     vehSearchQuery: '',
     isScanningVehicles: false,
     lastVehDiagJson: '',
+    rsaEndpoint: /^(exports|inventory\/adjustments|warranty\/towings|warranty\/claims|work-orders)(\/|$)/i.test(
+      String(saved.rsaEndpoint || '').trim()
+    )
+      ? ''
+      : String(saved.rsaEndpoint || CONFIG?.rsaControl?.customRsaEndpoint || ''),
+    rsaScan: null,
+    rsaFilterType: 'ALL',
+    rsaSearchQuery: '',
+    rsaOnlyCompleted:
+      saved.rsaOnlyCompleted !== undefined ? Boolean(saved.rsaOnlyCompleted) : CONFIG?.rsaControl?.onlyCompletedRsa !== false,
+    rsaLookbackDays: Number(saved.rsaLookbackDays ?? CONFIG?.rsaControl?.lookbackDays ?? 60),
+    isScanningRsa: false,
+    lastRsaDiagJson: '',
     opsSubTab: 'wo',
     revDate: (() => {
       const d = new Date();
@@ -247,6 +263,11 @@ export function mountLevel1Assistant(CONFIG) {
       if (state.vehOrderEndpoint) cloned.vehicleStock.customOrderEndpoint = state.vehOrderEndpoint;
       if (state.vehReceivableEndpoint) cloned.vehicleStock.customReceivableEndpoint = state.vehReceivableEndpoint;
     }
+    if (cloned.rsaControl) {
+      if (state.rsaEndpoint) cloned.rsaControl.customRsaEndpoint = state.rsaEndpoint;
+      cloned.rsaControl.onlyCompletedRsa = state.rsaOnlyCompleted;
+      cloned.rsaControl.lookbackDays = state.rsaLookbackDays;
+    }
     return cloned;
   }
 
@@ -284,6 +305,9 @@ export function mountLevel1Assistant(CONFIG) {
       vehInventoryEndpoint: state.vehInventoryEndpoint,
       vehOrderEndpoint: state.vehOrderEndpoint,
       vehReceivableEndpoint: state.vehReceivableEndpoint,
+      rsaEndpoint: state.rsaEndpoint,
+      rsaOnlyCompleted: state.rsaOnlyCompleted,
+      rsaLookbackDays: state.rsaLookbackDays,
       woAgingRedDays: state.woAgingRedDays,
       woMissingLookbackDays: state.woMissingLookbackDays,
       woMissingSettledOnly: state.woMissingSettledOnly,
@@ -539,12 +563,13 @@ export function mountLevel1Assistant(CONFIG) {
     <div id="s42001-l1-modal" role="dialog" aria-label="Trợ lý duyệt cấp 1 S42001">
       <div class="s42-head">
         <div>
-          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.7.3</span></div>
-          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
+          <div class="s42-head-title">Trợ lý Kiểm soát DMS &amp; Duyệt cấp 1 – S42001 <span style="font-size:11px;background:#1464f4;padding:2px 7px;border-radius:999px;margin-left:4px;">v1.8.0</span></div>
+          <div class="s42-head-sub">CHỈ ĐỌC (GET-only) • RSA chưa úp WT • Kho xe mới • Doanh thu ngày • Duyệt WC/WT • Phụ tùng VOR • Săn WO/WCS • KPI</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button class="s42-btn ok" id="s42-btn-scan-l1" type="button">🔄 Quét toàn xưởng</button>
           <button class="s42-btn" id="s42-btn-scan-wo-quick" type="button" style="background:#f59e0b;color:#111827;border-color:#d97706;font-weight:700;" title="Bấm 1 cái biết ngay bao nhiêu lệnh WO hạng mục W đã quyết toán chưa úp bảo hành lên WC">🔎 WO chưa úp WC <span id="s42-cnt-wo-missing" style="display:none;background:#dc2626;color:#fff;padding:1px 6px;border-radius:999px;font-size:11px;margin-left:3px;">0</span></button>
+          <button class="s42-btn" id="s42-btn-scan-rsa-quick" type="button" style="background:#e11d48;color:#fff;border-color:#be123c;font-weight:700;" title="Bấm 1 cái rà soát các hồ sơ xe đã cứu hộ (RSA) nhưng chưa úp ĐX cứu hộ (WT) hoặc WT còn mở/nháp/trả về">🚨 RSA chưa úp WT <span id="s42-cnt-rsa-missing" style="display:none;background:#111827;color:#fff;padding:1px 6px;border-radius:999px;font-size:11px;margin-left:3px;">0</span></button>
           <button class="s42-btn" id="s42-btn-scan-recent" type="button" title="Chạy thử trên 5 WC &amp; 5 WT gần nhất để đối chiếu tay">🧪 Thử 5 WC + 5 WT</button>
           <button class="s42-btn" id="s42-btn-close" type="button">✕ Đóng</button>
         </div>
@@ -553,6 +578,7 @@ export function mountLevel1Assistant(CONFIG) {
       <div class="s42-toolbar">
         <div class="s42-tabs">
           <button class="s42-tab" data-tab="briefing" type="button">☀️ Việc gấp (<span id="s42-cnt-urgent">0</span>)</button>
+          <button class="s42-tab" data-tab="rsa" type="button">🚨 RSA→WT (<span id="s42-cnt-rsa-tab">0</span>)</button>
           <button class="s42-tab" data-tab="revenue" type="button">💰 Doanh thu</button>
           <button class="s42-tab" data-tab="vehicles" type="button">🚗 Kho xe mới (<span id="s42-cnt-vehicles">0</span>)</button>
           <button class="s42-tab active" data-tab="zalo" type="button">💬 Nhắn Zalo</button>
@@ -2693,6 +2719,250 @@ export function mountLevel1Assistant(CONFIG) {
     `;
   }
 
+  function renderRsaTab() {
+    const rs = state.rsaScan;
+    const disc = rs?.discovery;
+    const analysis = rs?.analysis;
+    const s = analysis?.summary || {
+      totalRsaScanned: 0,
+      eligibleRsaCount: 0,
+      totalWtScanned: 0,
+      submittedOrApprovedCount: 0,
+      missingTotal: 0,
+      noWtCount: 0,
+      draftOpenWtCount: 0,
+      returnedWtCount: 0,
+      redCount: 0,
+      yellowCount: 0,
+      totalEstimatedOpenWtVnd: 0,
+    };
+    const rsaPageUrl =
+      CONFIG?.rsaControl?.rsaPageUrl ||
+      'https://dealer-portal.vinfast.com/dealer/aftersales/rsa#rsaCreatedDatePreset=ALL&rsaDatePreset=ALL&rsaLimit=20&rsaPage=1';
+
+    let noticeHtml = '';
+    if (rs?.sessionExpired) {
+      noticeHtml = `<div class="s42-card" style="background:#fef2f2;border-color:#dc2626;font-size:12.5px;">⚠️ Phiên đăng nhập DMS hết hạn (HTTP 401). Anh tải lại trang DMS rồi bấm <strong>🔄 Quét RSA chưa úp WT</strong> lại nha.</div>`;
+    } else if (rs?.rateLimited) {
+      noticeHtml = `<div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">⚠️ DMS tạm giới hạn tốc độ (HTTP 429) — bảng dưới vẫn giữ phần dữ liệu đã đọc được.</div>`;
+    } else if (rs && !disc?.winningRsaEndpoint) {
+      const curPath = disc?.diagnosticJson?.currentPagePath || window.location.pathname || '';
+      const onRsaPage = /\/aftersales\/rsa/i.test(curPath);
+      noticeHtml = `
+        <div class="s42-card" style="background:#fffbeb;border-color:#f59e0b;font-size:12.5px;">
+          <strong>🔎 Đã quét xong toàn bộ WT đang Mở / Nháp / Bị trả về (${s.draftOpenWtCount + s.returnedWtCount} hồ sơ), nhưng chưa bắt được API danh sách RSA</strong>
+          <div style="margin-top:4px;color:#475569;line-height:1.5;">
+            Trang DMS đang đứng: <code>${esc(curPath || '/')}</code>${onRsaPage ? '' : ' <strong style="color:#b91c1c;">(chưa mở trang RSA!)</strong>'}<br/>
+            1. Anh bấm <strong>🔗 Mở trang RSA DMS</strong> (<code>/dealer/aftersales/rsa</code>) để DMS tải danh sách hồ sơ cứu hộ.<br/>
+            2. Đứng ngay tại trang RSA đó, mở Trợ lý rồi bấm <strong>🔄 Quét RSA chưa úp WT</strong> — app sẽ tự bắt đúng API RSA.<br/>
+            3. Nếu vẫn chưa lên phần <strong>Chưa tạo WT</strong>, bấm <strong>🛠️ Copy chẩn đoán API RSA</strong> (ẩn sạch PII) gửi em để em map chuẩn 100% tên API thật nha!
+          </div>
+        </div>
+      `;
+    }
+
+    const q = String(state.rsaSearchQuery || '').trim().toLowerCase();
+    const filteredAlerts = (analysis?.alerts || []).filter((a) => {
+      if (state.rsaFilterType !== 'ALL' && a.alertType !== state.rsaFilterType) return false;
+      if (q) {
+        const hay = `${a.rsaCode} ${a.wtCode} ${a.licensePlate} ${a.vin} ${a.cvdvFullName} ${a.rsaStatusLabel} ${a.wtStatusLabel} ${a.location} ${a.issueText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const filterPills = [
+      { id: 'ALL', label: `Tất cả chưa úp (${s.missingTotal})` },
+      { id: 'NO_WT', label: `🔴 Chưa tạo WT (${s.noWtCount})` },
+      { id: 'WT_DRAFT_OPEN', label: `🟡 WT Mở / Nháp (${s.draftOpenWtCount})` },
+      { id: 'WT_RETURNED', label: `↩️ WT Bị trả về (${s.returnedWtCount})` },
+    ];
+
+    const kpiHtml = analysis
+      ? `
+        <div class="s42-kpi-grid">
+          <div class="s42-kpi" style="border-left:4px solid #e11d48;">
+            <div class="s42-kpi-label">🚨 Tổng hồ sơ chưa úp WT</div>
+            <div class="s42-kpi-val" style="color:#e11d48;">${s.missingTotal} <span style="font-size:13px;color:#64748b;">hồ sơ</span></div>
+            <div style="font-size:11px;color:#475569;">Gấp: <strong style="color:#dc2626;">${s.redCount}</strong> • Nhắc sớm: <strong style="color:#b45309;">${s.yellowCount}</strong></div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #dc2626;">
+            <div class="s42-kpi-label">🔴 Đã cứu hộ — Chưa tạo WT</div>
+            <div class="s42-kpi-val" style="color:#dc2626;">${s.noWtCount}</div>
+            <div style="font-size:11px;color:#475569;">Đã quét ${s.totalRsaScanned} RSA (${s.eligibleRsaCount} hợp lệ)</div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #d97706;">
+            <div class="s42-kpi-label">🟡 WT còn Mở / Nháp</div>
+            <div class="s42-kpi-val" style="color:#b45309;">${s.draftOpenWtCount}</div>
+            <div style="font-size:11px;color:#475569;">${s.totalEstimatedOpenWtVnd > 0 ? `Tiền WT tồn: ${fmtVnd(s.totalEstimatedOpenWtVnd)}` : 'Chưa bấm nộp duyệt'}</div>
+          </div>
+          <div class="s42-kpi" style="border-left:4px solid #7c3aed;">
+            <div class="s42-kpi-label">↩️ WT Bị trả về / Đã nộp</div>
+            <div class="s42-kpi-val" style="color:#6d28d9;">${s.returnedWtCount} <span style="font-size:12px;color:#0d8a55;">/ ✅ ${s.submittedOrApprovedCount}</span></div>
+            <div style="font-size:11px;color:#475569;">Đối chiếu trên ${s.totalWtScanned} WT</div>
+          </div>
+        </div>
+      `
+      : '';
+
+    const typeBadge = (a) => {
+      if (a.alertType === 'NO_WT') return `<span class="s42-pill red">🔴 Chưa tạo WT</span>`;
+      if (a.alertType === 'WT_RETURNED') return `<span class="s42-pill red">↩️ WT Bị trả về</span>`;
+      return `<span class="s42-pill yellow">🟡 WT Mở / Nháp</span>`;
+    };
+
+    const bodyHtml = analysis
+      ? `
+        <div class="s42-card">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+            ${filterPills
+              .map(
+                (fp) =>
+                  `<button class="s42-btn s42-rsa-filter-pill ${state.rsaFilterType === fp.id ? 'primary' : ''}" data-rfilter="${fp.id}" type="button" style="font-size:12px;padding:4px 9px;">${esc(fp.label)}</button>`
+              )
+              .join('')}
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+            <input id="s42-rsa-search" class="s42-input" type="text" value="${esc(state.rsaSearchQuery)}" placeholder="Tìm mã RSA, mã WT, biển số, VIN, CVDV..." style="padding:5px 8px;font-size:12px;min-width:180px;flex:1;" />
+          </div>
+          <div class="s42-table-wrap">
+            <table class="s42-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Phân loại</th>
+                  <th>Mã RSA / Mã WT</th>
+                  <th>Biển số &amp; VIN</th>
+                  <th>Nhân sự / CVDV</th>
+                  <th>Ngày cứu hộ / Tồn</th>
+                  <th>Trạng thái RSA / WT</th>
+                  <th>Ghi chú &amp; Cần xử lý</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  filteredAlerts
+                    .map(
+                      (a, idx) => `<tr>
+                        <td>${idx + 1}</td>
+                        <td>${typeBadge(a)}</td>
+                        <td>
+                          <code>${esc(a.rsaCode)}</code>
+                          ${a.wtCode ? `<div style="font-size:11px;color:#1464f4;font-weight:700;">WT: ${esc(a.wtCode)}</div>` : ''}
+                          ${a.proposedAmount > 0 ? `<div style="font-size:10.5px;color:#0d8a55;">${fmtVnd(a.proposedAmount)}</div>` : ''}
+                        </td>
+                        <td>
+                          <strong>${esc(a.licensePlate)}</strong>
+                          <div style="font-size:10.5px;color:#64748b;">${esc(a.vin)}</div>
+                        </td>
+                        <td><strong>${esc(a.cvdvFullName)}</strong></td>
+                        <td style="white-space:nowrap;">
+                          ${fmtDate(a.rsaDate)}
+                          ${a.daysSinceRsa !== null ? `<div style="font-size:11px;font-weight:700;color:${a.severity === SEVERITY.RED ? '#dc2626' : '#b45309'};">Tồn ${a.daysSinceRsa} ngày</div>` : ''}
+                        </td>
+                        <td style="font-size:11.5px;">
+                          <div>RSA: <strong>${esc(a.rsaStatusLabel)}</strong></div>
+                          <div>WT: <strong style="color:${a.alertType === 'NO_WT' ? '#dc2626' : '#b45309'};">${esc(a.wtStatusLabel)}</strong></div>
+                        </td>
+                        <td style="font-size:11.5px;">
+                          ${a.location ? `<div style="color:#475569;">📍 ${esc(a.location)}</div>` : ''}
+                          ${a.issueText ? `<div style="color:#334155;">• ${esc(a.issueText)}</div>` : ''}
+                          <div style="color:#0f172a;margin-top:2px;">👉 ${esc(a.actionText)}</div>
+                        </td>
+                      </tr>`
+                    )
+                    .join('') ||
+                  `<tr><td colspan="8" style="text-align:center;color:#0d8a55;font-weight:600;">✅ Không có hồ sơ cứu hộ tồn chưa úp WT khớp bộ lọc hiện tại.</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="s42-card" style="background:#f8fafc;border-color:#fda4af;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong style="font-size:13px;">💬 Nhắn Zalo nhắc úp hồ sơ cứu hộ (WT) theo từng nhân sự / CVDV</strong>
+            <button class="s42-btn primary s42-copy-inline" data-ta="s42-rsa-zalo-all" type="button" style="padding:4px 10px;font-size:12px;">📋 Copy toàn bộ</button>
+          </div>
+          <textarea id="s42-rsa-zalo-all" class="s42-zalo-box" rows="6">${esc(analysis.zaloMessageAll)}</textarea>
+          ${
+            (analysis.zaloGroups || []).length > 1
+              ? `<div style="margin-top:8px;display:grid;gap:8px;">
+                  ${analysis.zaloGroups
+                    .map(
+                      (g, gi) => `
+                        <div style="background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:8px;">
+                          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                            <strong style="font-size:12.5px;">👤 ${esc(g.cvdvFullName)} (${g.count} hồ sơ${g.redCount > 0 ? ` • ${g.redCount} gấp` : ''})</strong>
+                            <button class="s42-btn s42-copy-inline" data-ta="s42-rsa-zalo-g-${gi}" type="button" style="padding:3px 8px;font-size:11.5px;">📋 Copy</button>
+                          </div>
+                          <textarea id="s42-rsa-zalo-g-${gi}" class="s42-zalo-box" rows="4">${esc(g.message)}</textarea>
+                        </div>
+                      `
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+      `
+      : `
+        <div class="s42-card" style="background:#fff1f2;border-color:#fda4af;font-size:12.5px;">
+          <strong>🚨 Sẵn sàng rà soát hồ sơ xe đã cứu hộ (RSA) chưa úp ĐX cứu hộ (WT)</strong>
+          <div style="margin-top:4px;color:#475569;line-height:1.5;">
+            Bấm <strong>🔄 Quét RSA chưa úp WT</strong> để đối chiếu toàn bộ sự vụ cứu hộ RSA với danh sách Đề xuất cứu hộ (WT):
+            bắt ngay những xe <strong>đã cứu hộ nhưng chưa tạo WT</strong> và những WT <strong>đang để Mở / Nháp / Bị trả về chưa nộp lại</strong>.
+          </div>
+        </div>
+      `;
+
+    return `
+      <div class="s42-card" style="background:#f8fafc;border-color:#cbd5e1;">
+        <strong style="font-size:13.5px;display:block;margin-bottom:4px;">🚨 Rà soát Hồ sơ Cứu hộ (RSA) chưa úp Đề xuất Cứu hộ (WT)</strong>
+        <div style="font-size:12px;color:#475569;margin-bottom:8px;">
+          Đối chiếu 100% CHỈ ĐỌC (GET) giữa danh sách <code>/dealer/aftersales/rsa</code> và <code>warranty/towings</code> để không sót hồ sơ chưa tạo WT hoặc còn Mở / Nháp / Trả về.
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+          <button class="s42-btn primary" id="s42-btn-scan-rsa" type="button" ${state.isScanningRsa ? 'disabled' : ''}>🔄 Quét RSA chưa úp WT</button>
+          <a class="s42-btn" href="${esc(rsaPageUrl)}" style="text-decoration:none;display:inline-flex;align-items:center;">🔗 Mở trang RSA DMS</a>
+          <button class="s42-btn" id="s42-btn-copy-rsa-tsv" type="button" ${analysis ? '' : 'disabled'}>📋 Copy bảng (TSV)</button>
+          <button class="s42-btn" id="s42-btn-export-rsa-xlsx" type="button" ${analysis ? '' : 'disabled'}>📥 Xuất Excel</button>
+          <button class="s42-btn" id="s42-btn-copy-rsa-diag" type="button" ${state.lastRsaDiagJson ? '' : 'disabled'}>🛠️ Copy chẩn đoán API RSA</button>
+        </div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;color:#334155;">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="s42-rsa-only-completed" type="checkbox" ${state.rsaOnlyCompleted ? 'checked' : ''} />
+            Chỉ lọc RSA đã cứu hộ xong (bỏ tick để xem cả RSA đang mở)
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;">
+            Khoảng thời gian:
+            <select id="s42-rsa-lookback" class="s42-input" style="padding:3px 6px;font-size:12px;">
+              <option value="30" ${state.rsaLookbackDays === 30 ? 'selected' : ''}>30 ngày gần nhất</option>
+              <option value="60" ${state.rsaLookbackDays === 60 ? 'selected' : ''}>60 ngày gần nhất</option>
+              <option value="90" ${state.rsaLookbackDays === 90 ? 'selected' : ''}>90 ngày gần nhất</option>
+              <option value="0" ${state.rsaLookbackDays === 0 ? 'selected' : ''}>Tất cả (ALL)</option>
+            </select>
+          </label>
+        </div>
+        ${
+          disc?.winningRsaEndpoint
+            ? `<div style="font-size:11.5px;color:#0d8a55;margin-top:6px;">✅ API RSA đang đọc: <code>${esc(disc.winningRsaEndpoint)}</code> • Đối chiếu trên <code>warranty/towings</code></div>`
+            : ''
+        }
+        <details style="margin-top:8px;font-size:12px;">
+          <summary style="cursor:pointer;color:#475569;">⚙️ Tùy chỉnh đường dẫn API RSA (nếu muốn nhập tay)</summary>
+          <div style="margin-top:6px;max-width:340px;">
+            <label style="display:block;font-size:11px;font-weight:700;">Endpoint danh sách RSA</label>
+            <input id="s42-rsa-ep" class="s42-input" type="text" value="${esc(state.rsaEndpoint)}" placeholder="vd: rsa hoặc rsa-requests" style="width:100%;padding:5px;" />
+          </div>
+        </details>
+      </div>
+      ${noticeHtml}
+      ${kpiHtml}
+      ${bodyHtml}
+    `;
+  }
+
   function renderOpsTab() {
     const ops = state.lastScan?.opsControl || null;
     const returnedWatch = ops?.returnedWatch || { total: 0, lockedCount: 0, urgentCount: 0, items: [], zaloByCvdv: [] };
@@ -3280,6 +3550,19 @@ export function mountLevel1Assistant(CONFIG) {
     if (partsCntEl) partsCntEl.textContent = String(partsRedCnt);
     const vehCntEl = overlay.querySelector('#s42-cnt-vehicles');
     if (vehCntEl) vehCntEl.textContent = String(state.vehScan?.analysis?.summary?.totalAll || 0);
+    const rsaMissingCnt = state.rsaScan?.analysis?.summary?.missingTotal || 0;
+    const rsaTabCntEl = overlay.querySelector('#s42-cnt-rsa-tab');
+    if (rsaTabCntEl) rsaTabCntEl.textContent = String(rsaMissingCnt);
+    const rsaQuickBadgeEl = overlay.querySelector('#s42-cnt-rsa-missing');
+    if (rsaQuickBadgeEl) {
+      if (state.rsaScan || rsaMissingCnt > 0) {
+        rsaQuickBadgeEl.textContent = String(rsaMissingCnt);
+        rsaQuickBadgeEl.style.display = 'inline-block';
+        rsaQuickBadgeEl.style.background = rsaMissingCnt > 0 ? '#111827' : '#0d8a55';
+      } else {
+        rsaQuickBadgeEl.style.display = 'none';
+      }
+    }
     const urgCntEl = overlay.querySelector('#s42-cnt-urgent');
     if (urgCntEl) urgCntEl.textContent = String(urgentTotal);
 
@@ -3288,6 +3571,7 @@ export function mountLevel1Assistant(CONFIG) {
     });
 
     if (state.activeTab === 'briefing') bodyEl.innerHTML = renderBriefingTab();
+    else if (state.activeTab === 'rsa') bodyEl.innerHTML = renderRsaTab();
     else if (state.activeTab === 'revenue') bodyEl.innerHTML = renderRevenueTab();
     else if (state.activeTab === 'vehicles') bodyEl.innerHTML = renderVehiclesTab();
     else if (state.activeTab === 'zalo') bodyEl.innerHTML = renderZaloTab();
@@ -3300,6 +3584,66 @@ export function mountLevel1Assistant(CONFIG) {
     else if (state.activeTab === 'config') bodyEl.innerHTML = renderConfigTab();
 
     bindDynamicEvents();
+  }
+
+  async function runRsaMissingWtScan() {
+    if (state.isScanningRsa) return;
+    const epInp = bodyEl.querySelector('#s42-rsa-ep');
+    if (epInp) {
+      const badEp = /^(exports|inventory\/adjustments|warranty\/towings|warranty\/claims|work-orders)(\/|$)/i;
+      const rawEp = epInp.value.trim();
+      state.rsaEndpoint = badEp.test(rawEp) ? '' : rawEp;
+    }
+    state.isScanningRsa = true;
+    closeMediaDrawer();
+    state.activeTab = 'rsa';
+    renderActiveTab();
+
+    const quickBtn = overlay.querySelector('#s42-btn-scan-rsa-quick');
+    const tabBtn = bodyEl.querySelector('#s42-btn-scan-rsa');
+    if (quickBtn) quickBtn.disabled = true;
+    if (tabBtn) tabBtn.disabled = true;
+
+    statusEl.textContent = 'Đang đối chiếu hồ sơ cứu hộ RSA với Đề xuất cứu hộ (WT) Mở / Nháp / Chưa úp...';
+    try {
+      const res = await scanRsaMissingWt({
+        config: getEffectiveConfig(),
+        customRsaEndpoint: state.rsaEndpoint,
+        onlyCompletedRsa: state.rsaOnlyCompleted,
+        lookbackDays: state.rsaLookbackDays,
+        onProgress: (m) => {
+          statusEl.textContent = m;
+        },
+      });
+      state.rsaScan = res;
+      state.lastRsaDiagJson = JSON.stringify(res.discovery?.diagnosticJson || {}, null, 2);
+      if (res.discovery?.winningRsaEndpoint) {
+        state.rsaEndpoint = res.discovery.winningRsaEndpoint;
+      }
+      persistState();
+      if (res.sessionExpired) {
+        statusEl.textContent = 'Phiên DMS hết hạn (401) — hãy tải lại trang DMS rồi thử lại.';
+        toast('Phiên DMS đã hết hạn, hãy tải lại trang DMS nha!');
+      } else {
+        const s = res.analysis.summary;
+        const rlTxt = res.rateLimited ? ' (DMS tạm giới hạn 429 ở cuối)' : '';
+        statusEl.textContent = `RSA → WT: Có ${s.missingTotal} hồ sơ cần xử lý (${s.noWtCount} chưa tạo WT • ${s.draftOpenWtCount} WT Mở/Nháp • ${s.returnedWtCount} bị trả về)${rlTxt}.`;
+        toast(
+          s.missingTotal > 0
+            ? `Phát hiện ${s.missingTotal} hồ sơ cứu hộ chưa úp xong WT (${s.noWtCount} chưa tạo, ${s.draftOpenWtCount} mở/nháp)!`
+            : 'Tuyệt vời! Không có hồ sơ cứu hộ / WT tồn chưa úp.'
+        );
+      }
+      renderActiveTab();
+    } catch (err) {
+      statusEl.textContent = 'Lỗi quét RSA chưa úp WT: ' + err.message;
+      toast('Lỗi quét RSA chưa úp WT: ' + err.message);
+    } finally {
+      state.isScanningRsa = false;
+      if (quickBtn) quickBtn.disabled = false;
+      const refreshedTabBtn = bodyEl.querySelector('#s42-btn-scan-rsa');
+      if (refreshedTabBtn) refreshedTabBtn.disabled = false;
+    }
   }
 
   async function runWoMissingWcDeepScan() {
@@ -3373,11 +3717,12 @@ export function mountLevel1Assistant(CONFIG) {
       partsAudit: state.partsScan?.audit || null,
       dailyRevenue: state.revScan?.report || null,
       vehicleStock: state.vehScan?.analysis || null,
+      rsaMissingWt: state.rsaScan?.analysis || null,
     };
   }
 
   async function syncScanToMobile(silent = false) {
-    if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan) return;
+    if (!state.lastScan && !state.woDeepScan && !state.revScan && !state.vehScan && !state.rsaScan) return;
     if (!state.githubGistToken) return;
     try {
       const payload = buildMobileSyncPayload(state.lastScan || { wcResults: [], wtResults: [] }, buildFullSyncOptions());
@@ -3846,6 +4191,100 @@ export function mountLevel1Assistant(CONFIG) {
         if (!state.lastVehDiagJson) return;
         await copyClipboard(state.lastVehDiagJson);
         toast('Đã copy chẩn đoán API Xe mới (đã ẩn PII)! Anh dán gửi em nha.');
+      });
+    }
+
+    // Tab 🚨 RSA chưa úp WT (Mở / Nháp / Bị trả về)
+    const scanRsaBtn = bodyEl.querySelector('#s42-btn-scan-rsa');
+    if (scanRsaBtn) {
+      scanRsaBtn.addEventListener('click', () => runRsaMissingWtScan());
+    }
+
+    bodyEl.querySelectorAll('.s42-rsa-filter-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.rsaFilterType = btn.getAttribute('data-rfilter') || 'ALL';
+        renderActiveTab();
+      });
+    });
+
+    const rsaOnlyCompChk = bodyEl.querySelector('#s42-rsa-only-completed');
+    if (rsaOnlyCompChk) {
+      rsaOnlyCompChk.addEventListener('change', () => {
+        state.rsaOnlyCompleted = rsaOnlyCompChk.checked;
+        persistState();
+        if (state.rsaScan) runRsaMissingWtScan();
+      });
+    }
+
+    const rsaLookbackSel = bodyEl.querySelector('#s42-rsa-lookback');
+    if (rsaLookbackSel) {
+      rsaLookbackSel.addEventListener('change', () => {
+        state.rsaLookbackDays = Number(rsaLookbackSel.value || 0);
+        persistState();
+        if (state.rsaScan) runRsaMissingWtScan();
+      });
+    }
+
+    const rsaSearchInp = bodyEl.querySelector('#s42-rsa-search');
+    if (rsaSearchInp) {
+      rsaSearchInp.addEventListener('input', () => {
+        state.rsaSearchQuery = rsaSearchInp.value || '';
+        clearTimeout(rsaSearchInp._t);
+        rsaSearchInp._t = setTimeout(() => {
+          const curPos = rsaSearchInp.selectionStart || 0;
+          renderActiveTab();
+          const nextInp = bodyEl.querySelector('#s42-rsa-search');
+          if (nextInp) {
+            nextInp.focus();
+            try {
+              nextInp.setSelectionRange(curPos, curPos);
+            } catch (_) {
+              // bỏ qua
+            }
+          }
+        }, 250);
+      });
+    }
+
+    const copyRsaTsvBtn = bodyEl.querySelector('#s42-btn-copy-rsa-tsv');
+    if (copyRsaTsvBtn) {
+      copyRsaTsvBtn.addEventListener('click', async () => {
+        const analysis = state.rsaScan?.analysis;
+        if (!analysis) return toast('Chưa có dữ liệu RSA chưa úp WT để copy.');
+        await copyClipboard(analysis.tsvText);
+        toast(`Đã copy bảng TSV (${analysis.summary.missingTotal} hồ sơ RSA/WT) để dán Excel!`);
+      });
+    }
+
+    const exportRsaXlsxBtn = bodyEl.querySelector('#s42-btn-export-rsa-xlsx');
+    if (exportRsaXlsxBtn) {
+      exportRsaXlsxBtn.addEventListener('click', async () => {
+        const analysis = state.rsaScan?.analysis;
+        if (!analysis) return toast('Chưa có dữ liệu RSA chưa úp WT để xuất Excel.');
+        try {
+          exportRsaXlsxBtn.disabled = true;
+          const XLSX = await loadSheetJsOnDemand();
+          const sheets = buildRsaMissingWtExcelSheets(analysis);
+          const wb = XLSX.utils.book_new();
+          for (const sh of sheets) {
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sh.rows), sh.name);
+          }
+          XLSX.writeFile(wb, `S42001_RSA_ChuaUp_WT_${new Date().toISOString().slice(0, 10)}.xlsx`);
+          toast(`Đã xuất Excel RSA chưa úp WT (${analysis.summary.missingTotal} hồ sơ)!`);
+        } catch (err) {
+          toast('Lỗi xuất Excel: ' + err.message);
+        } finally {
+          exportRsaXlsxBtn.disabled = false;
+        }
+      });
+    }
+
+    const copyRsaDiagBtn = bodyEl.querySelector('#s42-btn-copy-rsa-diag');
+    if (copyRsaDiagBtn) {
+      copyRsaDiagBtn.addEventListener('click', async () => {
+        if (!state.lastRsaDiagJson) return;
+        await copyClipboard(state.lastRsaDiagJson);
+        toast('Đã copy chẩn đoán API RSA (đã ẩn PII)! Anh dán gửi em nha.');
       });
     }
 
@@ -4411,6 +4850,7 @@ export function mountLevel1Assistant(CONFIG) {
 
   overlay.querySelector('#s42-btn-scan-l1').addEventListener('click', () => runScan('pending_l1', false));
   overlay.querySelector('#s42-btn-scan-wo-quick').addEventListener('click', () => runWoMissingWcDeepScan());
+  overlay.querySelector('#s42-btn-scan-rsa-quick').addEventListener('click', () => runRsaMissingWtScan());
   overlay.querySelector('#s42-btn-scan-recent').addEventListener('click', () => runScan('recent_5', false));
 
   overlay.querySelector('#s42-autopoll-chk').addEventListener('change', (e) => {

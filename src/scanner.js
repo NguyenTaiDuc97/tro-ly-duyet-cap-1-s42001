@@ -36,6 +36,7 @@ import {
 import { discoverPartsApi, evaluatePartOrders } from './parts-control.js';
 import { buildDailyRevenueReport } from './revenue-report.js';
 import { analyzeVehicleStock, discoverVehicleStockApi } from './vehicle-stock.js';
+import { analyzeRsaMissingWt, discoverRsaApi } from './rsa-control.js';
 
 function getRecordId(raw) {
   return pickFirst(raw, ['id', '_id', 'claimId', 'towingId', 'workOrderId', 'submissionId']);
@@ -1148,6 +1149,131 @@ export async function scanVehicleStock(options = {}) {
     rawInventoryCount: inventoryItems.length,
     rawOrderCount: orderItems.length,
     rawReceivableCount: receivableItems.length,
+    sessionExpired,
+    rateLimited,
+  };
+}
+
+/**
+ * Quét & đối chiếu Hồ sơ cứu hộ RSA với Đề xuất cứu hộ (WT) (100% CHỈ ĐỌC GET-only):
+ * - Tự dò API RSA đang chạy trên /dealer/aftersales/rsa (hoặc ứng viên cấu hình) + phân trang êm chống HTTP 429.
+ * - Luôn đọc danh sách warranty/towings (WT) để đối chiếu 1-1 theo mã RSA / ID / VIN+ngày VÀ bắt sạch mọi WT đang Mở / Nháp / Bị trả về.
+ */
+export async function scanRsaMissingWt(options = {}) {
+  const config = options.config || {};
+  const rsaCfg = config?.rsaControl || {};
+  const pageLimit = Number(config?.api?.pageLimit || 50);
+  const rsaMaxPages = Number(options.maxPages || rsaCfg.maxPages || 12);
+  const wtMaxPages = Number(options.wtMaxPages || rsaCfg.wtMaxPages || 15);
+  const onlyCompletedRsa =
+    options.onlyCompletedRsa !== undefined ? Boolean(options.onlyCompletedRsa) : rsaCfg.onlyCompletedRsa !== false;
+  const lookbackDays =
+    options.lookbackDays !== undefined ? Number(options.lookbackDays) : Number(rsaCfg.lookbackDays ?? 60);
+  const isMockFetch = typeof options.fetchFn === 'function' || Boolean(options.client);
+  const client =
+    options.client ||
+    createDmsClient({
+      baseUrl: config?.api?.baseUrl,
+      pageLimit,
+      maxConcurrency: 2,
+      fetchFn: options.fetchFn,
+    });
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const discovery = await discoverRsaApi({
+    client,
+    config,
+    customRsaEndpoint: options.customRsaEndpoint,
+    onProgress,
+  });
+
+  let sessionExpired = Boolean(discovery.sessionExpired);
+  let rateLimited = Boolean(discovery.rateLimited);
+
+  // 1. Phân trang đầy đủ danh sách RSA nếu tìm thấy API RSA
+  let rsaItems = discovery.rsaItems || [];
+  if (discovery.winningRsaEndpoint && !sessionExpired && !rateLimited) {
+    try {
+      onProgress(`Đang tải đầy đủ hồ sơ cứu hộ RSA từ ${discovery.winningRsaEndpoint}...`);
+      const rsaPages = await client.getAllPages(
+        discovery.winningRsaEndpoint,
+        discovery.winningRsaParams || {},
+        {
+          maxPages: rsaMaxPages,
+          limit: pageLimit,
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 380),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc RSA, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Hồ sơ RSA: đã đọc trang ${page} (${totalCollected} hồ sơ)...`),
+        }
+      );
+      if (rsaPages.rateLimited) rateLimited = true;
+      if ((rsaPages.items || []).length > 0) rsaItems = rsaPages.items;
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+    }
+  }
+
+  // 2. Luôn đọc danh sách WT (warranty/towings) để đối chiếu & bắt tất cả WT đang Mở / Nháp / Bị trả về
+  let wtItems = Array.isArray(options.existingWtList) ? options.existingWtList : [];
+  if (wtItems.length === 0 && !sessionExpired && !rateLimited) {
+    try {
+      onProgress('Đang tải danh sách Đề xuất cứu hộ (WT) để đối chiếu...');
+      const wtPages = await client.getAllPages(
+        'warranty/towings',
+        {},
+        {
+          maxPages: wtMaxPages,
+          limit: pageLimit,
+          pageDelayMs: options.pageDelayMs ?? (isMockFetch ? 0 : 380),
+          stopOnRateLimit: true,
+          onRateLimitWait: ({ attempt, maxAttempts, waitMs }) =>
+            onProgress(`DMS giới hạn tốc độ (429) khi đọc WT, tự chờ ${Math.ceil(waitMs / 1000)}s (${attempt}/${maxAttempts})...`),
+          onProgress: ({ page, totalCollected }) =>
+            onProgress(`Đề xuất WT: đã đọc trang ${page} (${totalCollected} đề xuất)...`),
+        }
+      );
+      if (wtPages.rateLimited) rateLimited = true;
+      wtItems = wtPages.items || [];
+    } catch (err) {
+      if (err?.status === 401) sessionExpired = true;
+      else if (err?.status === 429) rateLimited = true;
+    }
+  }
+
+  const analysis = analyzeRsaMissingWt({
+    rsaItems,
+    wtItems,
+    config,
+    now: options.now,
+    onlyCompletedRsa,
+    lookbackDays,
+  });
+
+  if (discovery.diagnosticJson) {
+    discovery.diagnosticJson.rawRsaCount = rsaItems.length;
+    discovery.diagnosticJson.rawWtCount = wtItems.length;
+    discovery.diagnosticJson.missingTotal = analysis.summary.missingTotal;
+    discovery.diagnosticJson.noWtCount = analysis.summary.noWtCount;
+    discovery.diagnosticJson.draftOpenWtCount = analysis.summary.draftOpenWtCount;
+    discovery.diagnosticJson.returnedWtCount = analysis.summary.returnedWtCount;
+  }
+
+  onProgress(
+    `Đối chiếu xong ${rsaItems.length} RSA & ${wtItems.length} WT: có ${analysis.summary.missingTotal} hồ sơ cần xử lý (Chưa tạo WT: ${analysis.summary.noWtCount} • WT Mở/Nháp: ${analysis.summary.draftOpenWtCount} • Trả về: ${analysis.summary.returnedWtCount}).`
+  );
+
+  return {
+    scannedAt: new Date().toISOString(),
+    onlyCompletedRsa,
+    lookbackDays,
+    discovery,
+    analysis,
+    rawRsaCount: rsaItems.length,
+    rawWtCount: wtItems.length,
     sessionExpired,
     rateLimited,
   };
